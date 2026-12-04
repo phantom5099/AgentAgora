@@ -1,0 +1,11 @@
+/agora
+/agora.exe
+*.exe
+*.exe~
+*~
+*.db
+*.db-wal
+*.db-shm
+daemon.json
+daemon.log
+dist/
