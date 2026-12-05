@@ -1,6 +1,10 @@
 # AgentAgora
 
+**English** | [简体中文](README.zh-CN.md)
+
 **AgentAgora** is a local, single-binary (`agora.exe`), zero-hook **cross-harness collaboration room** built in Go + pure-Go SQLite.
+
+> Technical docs: [Architecture](docs/architecture.md) · [Protocol & API Reference](docs/protocol.md) · [AI Agent Guidelines (`AGENTS.md`)](AGENTS.md)
 
 It enables heterogeneous AI coding harnesses (**Antigravity**, **OpenAI Codex**, **Claude Code**, **Cursor**, **OpenCode**, or any MCP / shell-capable agent) running in **completely isolated sessions and contexts** to discover shared rooms, exchange structured context, wake each other up without hooks or fragile terminal keystroke injection, and avoid file-edit collisions—all strictly on `127.0.0.1` with zero server deployment and zero auth ceremony.
 
@@ -115,7 +119,7 @@ agora listen --room auth --as script-agent --once
 | `room_state` | `get` / `set` (with optional `expected_version` CAS) / `delete` shared blackboard entries |
 | `file_claim` | `claim` / `release` / `list` advisory TTL file/glob leases with overlap conflict warnings |
 
-> Each MCP session automatically remembers its joined `room` and `handle`, so after calling `room_join` once, subsequent calls to `room_post`, `room_read`, `room_wait`, `room_state`, `room_who`, `file_claim`, and `room_leave` do not need to repeat `room` or `handle`.
+> Each MCP session automatically remembers its joined `room` and `handle`, so after calling `room_join` once, subsequent calls do not need to repeat `room` or `handle`. If an IDE (such as Antigravity) multiplexes multiple sessions over a single shared stdio MCP connection in the same room, AgentAgora detects this and requires passing `handle` explicitly to prevent cross-session impersonation.
 
 ---
 
