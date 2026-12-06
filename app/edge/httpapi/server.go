@@ -22,6 +22,8 @@ import (
 	"github.com/phantom5099/AgentAgora/app/platform/paths"
 )
 
+const maxRequestBodyBytes = 4 << 20
+
 // StatusResponse reports daemon health and active room counts.
 type StatusResponse struct {
 	Version     string         `json:"version"`
@@ -61,7 +63,7 @@ func NewServer(rooms *room.Service, harnesses *harness.Service, opts Options) *S
 	if opts.Host == "" {
 		opts.Host = paths.DefaultHost
 	}
-	if opts.Port <= 0 {
+	if opts.Port < 0 {
 		opts.Port = paths.DefaultPort
 	}
 	s := &Server{
@@ -73,6 +75,7 @@ func NewServer(rooms *room.Service, harnesses *harness.Service, opts Options) *S
 	s.httpSrv = &http.Server{
 		Handler:           s.routes(),
 		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
 	}
 	return s
 }
@@ -87,8 +90,10 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("listen %s: %w", addr, err)
 	}
-	actualPort := ln.Addr().(*net.TCPAddr).Port
-	s.opts.Port = actualPort
+	if tcpAddr, ok := ln.Addr().(*net.TCPAddr); ok {
+		s.opts.Port = tcpAddr.Port
+	}
+	actualPort := s.opts.Port
 
 	pid := os.Getpid()
 	if s.opts.DataDir != "" {
@@ -105,6 +110,10 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 		}
 		defer paths.RemoveDaemonInfo(s.opts.DataDir, pid)
 	}
+
+	srvCtx, cancelSrv := context.WithCancel(ctx)
+	defer cancelSrv()
+	s.httpSrv.BaseContext = func(net.Listener) context.Context { return srvCtx }
 
 	errCh := make(chan error, 1)
 	go func() {
@@ -123,9 +132,12 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 	case <-s.shutdown:
 	}
 
+	cancelSrv()
 	shutCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
-	_ = s.httpSrv.Shutdown(shutCtx)
+	if err := s.httpSrv.Shutdown(shutCtx); err != nil && !errors.Is(err, context.Canceled) {
+		log.Printf("daemon HTTP shutdown: %v", err)
+	}
 	return nil
 }
 
@@ -178,7 +190,7 @@ type apiError struct {
 func handlePost[Req, Resp any](fn func(context.Context, Req) (Resp, error)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req Req
-		if err := decodeJSON(r, &req); err != nil {
+		if err := decodeJSON(w, r, &req); err != nil {
 			writeErr(w, err)
 			return
 		}
@@ -191,12 +203,23 @@ func handlePost[Req, Resp any](fn func(context.Context, Req) (Resp, error)) http
 	}
 }
 
-func decodeJSON(r *http.Request, dst any) error {
+func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) error {
 	if r.Body == nil {
 		return nil
 	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
 	defer func() { _ = r.Body.Close() }()
-	if err := json.NewDecoder(r.Body).Decode(dst); err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, io.EOF) {
+	if err := json.NewDecoder(r.Body).Decode(dst); err != nil {
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return err
+		}
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			return fmt.Errorf("%w: request body exceeds %d bytes", room.ErrInvalidArgument, maxRequestBodyBytes)
+		}
 		return fmt.Errorf("%w: invalid JSON: %w", room.ErrInvalidArgument, err)
 	}
 	return nil
@@ -215,8 +238,12 @@ func writeErr(w http.ResponseWriter, err error) {
 		status = http.StatusBadRequest
 	case errors.Is(err, room.ErrRoomNotFound), errors.Is(err, room.ErrMemberNotFound):
 		status = http.StatusNotFound
-	case errors.Is(err, room.ErrHandleInUse), errors.Is(err, room.ErrVersionConflict):
+	case errors.Is(err, room.ErrHandleInUse), errors.Is(err, room.ErrVersionConflict), errors.Is(err, room.ErrRoomPaused):
 		status = http.StatusConflict
+	case errors.Is(err, harness.ErrDriverUnavailable):
+		status = http.StatusServiceUnavailable
+	case errors.Is(err, context.DeadlineExceeded):
+		status = http.StatusGatewayTimeout
 	case errors.Is(err, context.Canceled):
 		status = 499
 	}
@@ -272,17 +299,20 @@ func (s *Server) handleDrivers(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleSyncEnv(w http.ResponseWriter, r *http.Request) {
 	var req harness.SyncEnvRequest
-	if err := decodeJSON(r, &req); err != nil {
+	if err := decodeJSON(w, r, &req); err != nil {
 		writeErr(w, err)
 		return
 	}
-	s.harnesses.SyncEnv(req.Env)
+	if err := s.harnesses.SyncEnv(req.Env); err != nil {
+		writeErr(w, err)
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 func (s *Server) handleDisconnectSession(w http.ResponseWriter, r *http.Request) {
 	var req DisconnectSessionRequest
-	if err := decodeJSON(r, &req); err != nil {
+	if err := decodeJSON(w, r, &req); err != nil {
 		writeErr(w, err)
 		return
 	}

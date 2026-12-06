@@ -242,11 +242,11 @@ func LoadSpecs(driversPath string) (map[string]DriverSpec, error) {
 		if os.IsNotExist(err) {
 			return merged, nil
 		}
-		return nil, fmt.Errorf("read drivers.json: %w", err)
+		return nil, fmt.Errorf("%w: read drivers.json: %w", ErrDriverConfig, err)
 	}
 	var df driversFile
 	if err := json.Unmarshal(raw, &df); err != nil {
-		return nil, fmt.Errorf("parse drivers.json: %w", err)
+		return nil, fmt.Errorf("%w: parse drivers.json: %w", ErrDriverConfig, err)
 	}
 	for rawKey, ov := range df.Drivers {
 		key := strings.ToLower(strings.TrimSpace(rawKey))

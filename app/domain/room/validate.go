@@ -20,6 +20,7 @@ var (
 	ErrMemberNotFound  = errors.New("member not found")
 	ErrHandleInUse     = errors.New("handle already active in room")
 	ErrVersionConflict = errors.New("state version conflict")
+	ErrRoomPaused      = errors.New("room loop guard paused")
 	ErrInvalidArgument = errors.New("invalid argument")
 )
 

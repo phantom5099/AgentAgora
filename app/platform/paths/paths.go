@@ -4,11 +4,16 @@ package paths
 import (
 	"encoding/json"
 	"fmt"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
 	"time"
 )
+
+var renameMu sync.Mutex
 
 const (
 	DefaultHost = "127.0.0.1"
@@ -61,28 +66,60 @@ func DaemonLogFile(dir string) string  { return filepath.Join(dir, "daemon.log")
 func DriversFile(dir string) string    { return filepath.Join(dir, "drivers.json") }
 func AmbientEnvFile(dir string) string { return filepath.Join(dir, "ambient_env.json") }
 
-// WriteJSONAtomic writes v to targetPath via a PID-scoped temp file with Windows rename fallback.
+// WriteJSONAtomic writes v to targetPath via a unique temp file with explicit flush/close checks.
 func WriteJSONAtomic(targetPath string, v any, perm os.FileMode) error {
-	if err := EnsureDir(filepath.Dir(targetPath)); err != nil {
+	dir := filepath.Dir(targetPath)
+	if err := EnsureDir(dir); err != nil {
 		return err
 	}
 	raw, err := json.MarshalIndent(v, "", "  ")
 	if err != nil {
 		return err
 	}
-	tmp := fmt.Sprintf("%s.tmp.%d", targetPath, os.Getpid())
-	if err := os.WriteFile(tmp, raw, perm); err != nil {
+	tmpFile, err := os.CreateTemp(dir, filepath.Base(targetPath)+".tmp.*")
+	if err != nil {
 		return err
 	}
-	if err := os.Rename(tmp, targetPath); err != nil {
-		// Windows rename over an open/existing destination can transiently fail; remove and retry.
-		_ = os.Remove(targetPath)
-		if err2 := os.Rename(tmp, targetPath); err2 != nil {
-			_ = os.Remove(tmp)
-			return err2
+	tmpName := tmpFile.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+
+	if _, err := tmpFile.Write(raw); err != nil {
+		_ = tmpFile.Close()
+		return err
+	}
+	_ = tmpFile.Chmod(perm)
+	if err := tmpFile.Close(); err != nil {
+		return err
+	}
+	renameMu.Lock()
+	err = renameRobust(tmpName, targetPath)
+	renameMu.Unlock()
+	if err != nil {
+		return fmt.Errorf("atomic replace %s: %w", targetPath, err)
+	}
+	cleanup = false
+	return nil
+}
+
+// renameRobust retries os.Rename on Windows when external processes or scanners transiently lock destination delete access.
+func renameRobust(src, dst string) error {
+	err := os.Rename(src, dst)
+	if err == nil || runtime.GOOS != "windows" {
+		return err
+	}
+	for attempt := range 10 {
+		jitter := time.Duration(rand.IntN(8)+1) * time.Millisecond
+		time.Sleep(time.Duration(attempt+1)*5*time.Millisecond + jitter)
+		if err = os.Rename(src, dst); err == nil {
+			return nil
 		}
 	}
-	return nil
+	return err
 }
 
 // ReadDaemonInfo loads daemon.json from dir.

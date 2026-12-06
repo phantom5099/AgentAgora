@@ -67,8 +67,10 @@ func (s *Store) JoinMember(ctx context.Context, req room.JoinRequest, isWaiting 
 		return room.Room{}, room.Member{}, err
 	}
 	if req.MaxHops > 0 && req.MaxHops != rm.MaxHops {
-		_, _ = s.db.ExecContext(ctx, `UPDATE rooms SET max_hops = ?, updated_at = ? WHERE name = ?`,
-			req.MaxHops, fmtTime(time.Now().UTC()), rn)
+		if _, err := s.db.ExecContext(ctx, `UPDATE rooms SET max_hops = ?, updated_at = ? WHERE name = ?`,
+			req.MaxHops, fmtTime(time.Now().UTC()), rn); err != nil {
+			return room.Room{}, room.Member{}, err
+		}
 		rm.MaxHops = req.MaxHops
 	}
 
@@ -126,7 +128,9 @@ func (s *Store) JoinMember(ctx context.Context, req room.JoinRequest, isWaiting 
 		}
 	}
 
-	_, _ = s.db.ExecContext(ctx, `UPDATE rooms SET updated_at = ? WHERE name = ?`, fmtTime(now), rn)
+	if _, err := s.db.ExecContext(ctx, `UPDATE rooms SET updated_at = ? WHERE name = ?`, fmtTime(now), rn); err != nil {
+		return room.Room{}, room.Member{}, err
+	}
 	member, err := s.GetMember(ctx, rn, h)
 	return rm, member, err
 }
@@ -303,7 +307,9 @@ func (s *Store) StageSummon(ctx context.Context, p room.StageSummonParams) (room
 		caller = "summon"
 		callerHarness = "system"
 	} else {
-		_ = tx.QueryRowContext(ctx, `SELECT harness FROM members WHERE room = ? AND handle = ?`, rn, caller).Scan(&callerHarness)
+		if err := tx.QueryRowContext(ctx, `SELECT harness FROM members WHERE room = ? AND handle = ?`, rn, caller).Scan(&callerHarness); err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return room.SummonStaging{}, room.Message{}, err
+		}
 	}
 
 	nextSeq := curSeq + 1
@@ -322,13 +328,15 @@ func (s *Store) StageSummon(ctx context.Context, p room.StageSummonParams) (room
 	}
 
 	if caller != "summon" {
-		_, _ = tx.ExecContext(ctx, `
+		if _, err := tx.ExecContext(ctx, `
 			UPDATE members
 			SET last_posted_seq = ?,
 				read_seq = CASE WHEN read_seq < ? THEN ? ELSE read_seq END,
 				last_seen_at = ?
 			WHERE room = ? AND handle = ?
-		`, nextSeq, nextSeq, nextSeq, nowStr, rn, caller)
+		`, nextSeq, nextSeq, nextSeq, nowStr, rn, caller); err != nil {
+			return room.SummonStaging{}, room.Message{}, err
+		}
 	}
 
 	if err := tx.Commit(); err != nil {
@@ -360,6 +368,9 @@ func (s *Store) StageSummon(ctx context.Context, p room.StageSummonParams) (room
 // RollbackSummon reverts a staged summon if synchronous startup fails before the peer connects.
 func (s *Store) RollbackSummon(ctx context.Context, st room.SummonStaging) error {
 	cur, err := s.GetMember(ctx, st.Room, st.Handle)
+	if err != nil && !errors.Is(err, room.ErrMemberNotFound) {
+		return err
+	}
 	if err == nil {
 		var baselinePosted int64
 		if st.PrevMember != nil {
@@ -377,30 +388,40 @@ func (s *Store) RollbackSummon(ctx context.Context, st room.SummonStaging) error
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	_, _ = tx.ExecContext(ctx, `DELETE FROM messages WHERE room = ? AND seq = ?`, st.Room, st.MessageSeq)
-	_, _ = tx.ExecContext(ctx, `UPDATE rooms SET seq = seq - 1 WHERE name = ? AND seq = ?`, st.Room, st.MessageSeq)
+	if _, err := tx.ExecContext(ctx, `DELETE FROM messages WHERE room = ? AND seq = ?`, st.Room, st.MessageSeq); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE rooms SET seq = seq - 1 WHERE name = ? AND seq = ?`, st.Room, st.MessageSeq); err != nil {
+		return err
+	}
 
 	if st.PrevCaller != nil {
 		pc := st.PrevCaller
-		_, _ = tx.ExecContext(ctx, `
+		if _, err := tx.ExecContext(ctx, `
 			UPDATE members
 			SET last_posted_seq = ?, read_seq = ?
 			WHERE room = ? AND handle = ? AND last_posted_seq = ?
-		`, pc.LastPostedSeq, pc.ReadSeq, st.Room, pc.Handle, st.MessageSeq)
+		`, pc.LastPostedSeq, pc.ReadSeq, st.Room, pc.Handle, st.MessageSeq); err != nil {
+			return err
+		}
 	}
 
 	if st.CreatedMember {
-		_, _ = tx.ExecContext(ctx, `DELETE FROM members WHERE room = ? AND handle = ? AND session_id = ''`, st.Room, st.Handle)
+		if _, err := tx.ExecContext(ctx, `DELETE FROM members WHERE room = ? AND handle = ? AND session_id = ''`, st.Room, st.Handle); err != nil {
+			return err
+		}
 	} else if st.PrevMember != nil {
 		p := st.PrevMember
 		metaJSON := mergeMeta(p.DriverMeta, nil)
-		_, _ = tx.ExecContext(ctx, `
+		if _, err := tx.ExecContext(ctx, `
 			UPDATE members
 			SET session_id = ?, harness = ?, driver = ?, external_session_id = ?, wake_policy = ?, driver_meta_json = ?,
 				cwd = ?, summary = ?, lease_expires_at = ?
 			WHERE room = ? AND handle = ?
 		`, p.SessionID, p.Harness, p.Driver, p.ExternalSessionID, p.WakePolicy, metaJSON,
-			p.CWD, p.Summary, fmtTimePtr(p.LeaseExpiresAt), st.Room, st.Handle)
+			p.CWD, p.Summary, fmtTimePtr(p.LeaseExpiresAt), st.Room, st.Handle); err != nil {
+			return err
+		}
 	}
 	return tx.Commit()
 }

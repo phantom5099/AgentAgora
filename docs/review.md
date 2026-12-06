@@ -32,22 +32,42 @@
 
 ### 3. Go 后端专项检查清单（未涉及项写“未涉及”）
 
-- **架构与依赖边界**：是否通过 `app/arch_test.go`？是否存在上游模块拆读特判下游内部结构、跨原子域互调、接入面横向互调或新增无归属共享包？
-- **并发、锁与 Goroutine 生命周期**：
-  - `sync.Mutex` / `sync.RWMutex` 是否在所有返回路径释放？持锁期间是否执行了阻塞网络/子进程 I/O？
-  - 后台 Goroutine（SSE 排空、单飞 `Waker`、事件流订阅）是否有明确退出条件并与 `ctx` / `Close()` 绑定？内存映射表是否有界或可回收？
-  - `Wait` 的 `check-register-recheck` 与 `Close` 关房唤醒是否存在竞态窗口或状态倒退（如关房后 `defer` 误把成员刷回在线）？
-- **持久化与多步副作用一致性**：
-  - SQLite 多表修改是否在同一事务内提交且 `defer tx.Rollback()`？
-  - `Summon` 预检失败是否真正做到数据库零写入？同步启动失败回滚是否会误删已真实连入发言的成员？
-  - 表结构迁移是否向后兼容已有 `~/.agentagora/agora.db`？
-- **子进程、网络与 Windows 平台边界**：
-  - `http.Response.Body` 与 `sql.Rows` 是否在所有分支关闭？
-  - `agora mcp` stdio 模式是否有任何向 `stdout` 写日志的风险？
-  - Windows 下子进程是否隐藏控制台窗口、环境变量 `cmd.Env` 是否正确透传、沙盒只读目录是否优雅降级？
-- **测试质量与冗余清理**：
-  - 新增测试是否满足“改生产逻辑必挂、改无关文案不挂”且使用独立临时目录/`:memory:`/`t.Setenv`（绝不误触宿主机真实服务）？是否混入根 `AGENTS.md` 禁止的 8 类测试？
-  - 是否残留无真实调用方的死代码、重复透传包装或临时文件？
+#### A. 架构边界与领域不变量
+- **单向依赖与包边界**：是否通过 `app/arch_test.go` 与 `golangci-lint run ./app/...`？是否存在上游拆读下游内部结构、`room` 与 `harness` 横向互调、`edge/*` 横向互调或新增无归属共享包？
+- **三阶段 `Summon` 与 `Wait` 竞态不变量**：`Summon` 阶段 A（配置正则、环境变量、端点探活、二进制解析、HTTP 自启与 `Preflight`）失败是否真正做到数据库零写入？阶段 C 同步窗口失败回滚是否安全且不误删真实发言成员？`Wait` 是否保持 `check-register-recheck` 顺序且关房 `Close` 时正确唤醒挂起 Waiter 而不复活已归档房间成员？
+- **Windows 与 MCP stdio 边界**：`agora mcp` stdio 模式是否绝不向 `stdout` 输出任何日志？Windows 下子进程是否隐藏控制台窗口、正确透传合并后的 `cmd.Env`，且沙盒只读目录能优雅降级？
+
+#### B. 资源、Context、Defer、内存安全与错误链路（6 维 20 条逐项核对）
+1. **`context.Context` 传播与取消边界（条目 1–4）**：
+   - **(1) 首参贯穿**：所有网络（含 `DialContext`）、SQL、子进程与阻塞等待调用是否全链路透传首参 `ctx`，未在中途静默替换为 `context.Background()`，且未给纯内存函数强塞虚假 `ctx`？
+   - **(2) 后台脱钩上界**：`context.WithoutCancel` 是否仅在立即包裹秒级 `WithTimeout` 的前提下用于收尾写库？跨请求长时后台任务（Spawn、SSE 排空、L3 `Waker`）是否统一派生自服务根 `bgCtx`（零 `reqCtx` 值链滞留）且套有 `WithTimeout` 上界？
+   - **(3) `cancel` 释放与禁存请求 `ctx`**：每次 `WithCancel` / `WithTimeout` 下一行是否紧跟 `defer cancel()`？业务数据或队列结构体是否未夹带单次请求 `ctx`？
+   - **(4) 可中断等待**：带 `ctx` 的重试/轮询是否全部用 `time.NewTimer` + `select <-ctx.Done()` 替代裸 `time.Sleep` 与循环内 `time.After`？
+2. **`defer` 纪律与句柄/连接归还（条目 5–8）**：
+   - **(5) 禁循环内 `defer`**：`for` 循环体内是否不存在直接注册的 `defer`？
+   - **(6) 先判错再 `defer Close()`**：文件、HTTP 响应、SQL `Rows`/`Tx` 是否均在判完 `err != nil` 后才注册 `defer`？
+   - **(7) HTTP 连接池归还与 SSE 区分**：非流式 `resp.Body` 未读至 EOF 关闭前是否执行 `io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))` 以复用 Keep-Alive 连接？SSE 流是否避免阻塞排空、直接 `Close()` 断流？
+   - **(8) 单连接 SQLite 铁律**：`MaxOpenConns(1)` 下是否绝无在 `rows.Close()` 前嵌套发起第二次 DB 操作的自死锁隐患？遍历后是否检查 `rows.Err()`？`BeginTx` 后是否立即 `defer tx.Rollback()`？
+3. **Goroutine、子进程与 `io.Pipe` 安全（条目 9–11）**：
+   - **(9) 零孤儿 Goroutine 与取消联动**：所有后台协程是否有确定退出路径并随宿主服务 `Close()` 终止？`http.Server` 是否配置 `BaseContext` 联动取消在途 `Wait`/SSE 请求？`Summon` 阶段 C 同步窗口取消/失败时是否同步 `cancelSpawn()` 终止已拉起的后台进程或 SSE 流？
+   - **(10) `io.Pipe` 排空与前置校验防死锁**：正则/模板编译是否在 `cmd.Start()` 前完成？`io.Pipe` 读端若提前退出（如 `bufio.Scanner` 超长行报错），是否调用 `io.Copy(io.Discard, pr)` 排空防止写端子进程与 `cmd.Wait()` 双向死锁？
+   - **(11) 子进程 `WaitDelay`**：`exec.CommandContext` 是否设置 `cmd.WaitDelay`，防止孙进程继承标准流句柄挂死 `cmd.Wait()`？
+4. **内存回收与防无界膨胀（条目 12–14）**：
+   - **(12) 长驻 `map` 清理与缩容**：长驻 `map` 在子项清空或会话结束时是否 `delete` 顶层键且活跃访问刷新 `lastSeen`？动态键超阈值淘汰后是否通过 `make` + `maps.Copy` 重建 `map` 释放底层 bucket？
+   - **(13) I/O 字节硬上界**：HTTP 服务端请求体是否套 `http.MaxBytesReader` 且配置 `IdleTimeout`？客户端与驱动非流式响应是否套 `io.LimitReader`（无裸 `io.ReadAll`）？
+   - **(14) 防大缓冲底层数组钉死**：从大 `[]byte` / `string` 提取长期驻留字段时是否独立拷贝，未钉死整块大缓冲？
+5. **锁粒度与并发落盘一致性（条目 15–16）**：
+   - **(15) 锁内零阻塞 I/O**：持有 `sync.Mutex` / `sync.RWMutex` 期间是否绝无磁盘、网络、SQL、子进程或阻塞 `chan` 操作？并发快照落盘是否由独立持久化锁串行化最新状态？
+   - **(16) 随机临时文件与 Windows 原子替换**：原子写文件是否使用 `os.CreateTemp` 同目录随机后缀、校验完 `Write` + `Close` 后再替换（不提前 `os.Remove` 目标文件），且在 Windows 下通过进程内互斥 + 随机抖动重试消除 `MoveFileExW` 竞争？
+6. **错误分类与抛错链路（条目 17–20）**：
+   - **(17) 源头定性无错配**：`ErrInvalidArgument`(`400`)、`ErrRoomNotFound`/`ErrMemberNotFound`(`404`)、`ErrHandleInUse`/`ErrVersionConflict`/`ErrRoomPaused`(`409`)、`ErrDriverConfig`(`500`)、`ErrDriverUnavailable`(`503`) 是否在原发点准确标记？是否存在上层一刀切 catch 后重包为 `ErrInvalidArgument` 混淆错误种类的情况？
+   - **(18) 抛错链路干净可溯**：中间层是否做到无额外语义时直接原样上抛、补充上下文时用单层 `%w` 保留根因链？是否存在机械重复套壳或在连接/回退失败时丢弃根因 `err` 的无意义 catch？
+   - **(19) 取消/超时不误吞**：重试、回退（`Wake.Fallback` / 端口轮换）与沙盒降级分支是否先判 `ctx.Err()` / `Canceled` / `DeadlineExceeded` 直接返回，未把取消或超时误当作普通不可达或 `invalid JSON` 吞掉？
+   - **(20) 禁静默吞错与双错合并**：SQL 写语句、显式 `env-sync` 落盘与主路径 `BindMemberDriver` 是否均检查并返回 `err`（无 `_ =` 伪造成功）？主路径失败伴随回滚报错时是否使用 `errors.Join` 合并？
+
+#### C. 测试质量与冗余清理
+- 新增测试是否满足“改生产逻辑必挂、改无关文案不挂”且使用独立临时目录 / `:memory:` / `t.Setenv`（绝不触碰宿主机真实守护进程或外部服务）？是否混入根 `AGENTS.md` 禁止的 8 类测试？
+- 是否残留无真实调用方的死代码、重复透传包装或临时文件？
 
 ---
 

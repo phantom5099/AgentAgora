@@ -319,19 +319,25 @@ func cmdDrivers(ctx context.Context, args []string, hooks Hooks) error {
 		return err
 	}
 
-	// Prefer live daemon probe; degrade cleanly to in-process probe inside network/FS sandboxes.
+	// Prefer live daemon probe; degrade cleanly to in-process probe inside network/FS sandboxes only when no explicit --url was requested.
 	var resp harness.ListDriversResponse
 	localFallback := false
 	if d, derr := hooks.Discover(ctx, dir, cm.url); derr == nil {
 		_ = d.SyncEnv(ctx, harness.CollectAmbientEnv())
 		resp, err = d.ListDrivers(ctx)
-	} else if d, eerr := hooks.Ensure(ctx, dir, cm.url, paths.DefaultPort); eerr == nil {
+	} else if ctx.Err() != nil {
+		return ctx.Err()
+	} else if cm.url != "" {
+		return derr
+	} else if d, eerr := hooks.Ensure(ctx, dir, "", paths.DefaultPort); eerr == nil {
 		_ = d.SyncEnv(ctx, harness.CollectAmbientEnv())
 		resp, err = d.ListDrivers(ctx)
+	} else if ctx.Err() != nil {
+		return ctx.Err()
 	} else {
 		localFallback = true
 		reg := harness.NewRegistry(dir)
-		reg.UpdateAmbientEnv(harness.CollectAmbientEnv())
+		_ = reg.UpdateAmbientEnv(harness.CollectAmbientEnv())
 		list, perr := reg.ProbeAll(ctx)
 		if perr != nil {
 			return perr
@@ -388,9 +394,17 @@ func cmdEnvSync(ctx context.Context, args []string, hooks Hooks) error {
 		}
 		// Persist directly to ambient_env.json AND push to running daemon if reachable.
 		reg := harness.NewRegistry(dir)
-		reg.UpdateAmbientEnv(env)
+		if err := reg.UpdateAmbientEnv(env); err != nil {
+			return 0, err
+		}
 		if d, derr := hooks.Discover(ctx, dir, cm.url); derr == nil {
-			_ = d.SyncEnv(ctx, env)
+			if err := d.SyncEnv(ctx, env); err != nil {
+				return 0, err
+			}
+		} else if ctx.Err() != nil {
+			return 0, ctx.Err()
+		} else if cm.url != "" {
+			return 0, derr
 		}
 		return len(env), nil
 	}
@@ -418,7 +432,9 @@ func cmdEnvSync(ctx context.Context, args []string, hooks Hooks) error {
 		case <-ctx.Done():
 			return nil
 		case <-ticker.C:
-			_, _ = syncOnce()
+			if _, serr := syncOnce(); serr != nil && ctx.Err() == nil {
+				fmt.Fprintf(os.Stderr, "warning: env-sync heartbeat failed: %v\n", serr)
+			}
 		}
 	}
 }

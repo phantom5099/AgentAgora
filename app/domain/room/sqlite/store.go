@@ -212,12 +212,16 @@ func (s *Store) EnsureRoom(ctx context.Context, roomName, topic string, maxHops 
 		return room.Room{}, err
 	}
 	if strings.TrimSpace(topic) != "" {
-		_, _ = s.db.ExecContext(ctx, `UPDATE rooms SET topic = ?, updated_at = ? WHERE name = ? AND topic = ''`,
-			strings.TrimSpace(topic), now, name)
+		if _, err := s.db.ExecContext(ctx, `UPDATE rooms SET topic = ?, updated_at = ? WHERE name = ? AND topic = ''`,
+			strings.TrimSpace(topic), now, name); err != nil {
+			return room.Room{}, err
+		}
 	}
 	if reopen {
-		_, _ = s.db.ExecContext(ctx, `UPDATE rooms SET closed = 0, updated_at = ? WHERE name = ? AND closed != 0`,
-			now, name)
+		if _, err := s.db.ExecContext(ctx, `UPDATE rooms SET closed = 0, updated_at = ? WHERE name = ? AND closed != 0`,
+			now, name); err != nil {
+			return room.Room{}, err
+		}
 	}
 	return s.GetRoom(ctx, name)
 }

@@ -3,6 +3,7 @@ package harness
 import (
 	"context"
 	"log"
+	"maps"
 	"sync"
 	"time"
 )
@@ -48,55 +49,72 @@ type memberFlight struct {
 	lastRunEnd time.Time
 }
 
+type pendingWake struct {
+	room   string
+	handle string
+	key    string
+}
+
 // Waker coordinates single-flight, coalesced L3 wakeups per (room, handle).
 type Waker struct {
-	exec    WakeExecutor
-	inspect WakeInspector
-	stopCh  chan struct{}
-	once    sync.Once
+	exec       WakeExecutor
+	inspect    WakeInspector
+	cancel     context.CancelFunc
+	dispatchCh chan struct{}
 
 	Cooldown   time.Duration
 	RunTimeout time.Duration
 
 	mu      sync.Mutex
+	closed  bool
+	pending []pendingWake
 	flights map[string]*memberFlight
 }
 
-// NewWaker creates a single-flight L3 wakeup coordinator.
-func NewWaker(exec WakeExecutor, inspect WakeInspector) *Waker {
-	return &Waker{
+// NewWaker creates a single-flight L3 wakeup coordinator bound to parentCtx.
+func NewWaker(parentCtx context.Context, exec WakeExecutor, inspect WakeInspector) *Waker {
+	bgCtx, cancel := context.WithCancel(parentCtx)
+	w := &Waker{
 		exec:       exec,
 		inspect:    inspect,
-		stopCh:     make(chan struct{}),
+		cancel:     cancel,
+		dispatchCh: make(chan struct{}, 1),
 		Cooldown:   1500 * time.Millisecond,
 		RunTimeout: 10 * time.Minute,
 		flights:    make(map[string]*memberFlight),
 	}
+	go w.dispatchLoop(bgCtx)
+	return w
 }
 
 func (w *Waker) Close() {
-	w.once.Do(func() { close(w.stopCh) })
-}
-
-func (w *Waker) stopped() bool {
-	select {
-	case <-w.stopCh:
-		return true
-	default:
-		return false
-	}
+	w.mu.Lock()
+	w.closed = true
+	w.mu.Unlock()
+	w.cancel()
 }
 
 // Trigger schedules or coalesces an L3 wake, returning "waking_l3" or "coalesced_l3".
-func (w *Waker) Trigger(ctx context.Context, room, handle, sender string, seq int64) string {
+func (w *Waker) Trigger(room, handle, sender string, seq int64) string {
 	key := room + "/" + handle
 	w.mu.Lock()
+	if w.closed {
+		w.mu.Unlock()
+		return "coalesced_l3"
+	}
 	if len(w.flights) > 256 {
 		cutoff := time.Now().Add(-2*w.Cooldown - time.Minute)
+		swept := false
 		for k, item := range w.flights {
 			if !item.running && !item.lastRunEnd.IsZero() && item.lastRunEnd.Before(cutoff) {
 				delete(w.flights, k)
+				swept = true
 			}
+		}
+		if swept {
+			compacted := make(map[string]*memberFlight, len(w.flights))
+			maps.Copy(compacted, w.flights)
+			w.flights = compacted
 		}
 	}
 	fl := w.flights[key]
@@ -115,24 +133,45 @@ func (w *Waker) Trigger(ctx context.Context, room, handle, sender string, seq in
 	}
 	fl.running = true
 	fl.dirty = false
+	w.pending = append(w.pending, pendingWake{room: room, handle: handle, key: key})
 	w.mu.Unlock()
 
-	bgCtx := context.WithoutCancel(ctx)
-	go w.runLoop(bgCtx, room, handle, key)
+	select {
+	case w.dispatchCh <- struct{}{}:
+	default:
+	}
 	return "waking_l3"
 }
 
-func (w *Waker) runLoop(bgCtx context.Context, room, handle, key string) {
-	loopCtx, cancelLoop := context.WithCancel(bgCtx)
-	defer cancelLoop()
-	go func() {
+func (w *Waker) dispatchLoop(bgCtx context.Context) {
+	for {
 		select {
-		case <-w.stopCh:
-			cancelLoop()
-		case <-loopCtx.Done():
+		case <-bgCtx.Done():
+			w.mu.Lock()
+			items := w.pending
+			w.pending = nil
+			w.mu.Unlock()
+			for _, it := range items {
+				w.finishFlight(it.key)
+			}
+			return
+		case <-w.dispatchCh:
+			w.mu.Lock()
+			items := w.pending
+			w.pending = nil
+			w.mu.Unlock()
+			for _, it := range items {
+				if bgCtx.Err() != nil {
+					w.finishFlight(it.key)
+					continue
+				}
+				go w.runLoop(bgCtx, it.room, it.handle, it.key)
+			}
 		}
-	}()
+	}
+}
 
+func (w *Waker) runLoop(bgCtx context.Context, room, handle, key string) {
 	for {
 		w.mu.Lock()
 		fl := w.flights[key]
@@ -147,28 +186,18 @@ func (w *Waker) runLoop(bgCtx context.Context, room, handle, key string) {
 		w.mu.Unlock()
 
 		if waitCooldown > 0 {
+			timer := time.NewTimer(waitCooldown)
 			select {
-			case <-loopCtx.Done():
+			case <-bgCtx.Done():
+				timer.Stop()
 				w.finishFlight(key)
 				return
-			case <-time.After(waitCooldown):
+			case <-timer.C:
 			}
 		}
 
-		if snap, ok := w.shouldRun(loopCtx, room, handle, seq); ok {
-			runCtx, cancel := context.WithTimeout(loopCtx, w.RunTimeout)
-			err := w.exec.Wake(runCtx, WakeParams{
-				Driver:            snap.Driver,
-				Room:              room,
-				Handle:            handle,
-				ExternalSessionID: snap.ExternalSessionID,
-				CWD:               snap.CWD,
-				Sender:            sender,
-				Seq:               seq,
-				Meta:              snap.DriverMeta,
-			})
-			cancel()
-			if err != nil && loopCtx.Err() == nil {
+		if snap, ok := w.shouldRun(bgCtx, room, handle, seq); ok {
+			if err := w.execOneWake(bgCtx, snap, room, handle, sender, seq); err != nil && bgCtx.Err() == nil {
 				log.Printf("[waker] L3 wake failed for @%s in #%s (driver=%s): %v", handle, room, snap.Driver, err)
 			}
 		}
@@ -176,7 +205,7 @@ func (w *Waker) runLoop(bgCtx context.Context, room, handle, key string) {
 		w.mu.Lock()
 		fl = w.flights[key]
 		fl.lastRunEnd = time.Now()
-		if !fl.dirty || loopCtx.Err() != nil {
+		if !fl.dirty || bgCtx.Err() != nil {
 			fl.running = false
 			w.mu.Unlock()
 			return
@@ -185,11 +214,26 @@ func (w *Waker) runLoop(bgCtx context.Context, room, handle, key string) {
 		nextSeq := fl.lastSeq
 		w.mu.Unlock()
 
-		if _, ok := w.shouldRun(loopCtx, room, handle, nextSeq); !ok {
+		if _, ok := w.shouldRun(bgCtx, room, handle, nextSeq); !ok {
 			w.finishFlight(key)
 			return
 		}
 	}
+}
+
+func (w *Waker) execOneWake(bgCtx context.Context, snap TargetCheckSnapshot, room, handle, sender string, seq int64) error {
+	runCtx, cancel := context.WithTimeout(bgCtx, w.RunTimeout)
+	defer cancel()
+	return w.exec.Wake(runCtx, WakeParams{
+		Driver:            snap.Driver,
+		Room:              room,
+		Handle:            handle,
+		ExternalSessionID: snap.ExternalSessionID,
+		CWD:               snap.CWD,
+		Sender:            sender,
+		Seq:               seq,
+		Meta:              snap.DriverMeta,
+	})
 }
 
 func (w *Waker) finishFlight(key string) {
@@ -202,7 +246,7 @@ func (w *Waker) finishFlight(key string) {
 }
 
 func (w *Waker) shouldRun(ctx context.Context, room, handle string, targetSeq int64) (TargetCheckSnapshot, bool) {
-	if w.stopped() || ctx.Err() != nil || w.inspect == nil {
+	if ctx.Err() != nil || w.inspect == nil {
 		return TargetCheckSnapshot{}, false
 	}
 	snap, err := w.inspect(ctx, room, handle)

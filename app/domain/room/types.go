@@ -307,7 +307,7 @@ type WakeDispatchRequest struct {
 
 // WakeDispatcher is a narrow consumer-owned seam for optional L3 auto-wake when a target is not in L1/L2 wait.
 type WakeDispatcher interface {
-	DispatchWake(ctx context.Context, req WakeDispatchRequest) (DeliveryReceipt, bool)
+	DispatchWake(req WakeDispatchRequest) (DeliveryReceipt, bool)
 }
 
 // Store is the persistence contract required by room.Service (implemented by room/sqlite).

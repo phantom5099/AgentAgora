@@ -40,10 +40,10 @@
 
 | 你想做什么 | 去哪里 |
 | --- | --- |
-| 改 Go 后端（房间域、驱动/召唤域、MCP、HTTP/SSE、CLI、系统原语） | 先读 [app/AGENTS.md](app/AGENTS.md) |
+| 改 Go 后端（房间域、驱动/召唤域、MCP、HTTP/SSE、CLI、资源与错误规范） | 先读 [app/AGENTS.md](app/AGENTS.md) |
 | 查跨层架构与关键机制理由 | [docs/architecture.md](docs/architecture.md) |
 | 查对外 MCP 工具、投递回执与本地 HTTP/SSE 契约 | [docs/protocol.md](docs/protocol.md) |
-| 完成代码实现后执行独立复核 | [docs/review.md](docs/review.md) |
+| 完成代码实现后按 6 维 20 条标准执行独立复核 | [docs/review.md](docs/review.md) |
 
 ---
 
@@ -66,6 +66,7 @@
 2. **零私有硬耦合**：核心能力仅依赖标准 MCP 或 CLI；可选会话召入（`room_summon`）与 L3 唤醒必须保持在 `app/domain/harness` 的纯声明式配置模型（`exec` / `http` / `manual`）内，核心 `room` 域严禁感知具体 Agent 名称或驱动结构。
 3. **纯本地优先、Windows 一等公民**：守护进程默认仅绑定 `127.0.0.1`；涉及子进程启动、路径归一化、文件原子替换与 SQLite 打开方式时必须优先保证 Windows 正确性（无窗口、脱离父 Job Object 回退、沙盒只读日志降级）。
 4. **纯 Go 单二进制**：禁止引入需要 CGO/GCC 的依赖；严禁向 `agora mcp`（stdio 模式）的 `stdout` 输出任何日志文本。
+5. **资源、Context、Defer、内存安全与错误链路硬门槛**：所有 Go 代码必须满足 [app/AGENTS.md](app/AGENTS.md) §5 的 **6 维 20 条工程规范**（`Context` 全链路透传与后台超时上界、`defer` 与连接池/单连接 SQLite 纪律、零孤儿 Goroutine 与 `io.Pipe`/`WaitDelay` 防死锁、长驻 `map` 缩容与网络读取上界、锁内零阻塞 I/O 与随机临时文件原子落盘、错误源头定性与单向干净抛错链路），并由独立复核按 [docs/review.md](docs/review.md) 逐项验收。
 
 ---
 
@@ -101,8 +102,9 @@
 - **隔离与零残留**：测试必须独立、确定、不触碰真实宿主机守护进程或外部服务（必须用 `t.TempDir()`、`:memory:` 与 `t.Setenv` 隔离宿主环境变量）；临时脚本与测试房间验证完必须清理。
 - **常用命令**：
   ```powershell
+  golangci-lint run ./app/...
   go vet ./app/...
-  go test -v ./app/...
+  go test -count=1 -v ./app/...
   go build -o agora.exe ./app/cmd/agora
   ```
 

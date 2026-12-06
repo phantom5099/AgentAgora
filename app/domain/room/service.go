@@ -418,7 +418,7 @@ func (s *Service) Post(ctx context.Context, req PostRequest) (PostResponse, erro
 				continue
 			}
 			if !rm.IsLoopGuardPaused() && dispatcher != nil && m.Driver != "" {
-				if rec, handled := dispatcher.DispatchWake(ctx, WakeDispatchRequest{
+				if rec, handled := dispatcher.DispatchWake(WakeDispatchRequest{
 					Room:           rm.Name,
 					Member:         m,
 					HasLiveSession: m.SessionID != "" && m.Presence != PresenceOffline,
@@ -510,9 +510,13 @@ func (s *Service) Read(ctx context.Context, req ReadRequest) (ReadResponse, erro
 
 	if handle != "" {
 		if len(msgs) > 0 {
-			_ = s.store.AdvanceCursor(ctx, rn, handle, nextCursor, false)
+			if err := s.store.AdvanceCursor(ctx, rn, handle, nextCursor, false); err != nil {
+				return ReadResponse{}, err
+			}
 		} else {
-			_ = s.store.TouchMember(ctx, rn, handle)
+			if err := s.store.TouchMember(ctx, rn, handle); err != nil {
+				return ReadResponse{}, err
+			}
 		}
 	}
 
@@ -583,7 +587,9 @@ func (s *Service) Wait(ctx context.Context, req WaitRequest) (WaitResponse, erro
 	case err != nil:
 		return WaitResponse{}, err
 	default:
-		_ = s.store.TouchMember(ctx, rn, handle)
+		if err := s.store.TouchMember(ctx, rn, handle); err != nil {
+			return WaitResponse{}, err
+		}
 	}
 
 	afterSeq := member.ReadSeq
@@ -610,7 +616,9 @@ func (s *Service) Wait(ctx context.Context, req WaitRequest) (WaitResponse, erro
 			return nil, nil
 		}
 		nextCursor := msgs[len(msgs)-1].Seq
-		_ = s.store.AdvanceCursor(ctx, rn, handle, nextCursor, true)
+		if err := s.store.AdvanceCursor(ctx, rn, handle, nextCursor, true); err != nil {
+			return nil, err
+		}
 		return &WaitResponse{
 			Status:     "messages",
 			Room:       rn,
@@ -635,10 +643,11 @@ func (s *Service) Wait(ctx context.Context, req WaitRequest) (WaitResponse, erro
 	}
 	s.addWaiter(w)
 	roomClosed := false
-	cleanCtx := context.WithoutCancel(ctx)
 	defer func() {
 		s.removeWaiter(w)
 		if !roomClosed {
+			cleanCtx, cancelClean := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+			defer cancelClean()
 			if rNow, err := s.store.GetRoom(cleanCtx, rn); err == nil && !rNow.Closed {
 				_ = s.store.TouchMember(cleanCtx, rn, handle)
 			}
@@ -779,7 +788,7 @@ func (s *Service) CheckSummonTarget(ctx context.Context, roomName, handle string
 	}
 	if rm, err := s.store.GetRoom(ctx, rn); err == nil {
 		if rm.IsLoopGuardPaused() {
-			return "", "", fmt.Errorf("room %q loop guard is paused; run `agora resume %s` first", rn, rn)
+			return "", "", fmt.Errorf("%w: room %q loop guard is paused; run `agora resume %s` first", ErrRoomPaused, rn, rn)
 		}
 	} else if !errors.Is(err, ErrRoomNotFound) {
 		return "", "", err

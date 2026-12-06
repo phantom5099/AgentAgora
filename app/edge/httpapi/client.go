@@ -23,6 +23,16 @@ import (
 	"github.com/phantom5099/AgentAgora/app/platform/proc"
 )
 
+const maxClientResponseBytes = 16 << 20
+
+// RemoteError preserves the daemon HTTP status code alongside its structured error message.
+type RemoteError struct {
+	StatusCode int
+	Message    string
+}
+
+func (e *RemoteError) Error() string { return e.Message }
+
 // Client communicates with the local loopback AgentAgora daemon and self-heals across restarts.
 type Client struct {
 	mu           sync.RWMutex
@@ -58,6 +68,9 @@ func (c *Client) SetAutoHeal(fn func(ctx context.Context) (string, error)) {
 
 // DiscoverClient connects to an already-running local daemon without spawning a new process.
 func DiscoverClient(ctx context.Context, dataDir, explicitURL string) (*Client, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if explicitURL != "" {
 		cli := NewClient(explicitURL)
 		if err := cli.Health(ctx); err != nil {
@@ -69,24 +82,30 @@ func DiscoverClient(ctx context.Context, dataDir, explicitURL string) (*Client, 
 	if dataDir != "" {
 		if info, err := paths.ReadDaemonInfo(dataDir); err == nil {
 			cli := NewClient(info.BaseURL())
-			hctx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
-			herr := cli.Health(hctx)
-			cancel()
-			if herr == nil {
+			if err := probeHealth(ctx, cli, 1500*time.Millisecond); err == nil {
 				return cli, nil
+			}
+			if err := ctx.Err(); err != nil {
+				return nil, err
 			}
 		}
 	}
 
 	defaultURL := fmt.Sprintf("http://%s:%d", paths.DefaultHost, paths.DefaultPort)
 	cli := NewClient(defaultURL)
-	hctx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
-	err := cli.Health(hctx)
-	cancel()
-	if err == nil {
+	if err := probeHealth(ctx, cli, 1500*time.Millisecond); err == nil {
 		return cli, nil
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	return nil, errors.New("agentagora daemon is not running")
+}
+
+func probeHealth(ctx context.Context, cli *Client, timeout time.Duration) error {
+	hctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	return cli.Health(hctx)
 }
 
 // EnsureDaemon discovers a running daemon or transparently auto-starts one in the background.
@@ -108,11 +127,15 @@ func EnsureDaemon(ctx context.Context, dataDir, explicitURL string, port int) (*
 }
 
 func ensureDaemonOnce(ctx context.Context, dataDir, explicitURL string, port int) (*Client, error) {
-	if cli, err := DiscoverClient(ctx, dataDir, explicitURL); err == nil {
+	cli, discErr := DiscoverClient(ctx, dataDir, explicitURL)
+	if discErr == nil {
 		return cli, nil
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if explicitURL != "" {
-		return nil, fmt.Errorf("cannot reach explicit daemon URL %s", explicitURL)
+		return nil, discErr
 	}
 	if err := paths.EnsureDir(dataDir); err != nil {
 		return nil, err
@@ -137,7 +160,13 @@ func ensureDaemonOnce(ctx context.Context, dataDir, explicitURL string, port int
 		if cli, err := DiscoverClient(ctx, dataDir, ""); err == nil {
 			return cli, nil
 		}
-		time.Sleep(100 * time.Millisecond)
+		timer := time.NewTimer(100 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
 	}
 	return nil, fmt.Errorf("timed out waiting for agentagora daemon to start (check %s)", paths.DaemonLogFile(dataDir))
 }
@@ -186,18 +215,27 @@ func (c *Client) doJSON(ctx context.Context, httpCli *http.Client, method, path 
 	if err != nil {
 		return err
 	}
-	defer func() { _ = resp.Body.Close() }()
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+		_ = resp.Body.Close()
+	}()
 
-	data, err := io.ReadAll(resp.Body)
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxClientResponseBytes+1))
 	if err != nil {
 		return err
+	}
+	if int64(len(data)) > maxClientResponseBytes {
+		return fmt.Errorf("daemon response exceeds %d bytes", maxClientResponseBytes)
 	}
 	if resp.StatusCode >= 400 {
 		var ae apiError
 		if json.Unmarshal(data, &ae) == nil && ae.Error != "" {
-			return errors.New(ae.Error)
+			return &RemoteError{StatusCode: resp.StatusCode, Message: ae.Error}
 		}
-		return fmt.Errorf("daemon HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(data)))
+		return &RemoteError{
+			StatusCode: resp.StatusCode,
+			Message:    fmt.Sprintf("daemon HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(data))),
+		}
 	}
 	if respBody != nil && len(data) > 0 {
 		if err := json.Unmarshal(data, respBody); err != nil {
@@ -317,7 +355,8 @@ func (c *Client) Tail(ctx context.Context, roomName string, onMsg func(room.Mess
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode >= 400 {
-		raw, _ := io.ReadAll(resp.Body)
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
 		return fmt.Errorf("tail HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
 	}
 

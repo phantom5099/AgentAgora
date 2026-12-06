@@ -109,7 +109,9 @@ func (s *Store) SetState(ctx context.Context, roomName, key, value, updatedBy st
 	if err != nil {
 		return room.StateEntry{}, err
 	}
-	_, _ = tx.ExecContext(ctx, `UPDATE rooms SET updated_at = ? WHERE name = ?`, nowStr, rn)
+	if _, err := tx.ExecContext(ctx, `UPDATE rooms SET updated_at = ? WHERE name = ?`, nowStr, rn); err != nil {
+		return room.StateEntry{}, err
+	}
 	if err := tx.Commit(); err != nil {
 		return room.StateEntry{}, err
 	}
@@ -132,6 +134,9 @@ func (s *Store) DeleteState(ctx context.Context, roomName, key string) (bool, er
 	if err != nil {
 		return false, err
 	}
-	n, _ := res.RowsAffected()
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
 	return n > 0, nil
 }

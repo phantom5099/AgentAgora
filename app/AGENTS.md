@@ -55,7 +55,43 @@ app/cmd/agora ──► app/edge/{cli,httpapi,mcp} ──► app/domain/{room,ha
 
 ---
 
-## 5. 改动落点与验证命令
+## 5. 资源、Context、Defer、内存安全与错误链路规范（6 维 20 条）
+
+### 维度一：`context.Context` 传播与取消边界
+1. **首参全链路透传**：所有涉及网络（含 `net.Dialer.DialContext`）、SQL、子进程或阻塞等待的函数首参必须为 `ctx context.Context` 并向下游原样透传，严禁在调用链中途替换为 `context.Background()`，且不为纯内存无阻塞函数强加无用 `ctx` 形参。
+2. **后台脱钩双约束**：`context.WithoutCancel(reqCtx)` 仅允许在立即叠加 `context.WithTimeout`（毫秒/秒级上界）的前提下用于确定性收尾写库；任何跨请求存活的长时后台任务（`Summon` 异步执行、SSE 流排空、单飞 L3 `Waker`）必须统一从服务级生命周期根 `bgCtx` 派生（绝不夹带请求 `reqCtx` 值链），且每次外部轮次必须叠加 `context.WithTimeout` 硬上界。
+3. **取消函数与生命周期隔离**：每次 `context.WithCancel` / `WithTimeout` 下一行必须紧跟 `defer cancel()`；业务状态或队列结构体严禁存储单次请求的 `ctx`。
+4. **可中断等待**：带 `ctx` 的重试、退避与探活循环严禁调用裸 `time.Sleep`，且禁止在高频循环内使用 `time.After`；统一使用 `time.NewTimer` + `defer timer.Stop()` 配合 `select` 监听 `<-ctx.Done()`。
+
+### 维度二：`defer` 纪律与句柄/连接归还
+5. **禁循环内裸 `defer`**：严禁在 `for` 循环体内直接写 `defer` 关闭文件、连接、定时器或 `cancel()`；必须拆分为独立辅助函数或在当次迭代末尾显式释放。
+6. **先判错再注册 `defer`**：打开文件、发起 HTTP 请求、开启 SQL 查询/事务后，必须先判 `err != nil` 返回，确认资源非空后再紧跟 `defer Close()`。
+7. **HTTP 响应体排空与连接池复用**：非流式 HTTP 客户端在提前截断或丢弃 `resp.Body` 关闭前，必须执行 `io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))` 排空残余字节以使底层 TCP 连接归还 Keep-Alive 池；长连接 `text/event-stream`（SSE）流关闭时不得做阻塞排空，直接 `resp.Body.Close()` 立即断开连接。
+8. **单连接 SQLite 游标与事务铁律**：`sqlite.Store` 采用 `MaxOpenConns(1)`，严禁在 `rows.Close()` 之前在同一函数内发起任何第二次 `db.Query*` / `db.Exec*`（会导致连接池永久自死锁）；`for rows.Next()` 结束后必须检查 `rows.Err()`；`db.BeginTx` 成功后下一行必须写 `defer func() { _ = tx.Rollback() }()`。
+
+### 维度三：Goroutine、子进程与 `io.Pipe` 安全
+9. **零孤儿 Goroutine 与取消联动**：每个 `go func()` 必须具备确定性退出条件并绑定至服务 `Close()` / `Shutdown()`；`http.Server` 必须通过 `BaseContext` 在停机时主动取消在途长轮询/SSE 请求；`Summon` 阶段 C 同步窗口内若请求取消或失败触发回滚，必须同步 `cancelSpawn()` 终止已拉起的后台子进程或 HTTP/SSE 流。
+10. **零缓冲 `io.Pipe` 防死锁**：使用 `io.Pipe` 捕获子进程输出时，配置校验（如 `regexp.Compile`）必须在 `cmd.Start()` 前完成；若读端可能提前停止（如 `bufio.Scanner` 遇超长行返回 `ErrTooLong`），退出读协程前必须 `io.Copy(io.Discard, pr)` 持续排空至写端关闭，防止子进程写阻塞与父进程 `cmd.Wait()` 双向死锁。
+11. **子进程 `WaitDelay` 防句柄继承挂死**：所有 `exec.CommandContext` 启动的子进程必须设置 `cmd.WaitDelay`（如 `3 * time.Second`），防止被唤醒工具派生的后台孙进程继承标准流句柄后无限期挂死 `cmd.Wait()`。
+
+### 维度四：内存回收与防无界膨胀
+12. **长驻 `map` 键清理与缩容重建**：长生命周期 `map`（MCP 会话记忆、单飞 `Waker` 槽位、房间 Waiter 表）在子集合清空、成员离线或会话断开时必须 `delete` 顶层键，活跃会话每次访问刷新 `lastSeen`；动态键集合超阈值做空闲淘汰后必须用 `make` + `maps.Copy` 重建新 `map` 交还底层 bucket 内存。
+13. **网络与驱动 I/O 强制字节上界**：HTTP 服务端必须配置 `IdleTimeout` 并在解码请求体前套 `http.MaxBytesReader`；HTTP 客户端与驱动非流式响应读取严禁裸调 `io.ReadAll(resp.Body)`，必须套 `io.LimitReader(r, limit+1)` 并对超限显式报错。
+14. **大切片局部截取防钉死底层数组**：从 MB 级响应缓冲或超长日志行截取需长期驻留内存的短字段时，必须拷贝为独立字符串/切片，防止小引用钉死整块底层大数组阻碍 GC 回收。
+
+### 维度五：锁粒度与并发落盘一致性
+15. **锁内零慢操作**：持有 `sync.Mutex` / `sync.RWMutex` 期间仅允许纯内存读写与非阻塞通知（如 `close(ch)`），严禁在持锁状态下执行磁盘读写、网络请求、SQL 查询、子进程启动或阻塞式 `chan` 发送；并发内存快照持久化须由独立 `persistMu` 串行落盘最新状态。
+16. **随机临时文件与 Windows 原子替换**：并发写配置文件必须通过 `os.CreateTemp(dir, base+".tmp.*")` 创建同目录随机临时文件并校验 `Write` + `Close` 无错后再替换（严禁提前 `os.Remove` 目标文件破坏读原子性）；Windows 下须加进程内互斥锁并配合带随机抖动的 `os.Rename` 重试以消除 `MoveFileExW` 瞬时句柄竞争。
+
+### 维度六：错误分类与抛错链路
+17. **源头定性，严禁上层一刀切重贴标签**：领域哨兵错误（`ErrInvalidArgument` 客户端入参非法 → `400`、`ErrRoomNotFound` / `ErrMemberNotFound` 资源不存在 → `404`、`ErrHandleInUse` / `ErrVersionConflict` / `ErrRoomPaused` 状态冲突 → `409`、`ErrDriverConfig` 本地配置语法损坏 → `500`、`ErrDriverUnavailable` 外部宿主/环境不可达 → `503`）必须在**最早获知失败性质的原发点**用 `%w` 标记；严禁在上层聚合入口对整段下游调用无差别重包为 `ErrInvalidArgument`，防止把运行时故障或配置错误伪装成客户端参数错误。
+18. **单向透传与按层添义，严禁无意义拦截套壳**：中间层若无恢复动作且无新增跨层定位信息，必须直接 `return err` 原样上抛；确需补充边界上下文时仅用单层 `%w` 包装保留错误链，严禁每层机械 catch-and-rewrap 制造重复前缀，更严禁在显式目标连接失败时丢弃底层根因 `err` 另造无 `%w` 的笼统新错。
+19. **严禁混淆取消/超时与业务失败**：在执行端口轮换重试、备用命令回退（`Wake.Fallback`）、守护探活或 CLI 沙盒本地降级前，必须先判 `ctx.Err() != nil`（或 `errors.Is` 匹配 `context.Canceled` / `DeadlineExceeded`）并原样返回，严禁将取消或超时当作“服务未运行/参数非法”吞掉后触发二次重试或错误降级。
+20. **禁静默吞错与回滚双错合并**：SQL 事务内外的写语句、显式环境落盘（`env-sync`）与主路径元数据绑定（`BindMemberDriver`）必须显式检查并返回 `err`，严禁用 `_ =` 静默忽略后返回成功假象；当主操作失败且回滚清理（`RollbackSummon`）亦报错时，必须用 `errors.Join(err, rollbackErr)` 合并返回，既保留主错哨兵链又不掩盖回滚异常。
+
+---
+
+## 6. 改动落点与验证命令
 
 | 你想做什么 | 去哪里 |
 | --- | --- |
@@ -69,11 +105,12 @@ app/cmd/agora ──► app/edge/{cli,httpapi,mcp} ──► app/domain/{room,ha
 
 ```powershell
 # 跑指定模块最小验证（禁止在仓库根跑 ./...，防止误扫未来 web/node_modules）
-go test -v ./app/domain/room/...
-go test -v ./app/domain/harness/...
+go test -count=1 -v ./app/domain/room/...
+go test -count=1 -v ./app/domain/harness/...
 
-# 静态架构守卫 + 全量后端验证 + 单二进制构建
+# 静态门禁 + 架构守卫 + 全量后端验证 + 单二进制构建
+golangci-lint run ./app/...
 go vet ./app/...
-go test -v ./app/...
+go test -count=1 -v ./app/...
 go build -o agora.exe ./app/cmd/agora
 ```

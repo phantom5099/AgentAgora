@@ -8,10 +8,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
@@ -41,8 +43,9 @@ type SummonBackend interface {
 }
 
 type sessionMem struct {
-	defaultRoom   string
-	handlesByRoom map[string]map[string]struct{}
+	defaultRoom      string
+	handlesByRoom    map[string]map[string]struct{}
+	lastSeenUnixNano atomic.Int64
 }
 
 // Instance wraps an *sdkmcp.Server and tracks per-MCP-session room/handle defaults safely.
@@ -143,13 +146,31 @@ func (i *Instance) detectHarness(req *sdkmcp.CallToolRequest, explicit string) s
 }
 
 func (i *Instance) rememberJoin(sessID, roomName, handle string) {
+	nowNano := time.Now().UnixNano()
 	i.mu.Lock()
 	defer i.mu.Unlock()
+	if len(i.sessions) > 128 {
+		cutoffNano := time.Now().Add(-2 * time.Hour).UnixNano()
+		swept := false
+		for id, entry := range i.sessions {
+			seen := entry.lastSeenUnixNano.Load()
+			if id != sessID && seen > 0 && seen < cutoffNano {
+				delete(i.sessions, id)
+				swept = true
+			}
+		}
+		if swept {
+			compacted := make(map[string]*sessionMem, len(i.sessions))
+			maps.Copy(compacted, i.sessions)
+			i.sessions = compacted
+		}
+	}
 	sm := i.sessions[sessID]
 	if sm == nil {
 		sm = &sessionMem{handlesByRoom: make(map[string]map[string]struct{})}
 		i.sessions[sessID] = sm
 	}
+	sm.lastSeenUnixNano.Store(nowNano)
 	sm.defaultRoom = roomName
 	if sm.handlesByRoom[roomName] == nil {
 		sm.handlesByRoom[roomName] = make(map[string]struct{})
@@ -177,12 +198,15 @@ func (i *Instance) forgetJoin(sessID, roomName, handle string) {
 			break
 		}
 	}
+	if len(sm.handlesByRoom) == 0 && sm.defaultRoom == "" {
+		delete(i.sessions, sessID)
+	}
 }
 
 func (i *Instance) forgetRoom(roomName string) {
 	i.mu.Lock()
 	defer i.mu.Unlock()
-	for _, sm := range i.sessions {
+	for sessID, sm := range i.sessions {
 		delete(sm.handlesByRoom, roomName)
 		if sm.defaultRoom == roomName {
 			sm.defaultRoom = ""
@@ -190,6 +214,9 @@ func (i *Instance) forgetRoom(roomName string) {
 				sm.defaultRoom = r
 				break
 			}
+		}
+		if len(sm.handlesByRoom) == 0 && sm.defaultRoom == "" {
+			delete(i.sessions, sessID)
 		}
 	}
 }
@@ -200,6 +227,7 @@ func (i *Instance) resolveRoomAndHandle(sessID, roomIn, handleIn string, require
 	sm := i.sessions[sessID]
 	var defRoom string
 	if sm != nil {
+		sm.lastSeenUnixNano.Store(time.Now().UnixNano())
 		defRoom = sm.defaultRoom
 	}
 	roomRaw := strings.TrimSpace(roomIn)
@@ -218,7 +246,7 @@ func (i *Instance) resolveRoomAndHandle(sessID, roomIn, handleIn string, require
 	i.mu.RUnlock()
 
 	if roomRaw == "" {
-		return "", "", fmt.Errorf("room is required (call room_join first or pass room explicitly)")
+		return "", "", fmt.Errorf("%w: room is required (call room_join first or pass room explicitly)", room.ErrInvalidArgument)
 	}
 	normRoom, err := room.NormalizeRoom(roomRaw)
 	if err != nil {
@@ -232,11 +260,11 @@ func (i *Instance) resolveRoomAndHandle(sessID, roomIn, handleIn string, require
 			handle = knownHandles[0]
 		case 0:
 			if requireHandle {
-				return "", "", fmt.Errorf("handle is required for room %q (call room_join first or pass handle explicitly)", normRoom)
+				return "", "", fmt.Errorf("%w: handle is required for room %q (call room_join first or pass handle explicitly)", room.ErrInvalidArgument, normRoom)
 			}
 		default:
 			if requireHandle {
-				return "", "", fmt.Errorf("multiple handles (%s) share this MCP connection in room %q; pass handle explicitly", strings.Join(knownHandles, ", "), normRoom)
+				return "", "", fmt.Errorf("%w: multiple handles (%s) share this MCP connection in room %q; pass handle explicitly", room.ErrInvalidArgument, strings.Join(knownHandles, ", "), normRoom)
 			}
 		}
 	}

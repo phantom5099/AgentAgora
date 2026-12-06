@@ -120,8 +120,8 @@ func (b *roomHarnessBridge) InspectWakeTarget(ctx context.Context, roomName, han
 	}, nil
 }
 
-func (b *roomHarnessBridge) DispatchWake(ctx context.Context, req room.WakeDispatchRequest) (room.DeliveryReceipt, bool) {
-	out, handled := b.harnesses.EvaluateWake(ctx, harness.WakeEvalInput{
+func (b *roomHarnessBridge) DispatchWake(req room.WakeDispatchRequest) (room.DeliveryReceipt, bool) {
+	out, handled := b.harnesses.EvaluateWake(harness.WakeEvalInput{
 		Room:              req.Room,
 		Handle:            req.Member.Handle,
 		Driver:            req.Member.Driver,
@@ -173,7 +173,7 @@ func runServe(ctx context.Context, args []string) error {
 
 	roomSvc := room.NewService(st)
 	bridge := &roomHarnessBridge{rooms: roomSvc}
-	harnessSvc := harness.NewService(harness.NewRegistry(dataDir), bridge)
+	harnessSvc := harness.NewService(ctx, harness.NewRegistry(dataDir), bridge)
 	defer harnessSvc.Close()
 	bridge.harnesses = harnessSvc
 	roomSvc.SetWakeDispatcher(bridge)

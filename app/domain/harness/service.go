@@ -4,13 +4,19 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"strings"
+	"time"
 
 	"github.com/phantom5099/AgentAgora/app/platform/paths"
 )
 
-// ErrInvalidArgument marks malformed summon or driver inputs so HTTP edges map them to 400 Bad Request.
-var ErrInvalidArgument = errors.New("invalid argument")
+// Domain sentinel errors classified at the origin so HTTP/CLI edges map failure causes accurately.
+var (
+	ErrInvalidArgument   = errors.New("invalid argument")
+	ErrDriverConfig      = errors.New("invalid driver configuration")
+	ErrDriverUnavailable = errors.New("driver runtime unavailable")
+)
 
 // ListDriversResponse wraps probed driver availability statuses.
 type ListDriversResponse struct {
@@ -101,12 +107,12 @@ type Service struct {
 	cancelBG context.CancelFunc
 }
 
-// NewService constructs a concrete harness service wired to room via RoomPort.
-func NewService(registry *Registry, roomPort RoomPort) *Service {
+// NewService constructs a concrete harness service bound to parentCtx and wired to room via RoomPort.
+func NewService(parentCtx context.Context, registry *Registry, roomPort RoomPort) *Service {
 	if registry == nil {
 		registry = NewRegistry("")
 	}
-	bgCtx, cancelBG := context.WithCancel(context.Background())
+	bgCtx, cancelBG := context.WithCancel(parentCtx)
 	var inspect WakeInspector
 	if roomPort != nil {
 		inspect = roomPort.InspectWakeTarget
@@ -114,7 +120,7 @@ func NewService(registry *Registry, roomPort RoomPort) *Service {
 	return &Service{
 		registry: registry,
 		room:     roomPort,
-		waker:    NewWaker(registry, inspect),
+		waker:    NewWaker(bgCtx, registry, inspect),
 		bgCtx:    bgCtx,
 		cancelBG: cancelBG,
 	}
@@ -142,12 +148,12 @@ func (s *Service) ListDrivers(ctx context.Context) (ListDriversResponse, error) 
 }
 
 // SyncEnv updates and persists whitelisted harness environment variables.
-func (s *Service) SyncEnv(vars map[string]string) {
-	s.registry.UpdateAmbientEnv(vars)
+func (s *Service) SyncEnv(vars map[string]string) error {
+	return s.registry.UpdateAmbientEnv(vars)
 }
 
 // EvaluateWake encapsulates all driver-specific wake rules without leaking DriverSpec internals to room.
-func (s *Service) EvaluateWake(ctx context.Context, in WakeEvalInput) (WakeOutcome, bool) {
+func (s *Service) EvaluateWake(in WakeEvalInput) (WakeOutcome, bool) {
 	spec, err := s.registry.GetSpec(in.Driver)
 	if err != nil {
 		if in.WakePolicy == "auto" {
@@ -182,7 +188,7 @@ func (s *Service) EvaluateWake(ctx context.Context, in WakeEvalInput) (WakeOutco
 			Note:   fmt.Sprintf("message queued; target @%s has no bound external_session_id yet", in.Handle),
 		}, true
 	}
-	status := s.waker.Trigger(ctx, in.Room, in.Handle, in.Sender, in.Seq)
+	status := s.waker.Trigger(in.Room, in.Handle, in.Sender, in.Seq)
 	return WakeOutcome{
 		Status: status,
 		Note:   fmt.Sprintf("driver=%s session=%s", spec.Name, in.ExternalSessionID),
@@ -222,10 +228,7 @@ func (s *Service) Summon(ctx context.Context, req SummonRequest) (SummonResponse
 		Task:    taskPrompt,
 	})
 	if err != nil {
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			return SummonResponse{}, err
-		}
-		return SummonResponse{}, fmt.Errorf("%w: %w", ErrInvalidArgument, err)
+		return SummonResponse{}, err
 	}
 
 	canonicalDriver := prep.Spec.Name
@@ -266,12 +269,19 @@ func (s *Service) Summon(ctx context.Context, req SummonRequest) (SummonResponse
 	}
 
 	// Phase C: Start turn; roll back Phase B if startup fails synchronously before handshake.
-	cleanCtx := context.WithoutCancel(ctx)
-	outcome, err := s.registry.StartPreparedSpawn(ctx, s.bgCtx, prep, func(sid string) {
-		_ = s.room.BindMemberDriver(cleanCtx, rn, handle, canonicalDriver, sid, wakePol, meta)
+	outcome, err := s.registry.StartPreparedSpawn(ctx, s.bgCtx, prep, func(cbCtx context.Context, sid string) {
+		bindCtx, cancelBind := context.WithTimeout(cbCtx, 3*time.Second)
+		defer cancelBind()
+		if berr := s.room.BindMemberDriver(bindCtx, rn, handle, canonicalDriver, sid, wakePol, meta); berr != nil && cbCtx.Err() == nil {
+			log.Printf("[harness] async bind external_session_id for @%s in #%s failed: %v", handle, rn, berr)
+		}
 	})
 	if err != nil {
-		_ = s.room.RollbackSummon(cleanCtx, stageToken)
+		rbCtx, cancelRB := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+		defer cancelRB()
+		if rbErr := s.room.RollbackSummon(rbCtx, stageToken); rbErr != nil {
+			return SummonResponse{}, errors.Join(err, fmt.Errorf("rollback staged summon: %w", rbErr))
+		}
 		return SummonResponse{}, err
 	}
 
@@ -279,7 +289,9 @@ func (s *Service) Summon(ctx context.Context, req SummonRequest) (SummonResponse
 		if outcome.ResolvedBaseURL != "" {
 			meta["base_url"] = outcome.ResolvedBaseURL
 		}
-		_ = s.room.BindMemberDriver(ctx, rn, handle, canonicalDriver, outcome.ExternalSessionID, wakePol, meta)
+		if err := s.room.BindMemberDriver(ctx, rn, handle, canonicalDriver, outcome.ExternalSessionID, wakePol, meta); err != nil {
+			return SummonResponse{}, fmt.Errorf("bind member driver: %w", err)
+		}
 	}
 
 	return SummonResponse{

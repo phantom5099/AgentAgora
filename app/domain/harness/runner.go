@@ -118,15 +118,23 @@ func captureAllowedEnv(environ []string) map[string]string {
 	return out
 }
 
+const (
+	maxDriverBodyBytes      = 4 << 20
+	DefaultSpawnTurnTimeout = 15 * time.Minute
+)
+
 // Registry manages loaded DriverSpecs, persisted ambient host environment, HTTP auto-start, and execution.
 type Registry struct {
 	dataDir     string
 	driversPath string
 	mu          sync.RWMutex
 	ambientEnv  map[string]string
+	persistMu   sync.Mutex
 	autoStartMu sync.Mutex
 	httpClient  *http.Client
 	sseClient   *http.Client
+
+	SpawnTurnTimeout time.Duration
 }
 
 // NewRegistry creates a concrete driver registry rooted at dataDir.
@@ -136,18 +144,19 @@ func NewRegistry(dataDir string) *Registry {
 		dp = paths.DriversFile(dataDir)
 	}
 	return &Registry{
-		dataDir:     dataDir,
-		driversPath: dp,
-		ambientEnv:  paths.ReadAmbientEnv(dataDir),
-		httpClient:  &http.Client{Timeout: 8 * time.Second},
-		sseClient:   &http.Client{Timeout: 0},
+		dataDir:          dataDir,
+		driversPath:      dp,
+		ambientEnv:       paths.ReadAmbientEnv(dataDir),
+		httpClient:       &http.Client{Timeout: 8 * time.Second},
+		sseClient:        &http.Client{Timeout: 0},
+		SpawnTurnTimeout: DefaultSpawnTurnTimeout,
 	}
 }
 
 // UpdateAmbientEnv merges and persists whitelisted harness environment variables.
-func (r *Registry) UpdateAmbientEnv(vars map[string]string) {
+func (r *Registry) UpdateAmbientEnv(vars map[string]string) error {
 	if len(vars) == 0 {
-		return
+		return nil
 	}
 	r.mu.Lock()
 	changed := false
@@ -165,13 +174,19 @@ func (r *Registry) UpdateAmbientEnv(vars map[string]string) {
 			}
 		}
 	}
-	snap := make(map[string]string, len(r.ambientEnv))
-	maps.Copy(snap, r.ambientEnv)
 	r.mu.Unlock()
 
 	if changed && r.dataDir != "" {
-		_ = paths.WriteAmbientEnv(r.dataDir, snap)
+		r.persistMu.Lock()
+		r.mu.RLock()
+		snap := make(map[string]string, len(r.ambientEnv))
+		maps.Copy(snap, r.ambientEnv)
+		r.mu.RUnlock()
+		err := paths.WriteAmbientEnv(r.dataDir, snap)
+		r.persistMu.Unlock()
+		return err
 	}
+	return nil
 }
 
 func (r *Registry) mergedEnv() map[string]string {
@@ -240,17 +255,18 @@ func ResolveBinary(candidates []string, env map[string]string) (string, error) {
 			return p, nil
 		}
 	}
-	return "", fmt.Errorf("executable not found among candidates: %v", candidates)
+	return "", fmt.Errorf("%w: executable not found among candidates: %v", ErrDriverUnavailable, candidates)
 }
 
-func checkEndpointTCP(addr string) bool {
+func checkEndpointTCP(ctx context.Context, addr string) bool {
 	addr = strings.TrimSpace(addr)
 	addr = strings.TrimPrefix(addr, "http://")
 	addr = strings.TrimPrefix(addr, "https://")
-	if addr == "" {
+	if addr == "" || ctx.Err() != nil {
 		return false
 	}
-	conn, err := net.DialTimeout("tcp", addr, 800*time.Millisecond)
+	dialer := net.Dialer{Timeout: 800 * time.Millisecond}
+	conn, err := dialer.DialContext(ctx, "tcp", addr)
 	if err != nil {
 		return false
 	}
@@ -292,7 +308,7 @@ func (r *Registry) GetSpec(name string) (DriverSpec, error) {
 			parts = append(parts, n)
 		}
 	}
-	return DriverSpec{}, fmt.Errorf("unknown driver %q; available drivers: %s", name, strings.Join(parts, ", "))
+	return DriverSpec{}, fmt.Errorf("%w: unknown driver %q; available drivers: %s", ErrInvalidArgument, name, strings.Join(parts, ", "))
 }
 
 type portFileInfo struct {
@@ -306,15 +322,20 @@ func (r *Registry) resolveBaseURL(ctx context.Context, spec DriverSpec, explicit
 	}
 
 	checkAlive := func(base string, timeout time.Duration) bool {
-		u, err := url.Parse(base)
-		if err == nil && u.Host != "" {
-			conn, derr := net.DialTimeout("tcp", u.Host, timeout)
+		if ctx.Err() != nil {
+			return false
+		}
+		if spec.HealthPath == "" {
+			u, err := url.Parse(base)
+			if err != nil || u.Host == "" {
+				return false
+			}
+			dialer := net.Dialer{Timeout: timeout}
+			conn, derr := dialer.DialContext(ctx, "tcp", u.Host)
 			if derr != nil {
 				return false
 			}
 			_ = conn.Close()
-		}
-		if spec.HealthPath == "" {
 			return true
 		}
 		hctx, cancel := context.WithTimeout(ctx, timeout)
@@ -327,6 +348,7 @@ func (r *Registry) resolveBaseURL(ctx context.Context, spec DriverSpec, explicit
 		if err != nil {
 			return false
 		}
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64*1024))
 		_ = resp.Body.Close()
 		return resp.StatusCode < 500
 	}
@@ -375,7 +397,10 @@ func (r *Registry) resolveBaseURL(ctx context.Context, spec DriverSpec, explicit
 						return fmt.Sprintf("%s://%s:%d", u.Scheme, host, basePort+i), nil
 					}
 				}
-				return "", fmt.Errorf("no running %s service found on %s:%d..%d", spec.Name, host, basePort, basePort+maxProbe-1)
+				if err := ctx.Err(); err != nil {
+					return "", err
+				}
+				return "", fmt.Errorf("%w: no running %s service found on %s:%d..%d", ErrDriverUnavailable, spec.Name, host, basePort, basePort+maxProbe-1)
 			}
 			if checkAlive(spec.DefaultBaseURL, 800*time.Millisecond) {
 				return strings.TrimRight(spec.DefaultBaseURL, "/"), nil
@@ -430,7 +455,7 @@ func (r *Registry) resolveOrAutoStartBaseURL(ctx context.Context, spec DriverSpe
 		logPath = filepath.Join(r.dataDir, fmt.Sprintf("driver-%s.log", spec.Name))
 	}
 	if _, serr := proc.StartDetached(bin, args, workDir, envMapToSlice(merged), logPath); serr != nil {
-		return "", fmt.Errorf("auto-start %s: %w", spec.Name, serr)
+		return "", fmt.Errorf("%w: auto-start %s: %w", ErrDriverUnavailable, spec.Name, serr)
 	}
 
 	timeoutSec := as.ReadyTimeoutSec
@@ -445,9 +470,11 @@ func (r *Registry) resolveOrAutoStartBaseURL(ctx context.Context, spec DriverSpe
 		if readyBase, rerr := r.resolveBaseURL(ctx, spec, "", env); rerr == nil && readyBase != "" {
 			return readyBase, nil
 		}
-		time.Sleep(200 * time.Millisecond)
+		if err := sleepContext(ctx, 200*time.Millisecond); err != nil {
+			return "", err
+		}
 	}
-	return "", fmt.Errorf("timed out after %ds waiting for auto-started %s service to become ready", timeoutSec, spec.Name)
+	return "", fmt.Errorf("%w: timed out after %ds waiting for auto-started %s service to become ready", ErrDriverUnavailable, timeoutSec, spec.Name)
 }
 
 // ProbeAll evaluates live availability of all built-in and user-configured drivers.
@@ -502,7 +529,7 @@ func (r *Registry) ProbeAll(ctx context.Context) ([]DriverStatus, error) {
 			if missingEnv {
 				break
 			}
-			if sp.EndpointEnv != "" && !checkEndpointTCP(env[sp.EndpointEnv]) {
+			if sp.EndpointEnv != "" && !checkEndpointTCP(ctx, env[sp.EndpointEnv]) {
 				st.Available = false
 				st.Note = fmt.Sprintf("stale or unreachable %s=%s (run `agora env-sync` in %s)", sp.EndpointEnv, env[sp.EndpointEnv], sp.Name)
 				break
@@ -606,16 +633,37 @@ func (r *Registry) PrepareSpawn(ctx context.Context, p SpawnParams) (*PreparedSp
 	env := r.mergedEnv()
 	for _, reqKey := range spec.RequiredEnv {
 		if strings.TrimSpace(env[reqKey]) == "" {
-			return nil, fmt.Errorf("driver %q requires ambient environment variable %s (run `agora env-sync` inside %s or enable its sidecar)", spec.Name, reqKey, spec.Name)
+			return nil, fmt.Errorf("%w: driver %q requires ambient environment variable %s (run `agora env-sync` inside %s or enable its sidecar)", ErrDriverUnavailable, spec.Name, reqKey, spec.Name)
 		}
 	}
-	if spec.EndpointEnv != "" && !checkEndpointTCP(env[spec.EndpointEnv]) {
-		return nil, fmt.Errorf("driver %q ambient endpoint %s=%s is unreachable (host may have restarted; run `agora env-sync` inside %s)", spec.Name, spec.EndpointEnv, env[spec.EndpointEnv], spec.Name)
+	if spec.EndpointEnv != "" && !checkEndpointTCP(ctx, env[spec.EndpointEnv]) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return nil, fmt.Errorf("%w: driver %q ambient endpoint %s=%s is unreachable (host may have restarted; run `agora env-sync` inside %s)", ErrDriverUnavailable, spec.Name, spec.EndpointEnv, env[spec.EndpointEnv], spec.Name)
+	}
+
+	for _, reItem := range []struct {
+		label string
+		expr  string
+	}{
+		{"spawn", spec.Spawn.ExtractRegex},
+		{"wake", actionRegex(spec.Wake)},
+		{"wake.fallback", fallbackRegex(spec.Wake)},
+	} {
+		if reItem.expr != "" {
+			if _, err := regexp.Compile(reItem.expr); err != nil {
+				return nil, fmt.Errorf("%w: driver %q invalid %s extract_regex: %w", ErrDriverConfig, spec.Name, reItem.label, err)
+			}
+		}
 	}
 
 	actMode := spec.Spawn.Mode
 	if actMode == "" {
 		actMode = spec.Mode
+	}
+	if actMode != ModeExec && actMode != ModeHTTP {
+		return nil, fmt.Errorf("%w: unsupported spawn action mode %q for driver %q", ErrInvalidArgument, actMode, spec.Name)
 	}
 
 	var resolvedBin string
@@ -644,15 +692,21 @@ func (r *Registry) PrepareSpawn(ctx context.Context, p SpawnParams) (*PreparedSp
 
 	if spec.PreflightGet != nil {
 		if err := r.runPreflight(ctx, *spec.PreflightGet, &td); err != nil {
-			if strings.TrimSpace(p.BaseURL) != "" {
-				return nil, fmt.Errorf("driver %q preflight failed against explicit base_url %s: %w (hint: if target service was started inside a sandboxed shell, host loopback traffic may be blocked by sandbox firewall rules; omit base_url so AgentAgora can discover/auto-start it on the host)", spec.Name, p.BaseURL, err)
+			if isContextOrConfigErr(err) {
+				return nil, err
 			}
-			return nil, fmt.Errorf("driver %q preflight failed: %w", spec.Name, err)
+			if strings.TrimSpace(p.BaseURL) != "" {
+				return nil, fmt.Errorf("%w: driver %q preflight failed against explicit base_url %s: %w (hint: if target service was started inside a sandboxed shell, host loopback traffic may be blocked by sandbox firewall rules; omit base_url so AgentAgora can discover/auto-start it on the host)", ErrDriverUnavailable, spec.Name, p.BaseURL, err)
+			}
+			return nil, fmt.Errorf("%w: driver %q preflight failed: %w", ErrDriverUnavailable, spec.Name, err)
 		}
 	}
 	for _, pf := range spec.Spawn.Preflight {
 		if err := r.runPreflight(ctx, pf, &td); err != nil {
-			return nil, fmt.Errorf("driver %q spawn preflight failed: %w", spec.Name, err)
+			if isContextOrConfigErr(err) {
+				return nil, err
+			}
+			return nil, fmt.Errorf("%w: driver %q spawn preflight failed: %w", ErrDriverUnavailable, spec.Name, err)
 		}
 	}
 
@@ -674,7 +728,7 @@ func (r *Registry) PrepareSpawn(ctx context.Context, p SpawnParams) (*PreparedSp
 }
 
 // StartPreparedSpawn launches a validated spawn action and waits briefly for session ID or instant error.
-func (r *Registry) StartPreparedSpawn(reqCtx context.Context, backgroundCtx context.Context, prep *PreparedSpawn, onSessionID func(string)) (SpawnOutcome, error) {
+func (r *Registry) StartPreparedSpawn(reqCtx context.Context, backgroundCtx context.Context, prep *PreparedSpawn, onSessionID func(context.Context, string)) (SpawnOutcome, error) {
 	if prep.ManualOutcome != nil {
 		return *prep.ManualOutcome, nil
 	}
@@ -682,14 +736,14 @@ func (r *Registry) StartPreparedSpawn(reqCtx context.Context, backgroundCtx cont
 	sidCh := make(chan string, 1)
 	errCh := make(chan error, 1)
 	var reported sync.Once
-	reportSID := func(id string) {
+	reportSID := func(cbCtx context.Context, id string) {
 		id = strings.TrimSpace(id)
 		if id == "" {
 			return
 		}
 		reported.Do(func() {
 			if onSessionID != nil {
-				onSessionID(id)
+				onSessionID(cbCtx, id)
 			}
 			select {
 			case sidCh <- id:
@@ -698,14 +752,27 @@ func (r *Registry) StartPreparedSpawn(reqCtx context.Context, backgroundCtx cont
 		})
 	}
 	if prep.PreAssignedID != "" && onSessionID != nil {
-		onSessionID(prep.PreAssignedID)
+		onSessionID(reqCtx, prep.PreAssignedID)
 	}
+
+	turnTimeout := r.SpawnTurnTimeout
+	if turnTimeout <= 0 {
+		turnTimeout = DefaultSpawnTurnTimeout
+	}
+
+	spawnCtx, cancelSpawn := context.WithCancel(backgroundCtx)
 
 	switch prep.ActionMode {
 	case ModeExec:
 		go func() {
-			if err := r.runExecAction(backgroundCtx, prep.ResolvedBin, *prep.Spec.Spawn, prep.TD, reportSID); err != nil {
-				if backgroundCtx.Err() == nil {
+			turnCtx, cancelTurn := context.WithTimeout(spawnCtx, turnTimeout)
+			defer func() {
+				cancelTurn()
+				cancelSpawn()
+			}()
+			onID := func(id string) { reportSID(turnCtx, id) }
+			if err := r.runExecAction(turnCtx, prep.ResolvedBin, *prep.Spec.Spawn, prep.TD, onID); err != nil {
+				if spawnCtx.Err() == nil {
 					log.Printf("[harness] spawn exec failed for @%s in #%s (driver=%s): %v",
 						prep.TD.Handle, prep.TD.Room, prep.Spec.Name, err)
 				}
@@ -718,8 +785,14 @@ func (r *Registry) StartPreparedSpawn(reqCtx context.Context, backgroundCtx cont
 
 	case ModeHTTP:
 		go func() {
-			if err := r.runHTTPAction(backgroundCtx, *prep.Spec.Spawn, prep.TD, reportSID); err != nil {
-				if backgroundCtx.Err() == nil {
+			turnCtx, cancelTurn := context.WithTimeout(spawnCtx, turnTimeout)
+			defer func() {
+				cancelTurn()
+				cancelSpawn()
+			}()
+			onID := func(id string) { reportSID(turnCtx, id) }
+			if err := r.runHTTPAction(turnCtx, *prep.Spec.Spawn, prep.TD, onID); err != nil {
+				if spawnCtx.Err() == nil {
 					log.Printf("[harness] spawn HTTP failed for @%s in #%s (driver=%s): %v",
 						prep.TD.Handle, prep.TD.Room, prep.Spec.Name, err)
 				}
@@ -731,14 +804,21 @@ func (r *Registry) StartPreparedSpawn(reqCtx context.Context, backgroundCtx cont
 		}()
 
 	default:
-		return SpawnOutcome{}, fmt.Errorf("unsupported driver action mode %q", prep.ActionMode)
+		cancelSpawn()
+		return SpawnOutcome{}, fmt.Errorf("%w: unsupported driver action mode %q", ErrInvalidArgument, prep.ActionMode)
 	}
 
 	if prep.PreAssignedID != "" {
+		preTimer := time.NewTimer(250 * time.Millisecond)
+		defer preTimer.Stop()
 		select {
 		case err := <-errCh:
+			cancelSpawn()
 			return SpawnOutcome{}, err
-		case <-time.After(250 * time.Millisecond):
+		case <-reqCtx.Done():
+			cancelSpawn()
+			return SpawnOutcome{}, reqCtx.Err()
+		case <-preTimer.C:
 			return SpawnOutcome{
 				Status:            "spawned",
 				ExternalSessionID: prep.PreAssignedID,
@@ -757,6 +837,7 @@ func (r *Registry) StartPreparedSpawn(reqCtx context.Context, backgroundCtx cont
 			ResolvedBaseURL:   prep.ResolvedURL,
 		}, nil
 	case err := <-errCh:
+		cancelSpawn()
 		return SpawnOutcome{}, err
 	case <-waitTimer.C:
 		return SpawnOutcome{
@@ -765,6 +846,7 @@ func (r *Registry) StartPreparedSpawn(reqCtx context.Context, backgroundCtx cont
 			Note:            "process started in background; external_session_id will bind automatically when emitted",
 		}, nil
 	case <-reqCtx.Done():
+		cancelSpawn()
 		return SpawnOutcome{}, reqCtx.Err()
 	}
 }
@@ -785,11 +867,14 @@ func (r *Registry) Wake(ctx context.Context, p WakeParams) error {
 	env := r.mergedEnv()
 	for _, reqKey := range spec.RequiredEnv {
 		if strings.TrimSpace(env[reqKey]) == "" {
-			return fmt.Errorf("driver %q wake requires ambient env %s", spec.Name, reqKey)
+			return fmt.Errorf("%w: driver %q wake requires ambient env %s", ErrDriverUnavailable, spec.Name, reqKey)
 		}
 	}
-	if spec.EndpointEnv != "" && !checkEndpointTCP(env[spec.EndpointEnv]) {
-		return fmt.Errorf("driver %q ambient endpoint %s=%s is unreachable", spec.Name, spec.EndpointEnv, env[spec.EndpointEnv])
+	if spec.EndpointEnv != "" && !checkEndpointTCP(ctx, env[spec.EndpointEnv]) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return fmt.Errorf("%w: driver %q ambient endpoint %s=%s is unreachable", ErrDriverUnavailable, spec.Name, spec.EndpointEnv, env[spec.EndpointEnv])
 	}
 
 	actMode := spec.Wake.Mode
@@ -803,9 +888,9 @@ func (r *Registry) Wake(ctx context.Context, p WakeParams) error {
 		if p.Meta != nil {
 			explicit = p.Meta["base_url"]
 		}
-		// Prefer auto-discovery/auto-start if previously bound port rotated, falling back cleanly.
+		// Prefer auto-discovery/auto-start if previously bound port rotated, without masking ctx cancellation.
 		baseURL, err = r.resolveOrAutoStartBaseURL(ctx, spec, explicit, env)
-		if err != nil && explicit != "" {
+		if err != nil && explicit != "" && ctx.Err() == nil {
 			baseURL, err = r.resolveOrAutoStartBaseURL(ctx, spec, "", env)
 		}
 		if err != nil {
@@ -822,12 +907,18 @@ func (r *Registry) Wake(ctx context.Context, p WakeParams) error {
 
 	if actMode == ModeHTTP && spec.PreflightGet != nil {
 		if err := r.runPreflight(ctx, *spec.PreflightGet, &td); err != nil {
-			return fmt.Errorf("driver %q preflight failed: %w", spec.Name, err)
+			if isContextOrConfigErr(err) {
+				return err
+			}
+			return fmt.Errorf("%w: driver %q preflight failed: %w", ErrDriverUnavailable, spec.Name, err)
 		}
 	}
 	for _, pf := range spec.Wake.Preflight {
 		if err := r.runPreflight(ctx, pf, &td); err != nil {
-			return fmt.Errorf("driver %q wake preflight failed: %w", spec.Name, err)
+			if isContextOrConfigErr(err) {
+				return err
+			}
+			return fmt.Errorf("%w: driver %q wake preflight failed: %w", ErrDriverUnavailable, spec.Name, err)
 		}
 	}
 
@@ -889,8 +980,11 @@ func (r *Registry) runPreflight(ctx context.Context, pf PreflightSpec, td *Templ
 	if err != nil {
 		return err
 	}
-	defer func() { _ = resp.Body.Close() }()
-	body, err := io.ReadAll(resp.Body)
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64*1024))
+		_ = resp.Body.Close()
+	}()
+	body, err := readBoundedBody(resp.Body, maxDriverBodyBytes)
 	if err != nil {
 		return err
 	}
@@ -909,6 +1003,15 @@ func (r *Registry) runPreflight(ctx context.Context, pf PreflightSpec, td *Templ
 }
 
 func (r *Registry) runExecAction(ctx context.Context, bin string, act ActionSpec, td TemplateData, onSID func(string)) error {
+	var re *regexp.Regexp
+	if act.ExtractRegex != "" {
+		var rerr error
+		re, rerr = regexp.Compile(act.ExtractRegex)
+		if rerr != nil {
+			return fmt.Errorf("%w: compile extract_regex: %w", ErrDriverConfig, rerr)
+		}
+	}
+
 	args := make([]string, 0, len(act.Args))
 	for _, rawArg := range act.Args {
 		rendered, err := renderString(rawArg, td)
@@ -919,6 +1022,7 @@ func (r *Registry) runExecAction(ctx context.Context, bin string, act ActionSpec
 	}
 
 	cmd := exec.CommandContext(ctx, bin, args...)
+	cmd.WaitDelay = 3 * time.Second
 	if td.CWD != "" {
 		if info, err := os.Stat(td.CWD); err == nil && info.IsDir() {
 			cmd.Dir = td.CWD
@@ -941,12 +1045,10 @@ func (r *Registry) runExecAction(ctx context.Context, bin string, act ActionSpec
 	if err := cmd.Start(); err != nil {
 		_ = pw.Close()
 		_ = pr.Close()
-		return fmt.Errorf("start %s: %w", filepath.Base(bin), err)
-	}
-
-	var re *regexp.Regexp
-	if act.ExtractRegex != "" {
-		re, _ = regexp.Compile(act.ExtractRegex)
+		if cerr := ctx.Err(); cerr != nil {
+			return cerr
+		}
+		return fmt.Errorf("%w: start %s: %w", ErrDriverUnavailable, filepath.Base(bin), err)
 	}
 
 	var captured bytes.Buffer
@@ -973,6 +1075,8 @@ func (r *Registry) runExecAction(ctx context.Context, bin string, act ActionSpec
 				}
 			}
 		}
+		// Drain remaining output if Scanner stopped early (e.g. >2MB line) so unbuffered pw never deadlocks cmd.Wait().
+		_, _ = io.Copy(io.Discard, pr)
 	}()
 
 	waitErr := cmd.Wait()
@@ -987,19 +1091,31 @@ func (r *Registry) runExecAction(ctx context.Context, bin string, act ActionSpec
 	}
 
 	if waitErr != nil {
+		if cerr := ctx.Err(); cerr != nil {
+			return cerr
+		}
 		tail := strings.TrimSpace(captured.String())
 		if len(tail) > 400 {
 			tail = tail[len(tail)-400:]
 		}
 		if tail != "" {
-			return fmt.Errorf("%s failed: %w (%s)", filepath.Base(bin), waitErr, tail)
+			return fmt.Errorf("%w: %s failed: %w (%s)", ErrDriverUnavailable, filepath.Base(bin), waitErr, tail)
 		}
-		return fmt.Errorf("%s failed: %w", filepath.Base(bin), waitErr)
+		return fmt.Errorf("%w: %s failed: %w", ErrDriverUnavailable, filepath.Base(bin), waitErr)
 	}
 	return nil
 }
 
 func (r *Registry) runHTTPAction(ctx context.Context, act ActionSpec, td TemplateData, onSID func(string)) error {
+	var re *regexp.Regexp
+	if act.ExtractRegex != "" {
+		var rerr error
+		re, rerr = regexp.Compile(act.ExtractRegex)
+		if rerr != nil {
+			return fmt.Errorf("%w: compile extract_regex: %w", ErrDriverConfig, rerr)
+		}
+	}
+
 	method := strings.ToUpper(strings.TrimSpace(act.Method))
 	if method == "" {
 		method = http.MethodPost
@@ -1036,23 +1152,27 @@ func (r *Registry) runHTTPAction(ctx context.Context, act ActionSpec, td Templat
 
 	resp, err := cli.Do(req)
 	if err != nil {
-		return err
+		if cerr := ctx.Err(); cerr != nil {
+			return cerr
+		}
+		return fmt.Errorf("%w: %w", ErrDriverUnavailable, err)
 	}
-	defer func() { _ = resp.Body.Close() }()
+	ct := strings.ToLower(resp.Header.Get("Content-Type"))
+	isSSE := act.DrainSSE && strings.Contains(ct, "text/event-stream")
+	defer func() {
+		if !isSSE {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64*1024))
+		}
+		_ = resp.Body.Close()
+	}()
 
 	if resp.StatusCode >= 400 {
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
-		return fmt.Errorf("HTTP %d from %s: %s", resp.StatusCode, u, strings.TrimSpace(string(raw)))
-	}
-
-	ct := strings.ToLower(resp.Header.Get("Content-Type"))
-	var re *regexp.Regexp
-	if act.ExtractRegex != "" {
-		re, _ = regexp.Compile(act.ExtractRegex)
+		return fmt.Errorf("%w: HTTP %d from %s: %s", ErrDriverUnavailable, resp.StatusCode, u, strings.TrimSpace(string(raw)))
 	}
 
 	// Drain SSE streams until EOF so runtimes tying turn lifecycle to request abort complete cleanly.
-	if act.DrainSSE && strings.Contains(ct, "text/event-stream") {
+	if isSSE {
 		sc := bufio.NewScanner(resp.Body)
 		sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
 		for sc.Scan() {
@@ -1076,7 +1196,7 @@ func (r *Registry) runHTTPAction(ctx context.Context, act ActionSpec, td Templat
 		return nil
 	}
 
-	raw, err := io.ReadAll(resp.Body)
+	raw, err := readBoundedBody(resp.Body, maxDriverBodyBytes)
 	if err != nil {
 		return err
 	}
@@ -1131,13 +1251,31 @@ func mustJSONString(s string) string {
 func renderString(tmplStr string, td TemplateData) (string, error) {
 	t, err := template.New("drv").Option("missingkey=zero").Parse(tmplStr)
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("%w: parse template: %w", ErrDriverConfig, err)
 	}
 	var buf bytes.Buffer
 	if err := t.Execute(&buf, td); err != nil {
-		return "", err
+		return "", fmt.Errorf("%w: execute template: %w", ErrDriverConfig, err)
 	}
 	return buf.String(), nil
+}
+
+func actionRegex(act *ActionSpec) string {
+	if act == nil {
+		return ""
+	}
+	return act.ExtractRegex
+}
+
+func fallbackRegex(act *ActionSpec) string {
+	if act == nil || act.Fallback == nil {
+		return ""
+	}
+	return act.Fallback.ExtractRegex
+}
+
+func isContextOrConfigErr(err error) bool {
+	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrDriverConfig)
 }
 
 func extractJSONPath(raw []byte, dotPath string) string {
@@ -1163,6 +1301,28 @@ func extractJSONPath(raw []byte, dotPath string) string {
 	default:
 		return ""
 	}
+}
+
+func sleepContext(ctx context.Context, d time.Duration) error {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+func readBoundedBody(r io.Reader, limit int64) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(r, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > limit {
+		return nil, fmt.Errorf("response body exceeds %d bytes limit", limit)
+	}
+	return data, nil
 }
 
 func newUUIDv4() string {

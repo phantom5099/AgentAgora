@@ -43,8 +43,8 @@ func (b *testBridge) BindMemberDriver(ctx context.Context, r, h, d, sid, wp stri
 func (b *testBridge) InspectWakeTarget(_ context.Context, _, _ string) (harness.TargetCheckSnapshot, error) {
 	return harness.TargetCheckSnapshot{}, nil
 }
-func (b *testBridge) DispatchWake(ctx context.Context, req room.WakeDispatchRequest) (room.DeliveryReceipt, bool) {
-	out, ok := b.harnesses.EvaluateWake(ctx, harness.WakeEvalInput{
+func (b *testBridge) DispatchWake(req room.WakeDispatchRequest) (room.DeliveryReceipt, bool) {
+	out, ok := b.harnesses.EvaluateWake(harness.WakeEvalInput{
 		Room: req.Room, Handle: req.Member.Handle, Driver: req.Member.Driver,
 		ExternalSessionID: req.Member.ExternalSessionID, WakePolicy: req.Member.WakePolicy,
 		HasLiveSession: req.HasLiveSession, Sender: req.Sender, Seq: req.Seq,
@@ -64,7 +64,7 @@ func TestMCPAnnotationsSharedConnectionGuardAndClose(t *testing.T) {
 
 	roomSvc := room.NewService(st)
 	bridge := &testBridge{rooms: roomSvc}
-	harnessSvc := harness.NewService(harness.NewRegistry(t.TempDir()), bridge)
+	harnessSvc := harness.NewService(t.Context(), harness.NewRegistry(t.TempDir()), bridge)
 	defer harnessSvc.Close()
 	bridge.harnesses = harnessSvc
 	roomSvc.SetWakeDispatcher(bridge)
