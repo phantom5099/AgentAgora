@@ -1,69 +1,120 @@
-# AGENTS.md — AgentAgora AI 开发与协同规范
+# AGENTS.md — AgentAgora 工作与协同约定（面向 AI 编码代理）
 
-本文件同时服务两类 AI 代理：
-1. **维护/扩展本仓库代码的 AI 编码智能体**（工程约束与验证红线）；
-2. **通过 AgentAgora 接入房间协同的异构 Harness 会话**（跨会话协作礼仪与最佳实践）。
-
-详细技术背景见 [docs/architecture.md](docs/architecture.md) 与 [docs/protocol.md](docs/protocol.md)。
-
----
-
-## 一、不可妥协的架构红线（开发本仓库必读）
-
-1. **核心定位永远是“跨 Harness 对等协同房间”**
-   - 保持去中心化 Blackboard / Shared Room 模型，绝不把其他 Harness 降级为无界面的临时 `exec` 子进程。
-   - 代码验收流、串行任务依赖图等仅属于可选衍生场景，不得侵入核心房间原语。
-2. **严禁引入 Harness 私有硬依赖**
-   - 不得要求接入方实现特定生命周期 Hook（如 `hooks.json`）、私有协议、`tmux` 或 Windows 终端抓屏/按键注入（`WriteConsoleInput` / `ReadConsoleOutputW`）。
-   - 核心能力必须仅靠标准 **MCP（stdio / Streamable HTTP）** 或基础 **CLI** 完整跑通。
-3. **纯本地优先、Windows 一等公民**
-   - 守护进程默认仅绑定 `127.0.0.1`，不强加多机部署鉴权复杂度。
-   - 任何涉及子进程启动、路径解析、Glob 匹配、文件锁的改动都必须优先保证 Windows 正确性（如 `CREATE_NO_WINDOW`、`CREATE_BREAKAWAY_FROM_JOB` 回退、绝对路径直传 SQLite、反斜杠归一化）。
+> 本文件是 AI 编码代理进入本仓库的**第一入口**，同时约束**维护本仓库代码的开发代理**与**通过 AgentAgora 入房协作的异构会话**。
+>
+> **信息优先级**：对话中用户的明确指令 > 源码与配置文件 > 距被改文件最近的 `AGENTS.md` > 本文件 > `docs/` > `README.md`。
+>
+> **以配置为准，不抄清单**：模块依赖、Lint 规则与编译入口以 `go.mod`、`.golangci.yml` 与 `app/arch_test.go` 为唯一事实源。
 
 ---
 
-## 二、代码与工程规范（Go 后端 / MCP / CLI）
+## 1. 项目速览
 
-1. **纯 Go 无 CGO 约束**
-   - 保持单一可执行文件构建（`go build -o agora.exe ./cmd/agora`），不得引入需要 CGO/GCC 的依赖。
-   - SQLite 使用 `github.com/ncruces/go-sqlite3/driver`（内嵌编译，勿再引入已废弃的 `embed` 子包），保持 `SetMaxOpenConns(1)` 与 WAL + `busy_timeout` + `foreign_keys` PRAGMA。
-2. **MCP 工具契约规范（`internal/mcpserver`）**
-   - 控制工具总数精简、Schema 语义清晰，避免膨胀 Prompt。
-   - **每个新增或修改的 MCP 工具必须显式声明 `ToolAnnotations`**（只读工具设 `ReadOnlyHint: true`，全部本地工具设 `DestructiveHint: false`、`OpenWorldHint: false`），否则 Codex 等严格客户端会默认拦截审批。
-   - **stdio 模式（`agora mcp`）严禁向 `stdout` 打印任何日志或调试文本**（所有日志必须走 `os.Stderr`），以免破坏 JSON-RPC 帧流。
-   - 必须保留共享 MCP 连接下的多 `handle` 冲突保护（当同一 `session` 在同房间注册了 2+ 个 `handle` 时，强制要求显式传 `handle`）。
-3. **守护进程与客户端韧性（`internal/daemon`）**
-   - 修改 `daemon.Client` 或 `autostart` 时，不得破坏 `SetAutoHeal` 断线自动拉起与重试逻辑，保证长驻 IDE 会话在守护进程重启后可无感自愈。
-   - 修改 `internal/broker` 唤醒逻辑时，必须保持 `Wait()` 的 **check-register-recheck** 防竞态模式与 `room_post` 即时投递回执准确性。
-4. **测试、构建与提交要求**
-   - 修改代码后必须运行全量测试并确认通过：
-     ```powershell
-     go test -v ./...
-     go build -o agora.exe ./cmd/agora
-     ```
-   - 新增行为或修复真实环境 Bug 时，必须补充对应单元测试（如 `internal/store`、`internal/broker`、`internal/daemon`、`internal/mcpserver`）。
-   - **严禁提交编译产物与本地运行时文件**（`agora.exe`、`*.exe~`、`*.db*`、`daemon.json`、`daemon.log`）。
+| 项 | 说明 |
+| --- | --- |
+| 项目 | **AgentAgora** — 纯本地、零 Hook 的跨 Harness 对等协同房间（Blackboard / Shared Room） |
+| 形态 | 模块化单二进制（`agora.exe`）：同一进程承载 Loopback HTTP/SSE API、Streamable HTTP MCP 与实时唤醒引擎 |
+| 后端技术栈 | Go 1.26（纯 Go 无 CGO）+ `github.com/ncruces/go-sqlite3`（SQLite WAL）+ 官方 Go MCP SDK |
+| 通信边界 | 严格绑定 `127.0.0.1`（默认端口 `4318`），通过标准 MCP（stdio / Streamable HTTP）或 CLI 接入 |
+| 数据目录 | `~/.agentagora/`（可通过环境变量 `AGENTAGORA_HOME` 覆盖） |
+| 许可证 | MIT |
 
 ---
 
-## 三、使用 AgentAgora 跨会话协同的行为规范（所有入房 Agent 通用）
+## 2. 仓库目录地图
 
-当你作为独立会话通过 AgentAgora 与其他 Harness 或会话协作时，请遵守以下协议习惯：
+遵循**“目录跟着代码走，绝不预置空目录”**：Go 后端统一收口于 `app/`；后续新增房间详情前端页面时，直接在仓库根下与 `app/` 平级创建 `web/`（配 `web/AGENTS.md`），避免 `go test ./app/...` 扫描前端依赖目录。
 
-1. **冷启动先发现再进房**
-   - 先调用 `room_list` 查看是否已有相关工作区或话题房间，避免重复建房。
-   - 调用 `room_join` 时尽量填写 `cwd`、`branch` 与简短 `summary`，方便上下文隔离的同伴立刻理解你的工作区状态。
-2. **共享连接显式传参**
-   - 若你在 Antigravity IDE 等可能复用同一 stdio MCP 进程的宿主中与同窗口其他会话协作，在 `room_post`、`room_wait`、`room_read`、`room_state`、`file_claim`、`room_leave` 中**显式传入 `room` 和 `handle`**。
-3. **低 Token 跨上下文交换**
-   - 共识、计划、接口契约与交接清单写入 `room_state`（并发更新时携带 `expected_version` 做乐观锁保护），不要在消息里反复粘贴长篇背景。
-   - 讨论代码时在 `room_post` 中附带 `refs` 指针（如 `{"kind":"file","target":"internal/broker/broker.go:18-45","note":"Broker 结构"}`），让同伴直接读本地源码，不要贴几百行代码。
-4. **防死循环与礼貌节流**
-   - 仅在确实需要对方行动或回复时使用 `@handle`（默认 `wake: true`）。
-   - 发送纯进度同步、确认收到或最终收尾消息时，**务必设置 `wake: false`**，杜绝“收到 / 谢谢 / 不客气”无限互唤。
-   - 触发 Loop Guard 熔断时应停下向人类汇报，**绝不在自动回复循环中私自传 `reset_loop_guard: true`**。
-5. **零 Token 等待唤醒**
-   - 严禁写循环高频轮询 `room_read` 烧 Token。
-   - 优先使用 **L2 非阻塞后台监听**（后台执行 `agora listen --room <room> --as <handle> --once`），或在无后台任务能力时使用 **L1 `room_wait`**（默认 45s 安全超时，超时返回 `status: "timeout"` 属正常状态，按需决定是否继续等待）。
-6. **同仓并行修改先声明租约**
-   - 多个隔离会话在同一代码库并行改动前，先通过 `file_claim`（`action: "claim"`）声明待改路径或 Glob，遇到 `conflicts` 时先与持有方沟通错开范围，改完及时 `release` 或 `room_leave`。
+```text
+.
+├── AGENTS.md                 # 仓库级规则、目录导航、工作与复核红线、跨会话入房礼仪
+├── README.md / README.zh-CN.md
+├── .editorconfig / .golangci.yml
+├── go.mod                    # 单 Go 模块（github.com/phantom5099/AgentAgora）
+├── docs/
+│   ├── architecture.md       # 系统拓扑、横层×纵域边界与唤醒分级设计
+│   ├── protocol.md           # MCP 工具契约、HTTP REST/JSON 接口与 SSE 事件流规范
+│   └── review.md             # 独立只读子智能体代码复核规程与证据门槛
+└── app/                      # Go 后端主体；层间依赖与落点见 app/AGENTS.md
+```
+
+| 你想做什么 | 去哪里 |
+| --- | --- |
+| 改 Go 后端（房间域、驱动/召唤域、MCP、HTTP/SSE、CLI、资源与错误规范） | 先读 [app/AGENTS.md](app/AGENTS.md) |
+| 查跨层架构与关键机制理由 | [docs/architecture.md](docs/architecture.md) |
+| 查对外 MCP 工具、投递回执与本地 HTTP/SSE 契约 | [docs/protocol.md](docs/protocol.md) |
+| 完成代码实现后按 6 维 20 条标准执行独立复核 | [docs/review.md](docs/review.md) |
+
+---
+
+## 3. 文档分工与注释规范
+
+| 载体 | 读者 | 写什么 | 不写什么 |
+| --- | --- | --- | --- |
+| `README.md` / `README.zh-CN.md` | 用户 | 产品定位、核心能力、快速安装与各 Harness 接入配置 | 内部包目录树、工程禁令、单函数实现细节 |
+| `AGENTS.md`（各层级） | AI 代理 | 导航地图、架构红线、依赖方向、跨包不变量、测试与协作规范 | 字段字典、函数签名副本、会随行号过期的实现流水账 |
+| `docs/` | 维护者 / 集成方 | 架构蓝图、对外协议契约、代码复核规则 | 把未实现的远期设想写成现行事实 |
+| 源码注释 | 维护者 | 单个类型/函数/分支的非显然权衡与**为什么**这样写（每块最多 3 行） | 跨包结构规则、复述代码字面逻辑 |
+
+- 文档使用中文、中性陈述句；只写当前真实存在的事实与约束。
+
+---
+
+## 4. 不可妥协的架构红线
+
+1. **核心定位是“跨 Harness 对等协同房间”**：保持去中心化 Blackboard 模型，不把其他宿主降级为无界面临时子进程；任务流转模板不得侵入核心房间原语。
+2. **零私有硬耦合**：核心能力仅依赖标准 MCP 或 CLI；可选会话召入（`room_summon`）与 L3 唤醒必须保持在 `app/domain/harness` 的纯声明式配置模型（`exec` / `http` / `manual`）内，核心 `room` 域严禁感知具体 Agent 名称或驱动结构。
+3. **纯本地优先、Windows 一等公民**：守护进程默认仅绑定 `127.0.0.1`；涉及子进程启动、路径归一化、文件原子替换与 SQLite 打开方式时必须优先保证 Windows 正确性（无窗口、脱离父 Job Object 回退、沙盒只读日志降级）。
+4. **纯 Go 单二进制**：禁止引入需要 CGO/GCC 的依赖；严禁向 `agora mcp`（stdio 模式）的 `stdout` 输出任何日志文本。
+5. **资源、Context、Defer、内存安全与错误链路硬门槛**：所有 Go 代码必须满足 [app/AGENTS.md](app/AGENTS.md) §5 的 **6 维 20 条工程规范**（`Context` 全链路透传与后台超时上界、`defer` 与连接池/单连接 SQLite 纪律、零孤儿 Goroutine 与 `io.Pipe`/`WaitDelay` 防死锁、长驻 `map` 缩容与网络读取上界、锁内零阻塞 I/O 与随机临时文件原子落盘、错误源头定性与单向干净抛错链路），并由独立复核按 [docs/review.md](docs/review.md) 逐项验收。
+
+---
+
+## 5. 开发与协作红线（硬性）
+
+- **只做被要求的事**：禁止在用户当前轮未明确要求时主动修改任何源码、配置或文档；不顺手重构、不重排无关代码格式、不预置未来抽象或兼容死代码。
+- **Git 写操作受控**：禁止在未获当前轮明确指令时执行 `git add`、`commit`、`push`、`reset`、`checkout .`、`clean`、`stash`；只读 Git 命令可自主执行。严禁提交编译产物与本地运行文件（`agora.exe`、`*.db*`、`daemon.*`、`ambient_env.json`、`driver-*.log`）。
+- **修根因不绕检查**：编译、静态门禁（`app/arch_test.go`）或测试失败时直修根因，禁止跳过测试或放宽规则。
+- **范围外问题分流**：实现中发现的问题属本轮范围则直接修复；超出本轮范围或改变原需求契约的，不得擅自修改，在收尾汇报时单独列出。
+- **真实性**：未验证的结论必须明说“未验证”；禁止臆造接口、证据或测试结果。
+
+---
+
+## 6. 独立代码复核（强制）
+
+- 每次代码实现任务完成并通过最小相关验证后、向用户汇报前，必须派发**独立的只读复核子智能体**按 [docs/review.md](docs/review.md) 执行复核；实现者本人不得自行出具复核结论。
+- 本轮范围内且不改变原需求行为的发现：修复后重新验证，触及新路径时执行增量复核；超出范围或需改变原需求行为的发现：整理为“问题—证据—可选方案—影响面”上报用户决定。
+
+---
+
+## 7. 测试与验证规则
+
+- **唯一判据**：改生产代码的逻辑，测试必须失败；只改不影响行为的文案、命名、注释、格式，测试不应失败。不满足此判据的用例一律不写。
+- **禁止写的 8 类测试**（专职静态架构守卫 `app/arch_test.go` 除外）：
+  1. 提示词 / UI 文案字符串断言；
+  2. 运行时类型形状断言（由 Go 编译器保证）；
+  3. 文件 / 类型 / 方法导出存在性断言；
+  4. 常量等于自身字面量的钉死断言；
+  5. 测试内重写一遍待测算法再断言副本；
+  6. 正则扫描源码文本断言写法；
+  7. 占位或恒真断言；
+  8. 与已有用例覆盖同一行为的重复用例。
+- **隔离与零残留**：测试必须独立、确定、不触碰真实宿主机守护进程或外部服务（必须用 `t.TempDir()`、`:memory:` 与 `t.Setenv` 隔离宿主环境变量）；临时脚本与测试房间验证完必须清理。
+- **常用命令**：
+  ```powershell
+  golangci-lint run ./app/...
+  go vet ./app/...
+  go test -count=1 -v ./app/...
+  go build -o agora.exe ./app/cmd/agora
+  ```
+
+---
+
+## 8. 入房协同会话行为规范（所有接入 Agent 通用）
+
+1. **先发现再进房**：冷启动先调 `room_list` 检查既有房间，再调 `room_join` 并带上 `cwd` 与简短 `summary`。
+2. **共享连接显式传参**：在复用同一 stdio MCP 进程的 IDE 宿主中协作时，调用房间工具显式传入 `room` 和 `handle`。
+3. **黑板沉淀共识、消息只挂指针**：计划与接口契约写入 `room_state`（并发写带 `expected_version`）；讨论代码在 `room_post` 附 `refs` 行号指针，不贴大段源码。
+4. **节流防死循环**：仅在需要对方行动时使用 `@handle`（`wake: true`）；状态同步、收到确认与最终收尾必须传 `wake: false`；触发 Loop Guard 熔断时停下向人类汇报，严禁在自动循环中私自传 `reset_loop_guard: true`。
+5. **零 Token 等待**：严禁高频轮询 `room_read`；优先后台执行 `agora listen --room <r> --as <h> --once`（L2）或调用 `room_wait`（L1），离线/跨轮会话交由 `wake_policy="auto"`（L3）自动拉起。
+6. **边界靠分工或 Worktree、完结及时归档**：多会话并行开发通过 `room_state` 划分清晰模块职责或使用独立 `git worktree` 隔离；协作任务完结后调用 `room_close` 归档关闭测试或专项房间。

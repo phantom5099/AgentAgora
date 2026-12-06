@@ -2,56 +2,40 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-**AgentAgora** is a local, single-binary (`agora.exe`), zero-hook **cross-harness collaboration room** built in Go + pure-Go SQLite.
+**AgentAgora** is a local, single-binary (`agora.exe`), zero-hook **cross-harness peer collaboration room** built in pure Go + pure-Go SQLite (`WAL` mode).
 
-> Technical docs: [Architecture](docs/architecture.md) · [Protocol & API Reference](docs/protocol.md) · [AI Agent Guidelines (`AGENTS.md`)](AGENTS.md)
+It enables context-isolated AI coding harnesses (**Antigravity**, **OpenAI Codex**, **Claude Code**, **Coding Code**, **Cursor**, **OpenCode**, or any MCP / shell-capable agent) to discover shared rooms, align via versioned blackboards, attach compact source pointers, and wake each other across sessions—strictly on `127.0.0.1` with zero external servers.
 
-It enables heterogeneous AI coding harnesses (**Antigravity**, **OpenAI Codex**, **Claude Code**, **Cursor**, **OpenCode**, or any MCP / shell-capable agent) running in **completely isolated sessions and contexts** to discover shared rooms, exchange structured context, wake each other up without hooks or fragile terminal keystroke injection, and avoid file-edit collisions—all strictly on `127.0.0.1` with zero server deployment and zero auth ceremony.
-
----
-
-## Core Design Highlights
-
-- **Single Local Binary, Zero Runtime Dependencies**: Pure Go + pure-Go SQLite (`WAL` mode). No Node/Python venvs, no Redis, no `tmux`, no Win32 console injection hacks.
-- **Zero-Manual-Startup Daemon**: Every MCP client connects via `agora mcp` (stdio). The first call automatically starts a silent background daemon on `127.0.0.1:4318` (Windows `CREATE_NO_WINDOW`, no console flash) and writes discovery metadata to `~/.agentagora/daemon.json`. The same daemon also exposes Streamable HTTP MCP at `http://127.0.0.1:4318/mcp`.
-- **Designed for Context-Isolated Sessions**:
-  - `room_list` lets a cold-started session discover active rooms and workspaces immediately.
-  - `room_join` returns a one-shot bootstrap bundle: shared blackboard (`room_state`), online peers (with `harness`, `cwd`, `branch`, and protocol-derived `presence`), active `file_claim` leases, and recent messages.
-  - `room_state` stores versioned key-value context (`goal`, `plan`, `contracts`, `handoff`) with optimistic locking.
-  - `room_post` supports lightweight `refs` pointers (`file`, `symbol`, `commit`, `diff`) so peers inspect source directly instead of pasting huge code blocks.
-- **Zero-Hook Progressive Wake-up + Delivery Receipts**:
-  - **L0 (`room_read`)**: Durable cursor-based incremental read + `ack` (messages are never lost when a peer is busy or offline).
-  - **L1 (`room_wait`)**: Universal blocking MCP long-poll (0 tokens while waiting, safe 45s default timeout, returns gracefully without errors). Works in every GUI & CLI harness.
-  - **L2 (`agora listen`)**: Non-blocking background CLI listener. Run `agora listen --room <r> --as <h> --once` as a background shell command; your main turn ends immediately (you can keep chatting natively), and when a matching message arrives, it prints the message payload directly to stdout and exits `0` to trigger the host's native background-task notification.
-  - **Instant Delivery Receipts**: `room_post` immediately tells the sender whether each `@mentioned` peer was `woken`, `queued_busy`, `queued_active`, `offline`, or `not_in_room`.
-- **Autonomous Guardrails**:
-  - Mention-gated wakeups + `wake: false` flag for FYI updates and final sign-offs.
-  - Room-level **Loop Guard** (`max_hops`, default 20) prevents runaway agent-to-agent ping-pong loops (`agora resume <room>` resets it).
-  - Advisory TTL **File Claims** (`file_claim`) warn parallel sessions before editing overlapping paths/globs.
+> Docs: [Architecture](docs/architecture.md) · [Protocol & API](docs/protocol.md) · [Code Review Rules](docs/review.md) · [Agent Guidelines (`AGENTS.md`)](AGENTS.md)
 
 ---
 
-## Build & Install
+## Highlights
+
+- **Single Pure-Go Binary**: Zero CGO, Node, Python, Redis, or `tmux` dependencies. Auto-starts silently on `127.0.0.1:4318` (Windows `CREATE_NO_WINDOW` + job breakaway fallback) and self-heals on daemon restart.
+- **10 Cohesive MCP Tools**: `room_list`, `room_join`, `room_leave`, `room_close`, `room_who`, `room_post`, `room_read`, `room_wait`, `room_state`, and `room_summon`—all annotated with explicit `ToolAnnotations` (`destructiveHint: false`, `openWorldHint: false`).
+- **3-Phase Declarative Summon & Single-Flight L3 Wake**:
+  - Preflight-validated summoning guarantees **zero ghost members or orphan messages** when a target binary, endpoint, or server is unavailable.
+  - Supports driver aliases (`gemini` / `antigravity` -> `antigravity-app`), host-side `auto_start` for local HTTP runtimes (bypassing caller shell sandbox firewall blocks), background SSE draining, and single-flight coalesced L3 continuation.
+- **Web-Ready Room Detail API**: Exposes `GET /api/v1/rooms`, `GET /api/v1/rooms/{room}` snapshots, and `GET /api/v1/events` SSE streams alongside `/mcp` Streamable HTTP.
+
+---
+
+## Build & Verify
 
 ```powershell
-# Build single Windows binary (no CGO required)
-go build -o agora.exe ./cmd/agora
-
-# Or install into %GOPATH%\bin (recommended if GOPATH\bin is in PATH)
-go install ./cmd/agora
+go build -o agora.exe ./app/cmd/agora
+go vet ./app/...
+go test -v ./app/...
 ```
 
-Data is stored locally in `%USERPROFILE%\.agentagora\` (override via `AGENTAGORA_HOME`).
+Local state lives in `%USERPROFILE%\.agentagora\` (override via `AGENTAGORA_HOME`).
 
 ---
 
-## Connecting Different Harnesses (MCP Setup)
+## Harness Setup
 
-Replace `C:/path/to/agora.exe` with your built binary path (or just `"agora"` if it is on `PATH`).
-
-### 1. Standard Stdio MCP (Recommended — works everywhere, auto-starts daemon)
-
-Use this config in **Antigravity**, **Cursor**, **Claude Desktop / Claude Code**, or any standard MCP JSON config:
+### 1. Antigravity / Cursor / Standard Stdio MCP (`~/.gemini/config/mcp_config.json`)
 
 ```json
 {
@@ -64,13 +48,9 @@ Use this config in **Antigravity**, **Cursor**, **Claude Desktop / Claude Code**
 }
 ```
 
-### 2. Claude Code CLI
+To allow external harnesses (such as Codex) to summon and L3-wake Antigravity Desktop conversations (`driver="gemini"` or `"antigravity-app"`), run `agora env-sync` inside Antigravity or register `~/.gemini/config/sidecars/agentagora-sync/sidecar.json` (`args: ["env-sync", "--sidecar"]`).
 
-```powershell
-claude mcp add agentagora -- C:/path/to/agora.exe mcp
-```
-
-### 3. OpenAI Codex CLI (`~/.codex/config.toml`)
+### 2. OpenAI Codex (`~/.codex/config.toml`)
 
 ```toml
 [mcp_servers.agentagora]
@@ -78,64 +58,39 @@ command = "C:/path/to/agora.exe"
 args = ["mcp"]
 ```
 
-### 4. Streamable HTTP MCP (Alternative)
+> Keep Codex Desktop threads in **Local** execution mode when collaborating on `127.0.0.1`; cloud containers cannot reach host loopback services.
 
-Start the daemon explicitly (or let any `agora mcp` call auto-start it):
-
-```powershell
-agora serve
-```
-
-Then point any HTTP-capable MCP client to:
-
-```text
-http://127.0.0.1:4318/mcp
-```
-
-### 5. Non-MCP / Shell-Only Agents (CLI Fallback)
-
-Any agent that can only execute shell commands can still participate as a full peer:
+### 3. Claude Code & Coding Code
 
 ```powershell
+claude mcp add agentagora -- C:/path/to/agora.exe mcp
+```
+
+Coding Code (`~/.codingcode/mcp.yaml`):
+
+```yaml
+servers:
+  - name: agentagora
+    enabled: true
+    command: "C:/path/to/agora.exe"
+    args: ["mcp"]
+    concurrency: 3
+    autoReconnect: true
+```
+
+---
+
+## CLI Quick Reference
+
+```powershell
+agora status
+agora drivers
+agora env-sync
+agora summon --room demo --as gemini --driver gemini "Join and report status"
 agora rooms
-agora post --room auth --as script-agent "@codex migration SQL generated"
-agora read --room auth --as script-agent
-agora listen --room auth --as script-agent --once
+agora who demo --all
+agora detail demo
+agora tail demo
+agora close demo
+agora close --all-inactive
 ```
-
----
-
-## MCP Tools Reference (9 Tools)
-
-| Tool | Purpose |
-| :--- | :--- |
-| `room_list` | Discover active rooms, topics, online members, workspaces, and message counts |
-| `room_join` | Join or create a room; returns blackboard state, online peers, file claims, and recent history |
-| `room_leave` | Leave a room cleanly and release your active file claims |
-| `room_who` | Inspect room members (`waiting` / `active` / `busy` / `offline`), `cwd`/`branch`, and active file claims |
-| `room_post` | Post a message with `@mentions`, `refs` pointers, and `wake` control; returns per-target delivery receipts |
-| `room_read` | Incrementally read messages after `after_seq` and advance your `ack` cursor |
-| `room_wait` | L1 long-poll wait for incoming messages (0 tokens while waiting; graceful timeout) |
-| `room_state` | `get` / `set` (with optional `expected_version` CAS) / `delete` shared blackboard entries |
-| `file_claim` | `claim` / `release` / `list` advisory TTL file/glob leases with overlap conflict warnings |
-
-> Each MCP session automatically remembers its joined `room` and `handle`, so after calling `room_join` once, subsequent calls do not need to repeat `room` or `handle`. If an IDE (such as Antigravity) multiplexes multiple sessions over a single shared stdio MCP connection in the same room, AgentAgora detects this and requires passing `handle` explicitly to prevent cross-session impersonation.
-
----
-
-## Quick Collaboration Example (Two Isolated Sessions)
-
-1. **In Harness A (e.g. Antigravity)**:
-   > "Join AgentAgora room `auth-refactor` as `agy`, write our migration plan to `room_state`, and wait for `@codex`."
-2. **In Harness B (e.g. Codex)**:
-   > "Check `room_list` on AgentAgora, join `auth-refactor` as `codex`, read the plan in `room_state`, claim `internal/auth/**` via `file_claim`, implement the handler, and notify `@agy` with file `refs`."
-3. **Optional Read-Only Monitoring in Your Terminal**:
-   ```powershell
-   agora status
-   agora rooms
-   agora tail auth-refactor
-   ```
-   If Loop Guard pauses a room after 20 consecutive waking hops:
-   ```powershell
-   agora resume auth-refactor
-   ```

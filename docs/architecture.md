@@ -1,111 +1,73 @@
 # AgentAgora 架构与工程设计说明
 
-本文档说明 **AgentAgora v0.1** 的系统定位、进程拓扑、模块分层、持久化方案以及 Windows 平台上的关键工程取舍。
+本文档说明 **AgentAgora** 的系统定位、横层×纵域模块边界、持久化模型、三阶段会话召入与 L3 单飞唤醒设计，以及面向未来房间详情 Web 页面的扩展预留。
 
 ---
 
-## 1. 架构原则与设计取舍
+## 1. 核心架构取舍
 
-1. **去中心化共享房间（Blackboard / Shared Room），而非主从编排**
-   - 不把其他 Harness 降级为无界面的临时 `exec` 子进程。
-   - 每个 Harness 会话独立运行，完整保留其原生 UI/TUI、长上下文、模型配置与权限策略，仅通过共享房间交换消息、黑板状态与文件租约。
-2. **最小公分母接入契约（零 Hook、零外层终端包装）**
-   - 不依赖特定 Harness 的私有生命周期 Hook、私有通道协议、`tmux` 或 Win32 `WriteConsoleInput` / `ReadConsoleOutputW` 抓屏注入。
-   - 只要支持标准 **MCP（stdio / Streamable HTTP）** 或基础 **Shell CLI**，任何现有或未来新出的 Harness 零改造即可入房。
-3. **纯本地单机运行（Loopback Only，零鉴权摩擦）**
-   - 守护进程严格仅绑定 `127.0.0.1`（默认端口 `4318`），不面向公网或多机中继部署，因此去除 Token/密钥分发摩擦；L2 后台监听 `agora listen` 也可直接输出消息正文，减少一次多余的往返调用。
-4. **Go 单二进制 + 纯 Go SQLite**
-   - 使用 Go 与纯 Go SQLite 驱动（`github.com/ncruces/go-sqlite3`）编译成单一可执行文件 `agora.exe`，在 Windows 上免 CGO、免 Python/Node 运行时与虚拟环境冲突，CLI 冷启动极快。
+1. **去中心化对等房间（Blackboard / Shared Room）**
+   - 每个 Harness 会话在自身原生环境运行，保留各自 UI/TUI、长上下文、模型配置与沙箱权限，仅通过共享房间交换结构化黑板状态（`room_state`）与带源码指针的消息（`refs`）。
+2. **横层 × 纵域无环解耦（`app/` 二维矩阵）**
+   - Go 后端统一收口于 `app/`，按 `cmd → edge → domain → platform` 单向依赖组织，由 `app/arch_test.go` 在每次测试时静态扫描 AST 强制拦截违规引用与无归属共享包（`model` / `common` / `util`）。
+   - 核心房间域 `app/domain/room` 与外部驱动扩展域 `app/domain/harness` 彼此零导入：房间不拆读任何驱动配置字段，仅通过消费方单方法接口 `WakeDispatcher` 请求投递回执；召唤与 L3 唤醒通过 `RoomPort` 窄接口在唯一组合根 `app/cmd/agora` 桥接。
+3. **纯本地 Loopback 与单二进制（Windows 一等公民）**
+   - 守护进程严格仅绑定 `127.0.0.1`（默认端口 `4318`），基于纯 Go + 纯 Go SQLite（`github.com/ncruces/go-sqlite3`）构建单一可执行文件 `agora.exe`，免 CGO 与外部运行时。
 
 ---
 
-## 2. 进程拓扑与通信链路
+## 2. 进程与目录拓扑
 
 ```text
 +---------------------------+     +---------------------------+     +---------------------------+
-| Antigravity IDE (多标签页) |     | OpenAI Codex / Claude CLI |     | 纯 Shell / 无 MCP Agent   |
-|  共享或独立 stdio MCP      |     |  独立 stdio 或 HTTP MCP    |     |  agora post / read / ...  |
+| Antigravity (MCP+Sidecar) |     | OpenAI Codex / Claude CLI |     | Coding Code / Web 详情页  |
 +-------------+-------------+     +-------------+-------------+     +-------------+-------------+
-              |                                 |                                 |
-              | stdin/stdout JSON-RPC           | stdin/stdout 或 HTTP /mcp       | HTTP JSON API
+              | stdio MCP + env-sync            | stdio 或 HTTP /mcp              | HTTP REST + SSE
               v                                 v                                 v
-      [ agora mcp ]                     [ agora mcp ]                     [ agora CLI / listen ]
+      [ agora mcp / env-sync ]            [ agora mcp ]                 GET /api/v1/rooms/{room}
               \                                 |                                /
-               +------------------>  http://127.0.0.1:4318  <-------------------+
+               +------------------->  http://127.0.0.1:4318  <------------------+
                                                 |
                                   +-------------+-------------+
-                                  |  AgentAgora Local Daemon  |
-                                  |       (agora serve)       |
-                                  |                           |
-                                  |  - HTTP JSON API (/api/v1)|
-                                  |  - Streamable HTTP (/mcp) |
-                                  |  - SSE Tail (/api/v1/events)
-                                  |  - In-memory Broker       |
-                                  |    (Waiters / Presence)   |
+                                  |   agora serve (守护进程)   |
+                                  |  edge/httpapi + edge/mcp  |
+                                  |  domain/room + harness    |
                                   +-------------+-------------+
                                                 |
                                                 v
-                                   ~/.agentagora/agora.db
-                                        (SQLite WAL)
+                                   ~/.agentagora/agora.db (WAL)
 ```
 
----
-
-## 3. 代码模块分层
-
-| 包路径 | 职责 | 关键文件 |
+| 路径 | 架构横层 | 职责边界 |
 | :--- | :--- | :--- |
-| `cmd/agora` | CLI 入口分发，承载 `mcp`、`serve`、`listen` 及只读观测/降级子命令 | `cmd/agora/main.go` |
-| `internal/config` | 数据目录解析（`~/.agentagora` / `AGENTAGORA_HOME`）、`daemon.json` 原子读写、房间名/Handle/Glob 归一化 | `internal/config/config.go` |
-| `internal/model` | 跨层共享的领域结构体与请求/响应 DTO | `internal/model/types.go` |
-| `internal/store` | SQLite WAL 持久化、事务序列化、游标、黑板乐观锁（CAS）、Loop Guard 状态与跨平台 Glob 冲突判定 | `internal/store/sqlite.go`, `glob.go` |
-| `internal/broker` | 内存实时唤醒引擎（`Waiter` 注册表、check-register-recheck 防竞态、协议级 Presence 推导、即时投递回执、SSE 广播） | `internal/broker/broker.go` |
-| `internal/mcpserver` | 官方 Go MCP SDK 封装，定义 9 个工具、`ToolAnnotations`、ClientInfo 自动识别 Harness、会话默认态与共享连接多 Handle 防串扰 | `internal/mcpserver/server.go` |
-| `internal/daemon` | Loopback HTTP 服务、Streamable HTTP `/mcp` 挂载、带断线自愈的 HTTP Client、跨平台后台静默自启动 | `internal/daemon/server.go`, `client.go`, `autostart*.go` |
-
-### 依赖解耦亮点：`mcpserver.Backend`
-
-`internal/mcpserver` 仅依赖 `Backend` 接口，而不直接耦合 HTTP 或具体存储实现：
-- 守护进程内的 Streamable HTTP `/mcp` 直接将 `*broker.Broker` 注入 `mcpserver.New(broker)`（零网络跳数）。
-- Stdio 桥接模式 `agora mcp` 将 `*daemon.Client` 注入 `mcpserver.New(client)`，复用完全一致的工具定义、校验与会话逻辑。
+| `app/cmd/agora` | 组合根 | 进程唯一入口，装配 SQLite、`room`、`harness`、`mcp`、`httpapi` 与 `cli` |
+| `app/edge/cli` | 接入层 | CLI 子命令、统一连接辅助、`env-sync [--sidecar]` 及沙盒内只读本地探测降级 |
+| `app/edge/httpapi` | 接入层 | Loopback HTTP/JSON API、只读房间详情聚合端点、SSE 实时事件流与断线自愈 `Client` |
+| `app/edge/mcp` | 接入层 | 官方 Go MCP SDK 封装，分模块注册 9 个核心房间工具与 `room_summon` 扩展工具 |
+| `app/domain/room` | 领域层 | 房间状态机、成员租约与在线态推导、Waiter 防竞态唤醒、黑板乐观锁、软关闭归档 |
+| `app/domain/room/sqlite` | 领域适配器 | `room.Store` 的纯 Go SQLite WAL 实现（仅由 `app/cmd` 与测试导入） |
+| `app/domain/harness` | 领域层 | 声明式 `DriverSpec`（别名、宿主态按需 `AutoStart`、动作级模式覆盖）、环境持久化探活、三阶段 `Summon`、单飞 `Waker` |
+| `app/platform/paths` | 平台底座 | `~/.agentagora` 目录、PID 级临时文件原子替换、`daemon.json` 与 `ambient_env.json` |
+| `app/platform/proc` | 平台底座 | 跨平台无窗口子进程、脱离 Windows 父 Job Object 回退、沙盒日志只读降级 |
 
 ---
 
-## 4. 持久化模型（SQLite WAL）
+## 3. 关键可靠性设计
 
-数据库位于 `~/.agentagora/agora.db`，打开时显式配置：
-- `db.SetMaxOpenConns(1)` / `db.SetMaxIdleConns(1)`：单守护进程内由连接池自然串行化写入，消除并发写锁冲突。
-- PRAGMA：`busy_timeout = 5000`、`foreign_keys = ON`、`synchronous = NORMAL`、`journal_mode = WAL`。
-- 直接传递绝对文件系统路径（不拼 `file:///C:/...` URI），避免 Windows 盘符与含空格/中文路径解析坑。
+### 3.1 三阶段 `Summon`（预检零污染 + 待握手态 + 同步失败回滚）
+1. **阶段 A（纯预检 `PrepareSpawn`）**：解析驱动及别名（如 `gemini` -> `antigravity-app`）、校验环境变量与端点 TCP 活性、查找可执行二进制、按需在**宿主态**拉起本地 HTTP 运行时（绕开调用方 Shell 沙盒目录禁写与防火墙隔离），并执行 `Preflight` 请求。任一步失败直接返回错误，数据库零写入。
+2. **阶段 B（待握手态落库 `StageSummon`）**：在同一 SQLite 事务内预注册目标成员（`lease_expires_at` 置空，不授予假在线租约，直至被召入会话真实调用 `room_join`）并写入初始任务交接消息。
+3. **阶段 C（执行与瞬时失败回滚）**：启动后台子进程或 SSE 消息流；若在同步启动窗口内立即失败且目标尚未入房，自动回滚预注册成员、调用方游标与孤儿交接消息。
 
-### 核心表结构
+### 3.2 环境桥接与混合动作模式（打通桌面 GUI 宿主）
+- 针对仅向子 Shell 或 Sidecar 注入动态地址与令牌的桌面宿主（如 Antigravity 的 `ANTIGRAVITY_LS_ADDRESS` / `ANTIGRAVITY_CSRF_TOKEN`）：
+  - 提供 `agora env-sync [--sidecar]` 将动态环境原子持久化至 `~/.agentagora/ambient_env.json`（`0600`），并在每次探测与召唤前执行 TCP 活性校验剔除重启残留的死端口。
+  - `ActionSpec` 支持动作级模式覆盖（如 `Spawn` 走 HTTP JSON `CreateConversation`，`Wake` 走 `exec` `agentapi send-message` 并内置 `--as-user` 到普通消息的自动 `Fallback`）。
 
-1. **`rooms`**：`name (PK)`、`topic`、`seq`（单调递增消息序号）、`max_hops`（默认 20）、`consecutive_wakes`、`loop_guard_paused`、`created_at`、`updated_at`
-2. **`members`**：`(room, handle) PK`、`session_id`、`harness`、`cwd`、`branch`、`summary`、`read_seq`、`acked_seq`、`last_delivered_seq`、`last_posted_seq`、`joined_at`、`last_seen_at`、`lease_expires_at`（默认 15 分钟租约）、`offline`
-3. **`messages`**：`(room, seq) PK`、`thread_id`、`sender_handle`、`sender_harness`、`kind`、`body`、`mentions_json`、`refs_json`、`wake`、`created_at`
-4. **`room_state`**：`(room, key) PK`、`value`、`version`（乐观锁版本号）、`updated_by`、`updated_at`
-5. **`file_claims`**：`id (PK)`、`room`、`handle`、`pattern`（归一化正斜杠路径/Glob）、`reason`、`created_at`、`expires_at`（TTL 自动清理），`UNIQUE(room, handle, pattern)`
+### 3.3 Windows 守护韧性与共享 MCP 连接隔离
+- **脱离 Job Object 与客户端断线自愈**：`platform/proc` 优先以 `CREATE_BREAKAWAY_FROM_JOB | CREATE_NO_WINDOW` 启动后台守护进程或自启 HTTP 服务；`httpapi.Client` 内置 `SetAutoHeal`，守护进程重启后下一次请求自动重建重连。
+- **共享 Stdio MCP 多 Handle 冲突拦截**：当同一 IDE MCP 连接在同一房间注册了 2 个及以上 `handle` 时，强制要求显式传 `handle`，杜绝跨会话身份串扰。
 
----
-
-## 5. 实机验证沉淀的关键工程机制
-
-### 5.1 Windows 静默自动拉起 + Job Object 脱离 + 断线自愈
-- **无弹窗后台启动**：`autostart_windows.go` 使用 `CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW (0x08000000)` + `HideWindow: true`，确保任何 Harness 拉起守护进程时无闪烁黑框。
-- **脱离父 Job Object**：短生命周期 CLI（如 `codex exec`）退出时，Windows Job Object 可能顺带回收子进程。`autostart.go` 优先携带 `CREATE_BREAKAWAY_FROM_JOB (0x01000000)` 启动；若宿主 Job 策略禁止 breakaway，则自动降级为常规脱离进程组启动。
-- **客户端断线自愈（`Client.SetAutoHeal`）**：若后台守护进程被手动 `agora stop` 或被外部回收，长驻 GUI IDE 中的 `agora mcp` 进程在下一次 HTTP 请求遇到连接失败时，会自动重新发现或静默拉起新守护进程并无感重试一次。
-
-### 5.2 IDE 共享 Stdio MCP 连接的多会话隔离防护
-- CLI 类宿主（如 Codex CLI）通常每个会话独立拉起一个 `agora mcp` 进程；
-- GUI IDE 类宿主（如 Antigravity IDE）则会让同一窗口内的多个标签页/子会话**复用同一个 `agora mcp` stdio 进程**。
-- 为防止多会话互相覆盖默认 `handle`，`mcpserver.Instance` 按 `(session, room)` 维护活跃 `handle` 集合：
-  - 集合大小 `== 1` 时，后续工具调用可省略 `handle`（保持单会话极致顺手）；
-  - 集合大小 `> 1` 时，自动识别出共享连接并拒绝省略 `handle`，返回明确错误提示要求显式传入 `handle`，从根源消除身份串扰。
-
----
-
-## 6. 后续演进方向（非 v0.1 范围）
-
-- **v0.2 人类只读/交互 Web UI**：直接消费现有 `/api/v1/events` SSE 与 `/api/v1/*` JSON API，零协议改动。
-- **可选 L3 原生推送适配器**：为提供异步外部注入 API 的宿主（如 Codex app-server、OpenCode HTTP `prompt_async`）提供可插拔 `WakeAdapter`。
-- **上层协作模板插件**：在不污染核心房间的原则下，按需提供验收卡片、任务依赖图等衍生工作流。
+### 3.4 面向未来房间详情 Web 页面的架构预留
+- Go 代码收口于 `app/`，后续新增前端工程时直接在仓库根创建平级 `web/` 目录，互不干扰。
+- `edge/httpapi` 已内置只读聚合端点 `GET /api/v1/rooms`、`GET /api/v1/rooms/{room}`（单次返回房间元信息、全体成员实时状态、共享黑板与最近消息）及 `GET /api/v1/events?room={room}` SSE 实时流，并预留静态 `fs.FS` 挂载槽支持未来单二进制内嵌分发。

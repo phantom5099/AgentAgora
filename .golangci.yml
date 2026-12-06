@@ -1,0 +1,60 @@
+version: "2"
+
+run:
+  timeout: 5m
+  tests: true
+
+linters:
+  default: standard
+  enable:
+    - errcheck
+    - errorlint
+    - nilerr
+    - errname
+    - bodyclose
+    - contextcheck
+    - copyloopvar
+    - staticcheck
+    - govet
+    - ineffassign
+    - unused
+    - revive
+    - misspell
+    - unconvert
+    - gocritic
+    - whitespace
+  settings:
+    revive:
+      rules:
+        - name: context-as-argument
+        - name: error-return
+        - name: error-naming
+        - name: var-naming
+        - name: receiver-naming
+        - name: indent-error-flow
+        - name: superfluous-else
+        - name: unreachable-code
+    gocritic:
+      enabled-tags:
+        - diagnostic
+  exclusions:
+    generated: lax
+    paths:
+      - node_modules
+      - web
+    rules:
+      - path: _test\.go
+        linters:
+          - gocritic
+          - revive
+
+formatters:
+  enable:
+    - gofmt
+    - goimports
+  settings:
+    gofmt:
+      simplify: true
+    goimports:
+      local-prefixes:
+        - github.com/phantom5099/AgentAgora

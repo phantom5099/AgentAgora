@@ -8,4 +8,9 @@
 *.db-shm
 daemon.json
 daemon.log
+ambient_env.json
+driver-*.log
+*.tmp.*
+tmp/
 dist/
+docs-hide/
