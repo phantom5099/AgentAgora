@@ -63,7 +63,7 @@ func TestWaitWakesOnMentionAndRoomClose(t *testing.T) {
 	}()
 	time.Sleep(40 * time.Millisecond)
 
-	closeResp, err := svc.Close(ctx, room.CloseRequest{Room: "dev", Handle: "alice"})
+	closeResp, err := svc.Close(ctx, room.CloseRequest{Room: "dev"})
 	if err != nil {
 		t.Fatalf("Close: %v", err)
 	}
@@ -199,7 +199,7 @@ func TestSummonStageDoesNotFakeActiveAndRollsBackCleanly(t *testing.T) {
 	}
 }
 
-func TestBlackboardOptimisticLockAndFileClaimOverlap(t *testing.T) {
+func TestBlackboardOptimisticLock(t *testing.T) {
 	svc := newTestService(t)
 	ctx := context.Background()
 
@@ -215,19 +215,48 @@ func TestBlackboardOptimisticLockAndFileClaimOverlap(t *testing.T) {
 	}); !errors.Is(err, room.ErrVersionConflict) {
 		t.Fatalf("expected ErrVersionConflict, got %v", err)
 	}
+}
 
-	if _, err := svc.Claim(ctx, room.ClaimRequest{
-		Room: "ops", Handle: "a", Action: "claim", Patterns: []string{"app/domain/**"},
-	}); err != nil {
-		t.Fatalf("claim a: %v", err)
+func TestLoopGuardDerivedPauseAndResume(t *testing.T) {
+	svc := newTestService(t)
+	ctx := context.Background()
+
+	if _, err := svc.Join(ctx, room.JoinRequest{Room: "guard", Handle: "a", SessionID: "s1", MaxHops: 2}); err != nil {
+		t.Fatalf("Join a: %v", err)
 	}
-	c2, err := svc.Claim(ctx, room.ClaimRequest{
-		Room: "ops", Handle: "b", Action: "claim", Patterns: []string{"app/domain/room/service.go"},
-	})
+	if _, err := svc.Join(ctx, room.JoinRequest{Room: "guard", Handle: "b", SessionID: "s2"}); err != nil {
+		t.Fatalf("Join b: %v", err)
+	}
+
+	for i := 0; i < 2; i++ {
+		resp, err := svc.Post(ctx, room.PostRequest{Room: "guard", Handle: "a", Body: "@b hop"})
+		if err != nil {
+			t.Fatalf("Post %d: %v", i+1, err)
+		}
+		if resp.Receipts[0].Status == "suppressed_loop_guard" {
+			t.Fatalf("hop %d should not be suppressed yet", i+1)
+		}
+	}
+
+	// 3rd consecutive waking message exceeds MaxHops=2 and trips derived IsLoopGuardPaused().
+	tripped, err := svc.Post(ctx, room.PostRequest{Room: "guard", Handle: "a", Body: "@b hop 3"})
 	if err != nil {
-		t.Fatalf("claim b: %v", err)
+		t.Fatalf("Post 3: %v", err)
 	}
-	if len(c2.Conflicts) != 1 || c2.Conflicts[0].ExistingClaim.Handle != "a" {
-		t.Fatalf("expected overlap conflict with a, got %+v", c2.Conflicts)
+	if len(tripped.Receipts) != 1 || tripped.Receipts[0].Status != "suppressed_loop_guard" {
+		t.Fatalf("expected suppressed_loop_guard on 3rd hop, got %+v", tripped.Receipts)
+	}
+	if _, _, err := svc.CheckSummonTarget(ctx, "guard", "c"); err == nil {
+		t.Fatalf("expected CheckSummonTarget rejected while loop guard is paused")
+	}
+
+	// Resume clears ConsecutiveWakes so subsequent waking messages deliver normally again.
+	resumed, err := svc.Resume(ctx, room.ResumeRequest{Room: "guard"})
+	if err != nil || resumed.Room.IsLoopGuardPaused() {
+		t.Fatalf("expected Resume to clear derived pause state, err=%v room=%+v", err, resumed.Room)
+	}
+	afterResume, err := svc.Post(ctx, room.PostRequest{Room: "guard", Handle: "a", Body: "@b hop after resume"})
+	if err != nil || afterResume.Receipts[0].Status == "suppressed_loop_guard" {
+		t.Fatalf("expected post after Resume to succeed without suppression, err=%v %+v", err, afterResume)
 	}
 }

@@ -4,7 +4,7 @@
 
 **AgentAgora** 是一个基于 **Go + 纯 Go SQLite** 构建的本地单二进制（`agora.exe`）、零 Hook 的**跨 Harness 对等协同房间**。
 
-它让上下文彼此隔离的异构 AI 编码宿主（**Antigravity**、**OpenAI Codex**、**Claude Code**、**Coding Code**、**Cursor**、**OpenCode**，或任意支持 MCP / Shell 的智能体）在保留各自原生界面、长上下文与权限策略的前提下，在本机 `127.0.0.1` 共享黑板状态、精准源码指针、建议性文件租约与四级无感唤醒。
+它让上下文彼此隔离的异构 AI 编码宿主（**Antigravity**、**OpenAI Codex**、**Claude Code**、**Coding Code**、**Cursor**、**OpenCode**，或任意支持 MCP / Shell 的智能体）在保留各自原生界面、长上下文与权限策略的前提下，在本机 `127.0.0.1` 共享黑板状态、精准源码指针与四级无感唤醒。
 
 > 文档导航：[架构说明](docs/architecture.md) · [协议与 API 规范](docs/protocol.md) · [代码复核规则](docs/review.md) · [AI 工作与协作约定 (`AGENTS.md`)](AGENTS.md)
 
@@ -13,9 +13,9 @@
 ## 核心特性
 
 - **单二进制零外部运行时**：纯 Go + 纯 Go SQLite（`WAL` 模式，免 CGO），无闪烁黑框自启（Windows `CREATE_NO_WINDOW` + `CREATE_BREAKAWAY_FROM_JOB` 回退）与客户端断线自愈。
-- **上下文隔离友好的房间原语**：`room_list` 发现房间、`room_join` 一次对齐黑板/成员/文件锁/近期消息、`room_state` 乐观锁共享契约、`room_post` 携带 `refs` 源码行指针、`file_claim` 规避并行改码冲突、`room_close` 非破坏性归档完结房间。
+- **上下文隔离友好的房间原语**：`room_list` 发现房间、`room_join` 一次对齐黑板/成员/近期消息、`room_state` 乐观锁共享契约、`room_post` 携带 `refs` 源码行指针、`room_close` 非破坏性归档完结房间。
 - **四级渐进式零 Token 等待与唤醒**：
-  - **L0（`room_read`）**：持久化游标增量拉取与 `ack`。
+  - **L0（`room_read`）**：持久化 `read_seq` 游标增量拉取。
   - **L1（`room_wait`）**：阻塞长轮询（等待期 0 Token，超时优雅返回，关房实时返回 `room_closed`）。
   - **L2（`agora listen`）**：后台非阻塞 CLI 监听，消息到达即打印紧凑正文并以 `0` 退出触发宿主回调。
   - **L3（`room_summon` + 单飞 `Waker`）**：纯声明式配置（支持驱动别名如 `gemini` -> `antigravity-app`、宿主态按需 `AutoStart`、SSE 排空与 `Fallback`），前置预检失败零残留，原会话离线/空闲时按单飞合并策略自动续聊唤醒。

@@ -35,13 +35,10 @@ type TemplateData struct {
 	Handle     string
 	CWD        string
 	CWDJSON    string
-	Branch     string
 	SessionID  string
 	UUID       string
 	Prompt     string
 	PromptJSON string
-	Sender     string
-	Seq        int64
 	BaseURL    string
 	Env        map[string]string
 	EnvJSON    map[string]string
@@ -55,7 +52,6 @@ type SpawnParams struct {
 	Room    string
 	Handle  string
 	CWD     string
-	Branch  string
 	Model   string
 	BaseURL string
 	Task    string
@@ -644,7 +640,7 @@ func (r *Registry) PrepareSpawn(ctx context.Context, p SpawnParams) (*PreparedSp
 	if strings.TrimSpace(p.Model) != "" {
 		vars["Model"] = strings.TrimSpace(p.Model)
 	}
-	td := makeTemplateData(p.Room, p.Handle, cwd, p.Branch, "", uuid, prompt, "", 0, baseURL, env, vars)
+	td := makeTemplateData(p.Room, p.Handle, cwd, "", uuid, prompt, baseURL, env, vars)
 
 	if spec.PreflightGet != nil {
 		if err := r.runPreflight(ctx, *spec.PreflightGet, &td); err != nil {
@@ -822,7 +818,7 @@ func (r *Registry) Wake(ctx context.Context, p WakeParams) error {
 		vars["Model"] = p.Meta["model"]
 	}
 	prompt := BuildWakePrompt(p.Room, p.Handle, p.Sender, p.Seq)
-	td := makeTemplateData(p.Room, p.Handle, p.CWD, "", p.ExternalSessionID, newUUIDv4(), prompt, p.Sender, p.Seq, baseURL, env, vars)
+	td := makeTemplateData(p.Room, p.Handle, p.CWD, p.ExternalSessionID, "", prompt, baseURL, env, vars)
 
 	if actMode == ModeHTTP && spec.PreflightGet != nil {
 		if err := r.runPreflight(ctx, *spec.PreflightGet, &td); err != nil {
@@ -1099,7 +1095,7 @@ func (r *Registry) runHTTPAction(ctx context.Context, act ActionSpec, td Templat
 	return nil
 }
 
-func makeTemplateData(room, handle, cwd, branch, sessionID, uuid, prompt, sender string, seq int64, baseURL string, env, vars map[string]string) TemplateData {
+func makeTemplateData(room, handle, cwd, sessionID, uuid, prompt, baseURL string, env, vars map[string]string) TemplateData {
 	envJSON := make(map[string]string, len(env))
 	for k, v := range env {
 		envJSON[k] = mustJSONString(v)
@@ -1115,13 +1111,10 @@ func makeTemplateData(room, handle, cwd, branch, sessionID, uuid, prompt, sender
 		Handle:     handle,
 		CWD:        cwd,
 		CWDJSON:    mustJSONString(cwd),
-		Branch:     branch,
 		SessionID:  sessionID,
 		UUID:       uuid,
 		Prompt:     prompt,
 		PromptJSON: mustJSONString(prompt),
-		Sender:     sender,
-		Seq:        seq,
 		BaseURL:    baseURL,
 		Env:        env,
 		EnvJSON:    envJSON,

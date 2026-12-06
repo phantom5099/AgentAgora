@@ -162,7 +162,6 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("POST /api/v1/rooms/read", handlePost(s.rooms.Read))
 	mux.HandleFunc("POST /api/v1/rooms/wait", handlePost(s.rooms.Wait))
 	mux.HandleFunc("POST /api/v1/rooms/state", handlePost(s.rooms.State))
-	mux.HandleFunc("POST /api/v1/rooms/claim", handlePost(s.rooms.Claim))
 	mux.HandleFunc("POST /api/v1/rooms/resume", handlePost(s.rooms.Resume))
 	mux.HandleFunc("POST /api/v1/sessions/disconnect", s.handleDisconnectSession)
 
@@ -240,7 +239,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	online := 0
 	for _, rm := range list.Rooms {
-		online += rm.OnlineCount
+		online += len(rm.OnlineMembers)
 	}
 	writeJSON(w, http.StatusOK, StatusResponse{
 		Version:     paths.Version,

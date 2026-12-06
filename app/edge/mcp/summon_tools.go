@@ -15,7 +15,6 @@ type roomSummonInput struct {
 	Driver       string `json:"driver" jsonschema:"Harness driver or alias: 'codex', 'claude', 'codingcode', 'gemini' / 'antigravity' / 'antigravity-app', 'opencode', 'agy', or 'manual'"`
 	Prompt       string `json:"prompt" jsonschema:"Initial task instructions for the summoned session"`
 	CWD          string `json:"cwd,omitempty" jsonschema:"Working directory for the summoned session"`
-	Branch       string `json:"branch,omitempty" jsonschema:"Optional git branch label"`
 	Model        string `json:"model,omitempty" jsonschema:"Optional model override (e.g. 'flash', 'pro')"`
 	BaseURL      string `json:"base_url,omitempty" jsonschema:"Optional HTTP base URL override (omit to let AgentAgora auto-discover or auto-start on host)"`
 	WakePolicy   string `json:"wake_policy,omitempty" jsonschema:"'auto' (default when driver supports wake) or 'manual'"`
@@ -39,7 +38,6 @@ func (i *Instance) registerSummonTools() {
 			Driver:       in.Driver,
 			Prompt:       in.Prompt,
 			CWD:          in.CWD,
-			Branch:       in.Branch,
 			Model:        in.Model,
 			BaseURL:      in.BaseURL,
 			WakePolicy:   in.WakePolicy,

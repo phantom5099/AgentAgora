@@ -16,7 +16,7 @@ app/
 │   ├── httpapi/               # 127.0.0.1 HTTP/SSE 服务端、Web 详情快照接口与断线自愈 Client
 │   └── mcp/                   # MCP Server（room_tools.go 核心工具 + summon_tools.go 扩展工具）
 ├── domain/                    # 横层 2：纯垂直业务领域层（零 MCP SDK 依赖，同层严禁互调）
-│   ├── room/                  # 房间、成员、消息序号、L1/L2 Waiter、黑板、文件租约、软关闭归档
+│   ├── room/                  # 房间、成员、消息序号、L1/L2 Waiter、黑板、软关闭归档
 │   │   └── sqlite/            # room.Store 的纯 Go SQLite WAL 适配器（仅允许 cmd 与测试导入）
 │   └── harness/               # 声明式 DriverSpec（别名/按需自启/混合模式）、三阶段 Summon、单飞 Waker
 └── platform/                  # 横层 3：零业务语义的进程与文件系统原语
@@ -49,7 +49,7 @@ app/cmd/agora ──► app/edge/{cli,httpapi,mcp} ──► app/domain/{room,ha
 
 ## 4. 跨包硬不变量（改代码前必须核对）
 
-1. **三阶段 `Summon` 失败零残留**：`harness.Service.Summon` 必须在阶段 A（`PrepareSpawn`）完成驱动别名解析、环境变量与端点探活、二进制查找、HTTP 服务按需自启及 `Preflight` 请求，失败直接返回且数据库零写入；阶段 B 预注册成员必须保持 `offline = true` 且不授予在线租约（直到被召入会话真正调用 `room_join`）；阶段 C 同步窗口内启动失败必须调用 `RollbackSummon` 回滚孤儿消息与预注册成员。
+1. **三阶段 `Summon` 失败零残留**：`harness.Service.Summon` 必须在阶段 A（`PrepareSpawn`）完成驱动别名解析、环境变量与端点探活、二进制查找、HTTP 服务按需自启及 `Preflight` 请求，失败直接返回且数据库零写入；阶段 B 预注册成员必须保持 `lease_expires_at` 为空（不授予假在线租约，直到被召入会话真正调用 `room_join`）；阶段 C 同步窗口内启动失败必须调用 `RollbackSummon` 回滚孤儿消息、调用方游标与预注册成员。
 2. **`Wait` 防竞态与关房联动**：`room.Service.Wait` 必须保持 `checkQueued -> addWaiter -> checkQueued` 双检顺序，且 `Close` 归档房间时必须广播唤醒全部挂起 Waiter 返回 `status: "room_closed"`（`defer` 中不得对已关闭房间执行 `TouchMember` 复活成员）。
 3. **子进程环境透传与沙盒容错**：`harness` 执行 `ModeExec` 时必须将合并后的 `ambientEnv` 注入 `cmd.Env`；`proc.StartDetached` 与 `cli` `drivers` 在受限沙盒无权写日志或连不上守护进程时必须优雅降级，不得崩溃退出。
 
@@ -59,8 +59,8 @@ app/cmd/agora ──► app/edge/{cli,httpapi,mcp} ──► app/domain/{room,ha
 
 | 你想做什么 | 去哪里 |
 | --- | --- |
-| 房间状态机、在线态推导、Waiter、黑板或文件租约规则 | `app/domain/room/` |
-| SQLite 表结构迁移与 SQL 实现 | `app/domain/room/sqlite/` |
+| 房间状态机、在线态推导、Waiter 或共享黑板规则 | `app/domain/room/` |
+| SQLite 建表结构与 SQL 实现 | `app/domain/room/sqlite/` |
 | 内置驱动声明、别名、HTTP `AutoStart`、SSE 排空或单飞 `Waker` | `app/domain/harness/` |
 | MCP 工具定义、注解或共享连接会话默认态 | `app/edge/mcp/` |
 | Loopback HTTP/SSE 路由、房间详情聚合接口或断线自愈客户端 | `app/edge/httpapi/` |

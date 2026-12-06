@@ -110,9 +110,9 @@
 
 ## 8. 入房协同会话行为规范（所有接入 Agent 通用）
 
-1. **先发现再进房**：冷启动先调 `room_list` 检查既有房间，再调 `room_join` 并带上 `cwd`、`branch` 与简短 `summary`。
+1. **先发现再进房**：冷启动先调 `room_list` 检查既有房间，再调 `room_join` 并带上 `cwd` 与简短 `summary`。
 2. **共享连接显式传参**：在复用同一 stdio MCP 进程的 IDE 宿主中协作时，调用房间工具显式传入 `room` 和 `handle`。
 3. **黑板沉淀共识、消息只挂指针**：计划与接口契约写入 `room_state`（并发写带 `expected_version`）；讨论代码在 `room_post` 附 `refs` 行号指针，不贴大段源码。
 4. **节流防死循环**：仅在需要对方行动时使用 `@handle`（`wake: true`）；状态同步、收到确认与最终收尾必须传 `wake: false`；触发 Loop Guard 熔断时停下向人类汇报，严禁在自动循环中私自传 `reset_loop_guard: true`。
 5. **零 Token 等待**：严禁高频轮询 `room_read`；优先后台执行 `agora listen --room <r> --as <h> --once`（L2）或调用 `room_wait`（L1），离线/跨轮会话交由 `wake_policy="auto"`（L3）自动拉起。
-6. **并行改码先锁路径、完结及时归档**：多会话同仓改码前用 `file_claim` 声明路径；协作任务完结后调用 `room_close` 归档关闭测试或专项房间。
+6. **边界靠分工或 Worktree、完结及时归档**：多会话并行开发通过 `room_state` 划分清晰模块职责或使用独立 `git worktree` 隔离；协作任务完结后调用 `room_close` 归档关闭测试或专项房间。

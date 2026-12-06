@@ -18,8 +18,8 @@ func scanMessage(sc rowScanner) (room.Message, error) {
 	var mentionsJSON, refsJSON, createdAt string
 	var wake int
 	if err := sc.Scan(
-		&m.Seq, &m.Room, &m.ThreadID, &m.SenderHandle, &m.SenderHarness,
-		&m.Kind, &m.Body, &mentionsJSON, &refsJSON, &wake, &createdAt,
+		&m.Seq, &m.Room, &m.SenderHandle, &m.SenderHarness,
+		&m.Body, &mentionsJSON, &refsJSON, &wake, &createdAt,
 	); err != nil {
 		return room.Message{}, err
 	}
@@ -44,10 +44,6 @@ func (s *Store) PostMessage(ctx context.Context, req room.PostRequest) (room.Mes
 		return room.Message{}, room.Room{}, false, fmt.Errorf("%w: message body cannot be empty", room.ErrInvalidArgument)
 	}
 
-	kind := strings.ToLower(strings.TrimSpace(req.Kind))
-	if kind == "" {
-		kind = "chat"
-	}
 	wake := true
 	if req.Wake != nil {
 		wake = *req.Wake
@@ -70,16 +66,16 @@ func (s *Store) PostMessage(ctx context.Context, req room.PostRequest) (room.Mes
 	now := time.Now().UTC()
 	nowStr := fmtTime(now)
 	_, err = tx.ExecContext(ctx, `
-		INSERT INTO rooms (name, topic, seq, max_hops, consecutive_wakes, loop_guard_paused, closed, closed_at, closed_by, created_at, updated_at)
-		VALUES (?, '', 0, ?, 0, 0, 0, '', '', ?, ?)
+		INSERT INTO rooms (name, topic, seq, max_hops, consecutive_wakes, closed, updated_at)
+		VALUES (?, '', 0, ?, 0, 0, ?)
 		ON CONFLICT(name) DO NOTHING
-	`, rn, room.DefaultMaxHops, nowStr, nowStr)
+	`, rn, room.DefaultMaxHops, nowStr)
 	if err != nil {
 		return room.Message{}, room.Room{}, false, err
 	}
 
 	row := tx.QueryRowContext(ctx, `
-		SELECT name, topic, seq, max_hops, consecutive_wakes, loop_guard_paused, closed, closed_at, closed_by, created_at, updated_at
+		SELECT name, topic, seq, max_hops, consecutive_wakes, closed, updated_at
 		FROM rooms WHERE name = ?
 	`, rn)
 	rm, err := scanRoom(row)
@@ -87,8 +83,6 @@ func (s *Store) PostMessage(ctx context.Context, req room.PostRequest) (room.Mes
 		return room.Message{}, room.Room{}, false, err
 	}
 	rm.Closed = false
-	rm.ClosedAt = nil
-	rm.ClosedBy = ""
 	rm.UpdatedAt = now
 
 	senderHarness := req.Harness
@@ -98,11 +92,11 @@ func (s *Store) PostMessage(ctx context.Context, req room.PostRequest) (room.Mes
 	case errors.Is(err, sql.ErrNoRows):
 		_, err = tx.ExecContext(ctx, `
 			INSERT INTO members (
-				room, handle, session_id, harness, cwd, branch, summary,
-				read_seq, acked_seq, last_delivered_seq, last_posted_seq,
-				joined_at, last_seen_at, lease_expires_at, offline
-			) VALUES (?, ?, ?, ?, '', '', '', ?, ?, 0, 0, ?, ?, ?, 0)
-		`, rn, h, req.SessionID, senderHarness, rm.Seq, rm.Seq, nowStr, nowStr, fmtTime(now.Add(room.DefaultLease)))
+				room, handle, session_id, harness, cwd, summary,
+				read_seq, last_delivered_seq, last_posted_seq,
+				last_seen_at, lease_expires_at
+			) VALUES (?, ?, ?, ?, '', '', ?, 0, 0, ?, ?)
+		`, rn, h, req.SessionID, senderHarness, rm.Seq, nowStr, fmtTime(now.Add(room.DefaultLease)))
 		if err != nil {
 			return room.Message{}, room.Room{}, false, err
 		}
@@ -114,34 +108,28 @@ func (s *Store) PostMessage(ctx context.Context, req room.PostRequest) (room.Mes
 
 	if req.ResetLoopGuard {
 		rm.ConsecutiveWakes = 0
-		rm.LoopGuardPaused = false
 	}
 
 	rm.Seq++
 	suppressed := false
 	effectiveWake := wake
 	if wake {
-		if rm.LoopGuardPaused {
+		if rm.IsLoopGuardPaused() {
 			effectiveWake = false
 			suppressed = true
 		} else {
 			rm.ConsecutiveWakes++
-			if rm.MaxHops > 0 && rm.ConsecutiveWakes > rm.MaxHops {
-				rm.LoopGuardPaused = true
+			if rm.IsLoopGuardPaused() {
 				effectiveWake = false
 				suppressed = true
 			}
 		}
 	}
 
-	pausedInt := 0
-	if rm.LoopGuardPaused {
-		pausedInt = 1
-	}
 	if _, err := tx.ExecContext(ctx, `
-		UPDATE rooms SET seq = ?, consecutive_wakes = ?, loop_guard_paused = ?, closed = 0, closed_at = '', closed_by = '', updated_at = ?
+		UPDATE rooms SET seq = ?, consecutive_wakes = ?, closed = 0, updated_at = ?
 		WHERE name = ?
-	`, rm.Seq, rm.ConsecutiveWakes, pausedInt, nowStr, rn); err != nil {
+	`, rm.Seq, rm.ConsecutiveWakes, nowStr, rn); err != nil {
 		return room.Message{}, room.Room{}, false, err
 	}
 
@@ -150,9 +138,9 @@ func (s *Store) PostMessage(ctx context.Context, req room.PostRequest) (room.Mes
 		wakeInt = 1
 	}
 	if _, err := tx.ExecContext(ctx, `
-		INSERT INTO messages (room, seq, thread_id, sender_handle, sender_harness, kind, body, mentions_json, refs_json, wake, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`, rn, rm.Seq, strings.TrimSpace(req.ThreadID), h, senderHarness, kind, body, string(mentionsJSON), string(refsJSON), wakeInt, nowStr); err != nil {
+		INSERT INTO messages (room, seq, sender_handle, sender_harness, body, mentions_json, refs_json, wake, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, rn, rm.Seq, h, senderHarness, body, string(mentionsJSON), string(refsJSON), wakeInt, nowStr); err != nil {
 		return room.Message{}, room.Room{}, false, err
 	}
 
@@ -160,10 +148,9 @@ func (s *Store) PostMessage(ctx context.Context, req room.PostRequest) (room.Mes
 		UPDATE members
 		SET last_posted_seq = ?,
 			read_seq = CASE WHEN read_seq < ? THEN ? ELSE read_seq END,
-			acked_seq = CASE WHEN acked_seq < ? THEN ? ELSE acked_seq END,
-			last_seen_at = ?, lease_expires_at = ?, offline = 0
+			last_seen_at = ?, lease_expires_at = ?
 		WHERE room = ? AND handle = ?
-	`, rm.Seq, rm.Seq, rm.Seq, rm.Seq, rm.Seq, nowStr, fmtTime(now.Add(room.DefaultLease)), rn, h); err != nil {
+	`, rm.Seq, rm.Seq, rm.Seq, nowStr, fmtTime(now.Add(room.DefaultLease)), rn, h); err != nil {
 		return room.Message{}, room.Room{}, false, err
 	}
 
@@ -174,10 +161,8 @@ func (s *Store) PostMessage(ctx context.Context, req room.PostRequest) (room.Mes
 	msg := room.Message{
 		Seq:           rm.Seq,
 		Room:          rn,
-		ThreadID:      strings.TrimSpace(req.ThreadID),
 		SenderHandle:  h,
 		SenderHarness: senderHarness,
-		Kind:          kind,
 		Body:          body,
 		Mentions:      mentions,
 		Refs:          refs,
@@ -187,7 +172,7 @@ func (s *Store) PostMessage(ctx context.Context, req room.PostRequest) (room.Mes
 	return msg, rm, suppressed, nil
 }
 
-func (s *Store) ReadMessages(ctx context.Context, roomName string, afterSeq int64, threadID string, limit int) ([]room.Message, int64, bool, error) {
+func (s *Store) ReadMessages(ctx context.Context, roomName string, afterSeq int64, limit int) ([]room.Message, int64, bool, error) {
 	rn, err := room.NormalizeRoom(roomName)
 	if err != nil {
 		return nil, 0, false, err
@@ -202,20 +187,11 @@ func (s *Store) ReadMessages(ctx context.Context, roomName string, afterSeq int6
 		limit = 200
 	}
 
-	var rows *sql.Rows
-	if strings.TrimSpace(threadID) != "" {
-		rows, err = s.db.QueryContext(ctx, `
-			SELECT seq, room, thread_id, sender_handle, sender_harness, kind, body, mentions_json, refs_json, wake, created_at
-			FROM messages WHERE room = ? AND seq > ? AND thread_id = ?
-			ORDER BY seq ASC LIMIT ?
-		`, rn, afterSeq, strings.TrimSpace(threadID), limit+1)
-	} else {
-		rows, err = s.db.QueryContext(ctx, `
-			SELECT seq, room, thread_id, sender_handle, sender_harness, kind, body, mentions_json, refs_json, wake, created_at
-			FROM messages WHERE room = ? AND seq > ?
-			ORDER BY seq ASC LIMIT ?
-		`, rn, afterSeq, limit+1)
-	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT seq, room, sender_handle, sender_harness, body, mentions_json, refs_json, wake, created_at
+		FROM messages WHERE room = ? AND seq > ?
+		ORDER BY seq ASC LIMIT ?
+	`, rn, afterSeq, limit+1)
 	if err != nil {
 		return nil, rm.Seq, false, err
 	}
@@ -244,7 +220,7 @@ func (s *Store) RecentMessages(ctx context.Context, roomName string, limit int) 
 		limit = 15
 	}
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT seq, room, thread_id, sender_handle, sender_harness, kind, body, mentions_json, refs_json, wake, created_at
+		SELECT seq, room, sender_handle, sender_harness, body, mentions_json, refs_json, wake, created_at
 		FROM messages WHERE room = ? ORDER BY seq DESC LIMIT ?
 	`, roomName, limit)
 	if err != nil {
@@ -267,37 +243,25 @@ func (s *Store) RecentMessages(ctx context.Context, roomName string, limit int) 
 	return msgs, nil
 }
 
-func (s *Store) AdvanceCursor(ctx context.Context, roomName, handle string, seq int64, ack, delivered bool) error {
+func (s *Store) AdvanceCursor(ctx context.Context, roomName, handle string, seq int64, delivered bool) error {
 	now := time.Now().UTC()
 	nowStr := fmtTime(now)
 	expStr := fmtTime(now.Add(room.DefaultLease))
-	switch {
-	case ack && delivered:
+	if delivered {
 		_, err := s.db.ExecContext(ctx, `
 			UPDATE members
 			SET read_seq = CASE WHEN read_seq < ? THEN ? ELSE read_seq END,
-				acked_seq = CASE WHEN acked_seq < ? THEN ? ELSE acked_seq END,
 				last_delivered_seq = CASE WHEN last_delivered_seq < ? THEN ? ELSE last_delivered_seq END,
-				last_seen_at = ?, lease_expires_at = ?, offline = 0
-			WHERE room = ? AND handle = ?
-		`, seq, seq, seq, seq, seq, seq, nowStr, expStr, roomName, handle)
-		return err
-	case ack:
-		_, err := s.db.ExecContext(ctx, `
-			UPDATE members
-			SET read_seq = CASE WHEN read_seq < ? THEN ? ELSE read_seq END,
-				acked_seq = CASE WHEN acked_seq < ? THEN ? ELSE acked_seq END,
-				last_seen_at = ?, lease_expires_at = ?, offline = 0
+				last_seen_at = ?, lease_expires_at = ?
 			WHERE room = ? AND handle = ?
 		`, seq, seq, seq, seq, nowStr, expStr, roomName, handle)
 		return err
-	default:
-		_, err := s.db.ExecContext(ctx, `
-			UPDATE members
-			SET read_seq = CASE WHEN read_seq < ? THEN ? ELSE read_seq END,
-				last_seen_at = ?, lease_expires_at = ?, offline = 0
-			WHERE room = ? AND handle = ?
-		`, seq, seq, nowStr, expStr, roomName, handle)
-		return err
 	}
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE members
+		SET read_seq = CASE WHEN read_seq < ? THEN ? ELSE read_seq END,
+			last_seen_at = ?, lease_expires_at = ?
+		WHERE room = ? AND handle = ?
+	`, seq, seq, nowStr, expStr, roomName, handle)
+	return err
 }

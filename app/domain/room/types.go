@@ -17,17 +17,18 @@ const (
 
 // Room represents a collaboration space and its loop-guard / lifecycle state.
 type Room struct {
-	Name             string     `json:"name"`
-	Topic            string     `json:"topic,omitempty"`
-	Seq              int64      `json:"seq"`
-	MaxHops          int        `json:"max_hops"`
-	ConsecutiveWakes int        `json:"consecutive_wakes"`
-	LoopGuardPaused  bool       `json:"loop_guard_paused"`
-	Closed           bool       `json:"closed"`
-	ClosedAt         *time.Time `json:"closed_at,omitempty"`
-	ClosedBy         string     `json:"closed_by,omitempty"`
-	CreatedAt        time.Time  `json:"created_at"`
-	UpdatedAt        time.Time  `json:"updated_at"`
+	Name             string    `json:"name"`
+	Topic            string    `json:"topic,omitempty"`
+	Seq              int64     `json:"seq"`
+	MaxHops          int       `json:"max_hops"`
+	ConsecutiveWakes int       `json:"consecutive_wakes"`
+	Closed           bool      `json:"closed"`
+	UpdatedAt        time.Time `json:"updated_at"`
+}
+
+// IsLoopGuardPaused reports whether consecutive waking messages have tripped MaxHops.
+func (r Room) IsLoopGuardPaused() bool {
+	return r.MaxHops > 0 && r.ConsecutiveWakes > r.MaxHops
 }
 
 // MemberBrief is a compact summary used in room listings and wait timeout hints.
@@ -36,22 +37,18 @@ type MemberBrief struct {
 	Harness  string   `json:"harness,omitempty"`
 	Presence Presence `json:"presence"`
 	CWD      string   `json:"cwd,omitempty"`
-	Branch   string   `json:"branch,omitempty"`
 	Summary  string   `json:"summary,omitempty"`
 }
 
 // Summary is returned in room_list responses.
 type Summary struct {
-	Name            string        `json:"name"`
-	Topic           string        `json:"topic,omitempty"`
-	Seq             int64         `json:"seq"`
-	MessageCount    int64         `json:"message_count"`
-	OnlineCount     int           `json:"online_count"`
-	OnlineMembers   []MemberBrief `json:"online_members"`
-	Workspaces      []string      `json:"workspaces,omitempty"`
-	LoopGuardPaused bool          `json:"loop_guard_paused"`
-	Closed          bool          `json:"closed"`
-	LastActivityAt  time.Time     `json:"last_activity_at"`
+	Name           string        `json:"name"`
+	Topic          string        `json:"topic,omitempty"`
+	Seq            int64         `json:"seq"`
+	OnlineMembers  []MemberBrief `json:"online_members"`
+	Workspaces     []string      `json:"workspaces,omitempty"`
+	Closed         bool          `json:"closed"`
+	LastActivityAt time.Time     `json:"last_activity_at"`
 }
 
 // Member represents a participant's state, cursors, and optional L3 driver binding in a room.
@@ -65,17 +62,13 @@ type Member struct {
 	WakePolicy        string            `json:"wake_policy,omitempty"`
 	DriverMeta        map[string]string `json:"driver_meta,omitempty"`
 	CWD               string            `json:"cwd,omitempty"`
-	Branch            string            `json:"branch,omitempty"`
 	Summary           string            `json:"summary,omitempty"`
 	Presence          Presence          `json:"presence"`
 	ReadSeq           int64             `json:"read_seq"`
-	AckedSeq          int64             `json:"acked_seq"`
 	LastDeliveredSeq  int64             `json:"last_delivered_seq,omitempty"`
 	LastPostedSeq     int64             `json:"last_posted_seq"`
-	JoinedAt          time.Time         `json:"joined_at"`
 	LastSeenAt        time.Time         `json:"last_seen_at"`
-	LeaseExpiresAt    time.Time         `json:"lease_expires_at"`
-	Offline           bool              `json:"offline"`
+	LeaseExpiresAt    *time.Time        `json:"lease_expires_at,omitempty"`
 }
 
 // Ref attaches a lightweight code/commit/URL pointer to a room message.
@@ -89,10 +82,8 @@ type Ref struct {
 type Message struct {
 	Seq           int64     `json:"seq"`
 	Room          string    `json:"room"`
-	ThreadID      string    `json:"thread_id,omitempty"`
 	SenderHandle  string    `json:"sender_handle"`
 	SenderHarness string    `json:"sender_harness,omitempty"`
-	Kind          string    `json:"kind"`
 	Body          string    `json:"body"`
 	Mentions      []string  `json:"mentions,omitempty"`
 	Refs          []Ref     `json:"refs,omitempty"`
@@ -115,23 +106,6 @@ type StateEntry struct {
 	Version   int64     `json:"version"`
 	UpdatedBy string    `json:"updated_by,omitempty"`
 	UpdatedAt time.Time `json:"updated_at"`
-}
-
-// FileClaim is a TTL-bound advisory path/glob reservation in a room.
-type FileClaim struct {
-	ID        int64     `json:"id"`
-	Room      string    `json:"room"`
-	Handle    string    `json:"handle"`
-	Pattern   string    `json:"pattern"`
-	Reason    string    `json:"reason,omitempty"`
-	CreatedAt time.Time `json:"created_at"`
-	ExpiresAt time.Time `json:"expires_at"`
-}
-
-// FileClaimConflict reports an overlap between a requested claim and another member's active claim.
-type FileClaimConflict struct {
-	RequestedPattern string    `json:"requested_pattern"`
-	ExistingClaim    FileClaim `json:"existing_claim"`
 }
 
 // --- Request & Response Contracts ---
@@ -159,7 +133,6 @@ type JoinRequest struct {
 	DriverMeta        map[string]string `json:"driver_meta,omitempty"`
 	Topic             string            `json:"topic,omitempty"`
 	CWD               string            `json:"cwd,omitempty"`
-	Branch            string            `json:"branch,omitempty"`
 	Summary           string            `json:"summary,omitempty"`
 	MaxHops           int               `json:"max_hops,omitempty"`
 	HistoryLimit      int               `json:"history_limit,omitempty"`
@@ -173,8 +146,6 @@ type JoinResponse struct {
 	Peers          []Member     `json:"peers"`
 	State          []StateEntry `json:"state"`
 	RecentMessages []Message    `json:"recent_messages"`
-	FileClaims     []FileClaim  `json:"file_claims"`
-	Cursor         int64        `json:"cursor"`
 }
 
 type LeaveRequest struct {
@@ -184,20 +155,17 @@ type LeaveRequest struct {
 }
 
 type LeaveResponse struct {
-	Room           string `json:"room"`
-	Handle         string `json:"handle"`
-	ReleasedClaims int    `json:"released_claims"`
+	Room   string `json:"room"`
+	Handle string `json:"handle"`
 }
 
 type CloseRequest struct {
-	Room   string `json:"room"`
-	Handle string `json:"handle,omitempty"`
+	Room string `json:"room"`
 }
 
 type CloseResponse struct {
-	DaemonVersion  string `json:"daemon_version,omitempty"`
-	Room           Room   `json:"room"`
-	ReleasedClaims int    `json:"released_claims"`
+	DaemonVersion string `json:"daemon_version,omitempty"`
+	Room          Room   `json:"room"`
 }
 
 type WhoRequest struct {
@@ -206,10 +174,9 @@ type WhoRequest struct {
 }
 
 type WhoResponse struct {
-	DaemonVersion string      `json:"daemon_version,omitempty"`
-	Room          Room        `json:"room"`
-	Members       []Member    `json:"members"`
-	FileClaims    []FileClaim `json:"file_claims"`
+	DaemonVersion string   `json:"daemon_version,omitempty"`
+	Room          Room     `json:"room"`
+	Members       []Member `json:"members"`
 }
 
 // DetailRequest fetches a complete room snapshot (used by GET /api/v1/rooms/{room} and future Web UI).
@@ -224,7 +191,6 @@ type DetailResponse struct {
 	Room           Room         `json:"room"`
 	Members        []Member     `json:"members"`
 	State          []StateEntry `json:"state"`
-	FileClaims     []FileClaim  `json:"file_claims"`
 	RecentMessages []Message    `json:"recent_messages"`
 }
 
@@ -233,8 +199,6 @@ type PostRequest struct {
 	Handle         string   `json:"handle"`
 	SessionID      string   `json:"session_id,omitempty"`
 	Harness        string   `json:"harness,omitempty"`
-	ThreadID       string   `json:"thread_id,omitempty"`
-	Kind           string   `json:"kind,omitempty"`
 	Body           string   `json:"body"`
 	Mentions       []string `json:"mentions,omitempty"`
 	Refs           []Ref    `json:"refs,omitempty"`
@@ -245,7 +209,6 @@ type PostRequest struct {
 type PostResponse struct {
 	Message          Message           `json:"message"`
 	Receipts         []DeliveryReceipt `json:"receipts"`
-	LoopGuardPaused  bool              `json:"loop_guard_paused"`
 	ConsecutiveWakes int               `json:"consecutive_wakes"`
 	MaxHops          int               `json:"max_hops"`
 	Warning          string            `json:"warning,omitempty"`
@@ -255,9 +218,7 @@ type ReadRequest struct {
 	Room     string `json:"room"`
 	Handle   string `json:"handle,omitempty"`
 	AfterSeq *int64 `json:"after_seq,omitempty"`
-	ThreadID string `json:"thread_id,omitempty"`
 	Limit    int    `json:"limit,omitempty"`
-	Ack      *bool  `json:"ack,omitempty"`
 }
 
 type ReadResponse struct {
@@ -274,20 +235,17 @@ type WaitRequest struct {
 	SessionID  string `json:"session_id,omitempty"`
 	AfterSeq   *int64 `json:"after_seq,omitempty"`
 	Filter     string `json:"filter,omitempty"`
-	ThreadID   string `json:"thread_id,omitempty"`
 	TimeoutSec int    `json:"timeout_sec,omitempty"`
-	Ack        *bool  `json:"ack,omitempty"`
 }
 
 type WaitResponse struct {
-	Status          string        `json:"status"`
-	Room            string        `json:"room"`
-	Messages        []Message     `json:"messages"`
-	NextCursor      int64         `json:"next_cursor"`
-	LatestSeq       int64         `json:"latest_seq"`
-	OnlinePeers     []MemberBrief `json:"online_peers,omitempty"`
-	LoopGuardPaused bool          `json:"loop_guard_paused"`
-	Hint            string        `json:"hint,omitempty"`
+	Status      string        `json:"status"`
+	Room        string        `json:"room"`
+	Messages    []Message     `json:"messages"`
+	NextCursor  int64         `json:"next_cursor"`
+	LatestSeq   int64         `json:"latest_seq"`
+	OnlinePeers []MemberBrief `json:"online_peers,omitempty"`
+	Hint        string        `json:"hint,omitempty"`
 }
 
 type StateRequest struct {
@@ -304,22 +262,6 @@ type StateResponse struct {
 	Entry   *StateEntry  `json:"entry,omitempty"`
 	Entries []StateEntry `json:"entries,omitempty"`
 	Deleted bool         `json:"deleted,omitempty"`
-}
-
-type ClaimRequest struct {
-	Room       string   `json:"room"`
-	Handle     string   `json:"handle,omitempty"`
-	Action     string   `json:"action,omitempty"`
-	Patterns   []string `json:"patterns,omitempty"`
-	Reason     string   `json:"reason,omitempty"`
-	TTLSeconds int      `json:"ttl_seconds,omitempty"`
-}
-
-type ClaimResponse struct {
-	Room      string              `json:"room"`
-	Claims    []FileClaim         `json:"claims"`
-	Conflicts []FileClaimConflict `json:"conflicts,omitempty"`
-	Released  int                 `json:"released,omitempty"`
 }
 
 type ResumeRequest struct {
@@ -351,7 +293,6 @@ type StageSummonParams struct {
 	WakePolicy        string
 	DriverMeta        map[string]string
 	CWD               string
-	Branch            string
 	HandoffBody       string
 }
 
@@ -374,15 +315,14 @@ type Store interface {
 	EnsureRoom(ctx context.Context, roomName, topic string, maxHops int, reopen bool) (Room, error)
 	GetRoom(ctx context.Context, roomName string) (Room, error)
 	ListRooms(ctx context.Context) ([]Room, error)
-	CountMessages(ctx context.Context, roomName string) (int64, error)
-	CloseRoom(ctx context.Context, roomName, closedBy string) (Room, int, error)
+	CloseRoom(ctx context.Context, roomName string) (Room, error)
 	ResumeRoom(ctx context.Context, roomName string, maxHops int) (Room, error)
 
 	JoinMember(ctx context.Context, req JoinRequest, isWaiting func(room, handle string) bool) (Room, Member, error)
 	GetMember(ctx context.Context, roomName, handle string) (Member, error)
 	ListMembers(ctx context.Context, roomName string) ([]Member, error)
 	TouchMember(ctx context.Context, roomName, handle string) error
-	LeaveMember(ctx context.Context, roomName, handle string) (int, error)
+	LeaveMember(ctx context.Context, roomName, handle string) error
 	DisconnectSession(ctx context.Context, sessionID string) error
 	SetMemberDriverBinding(ctx context.Context, roomName, handle, drv, extSessionID, wakePolicy string, meta map[string]string) error
 
@@ -390,16 +330,12 @@ type Store interface {
 	RollbackSummon(ctx context.Context, st SummonStaging) error
 
 	PostMessage(ctx context.Context, req PostRequest) (Message, Room, bool, error)
-	ReadMessages(ctx context.Context, roomName string, afterSeq int64, threadID string, limit int) ([]Message, int64, bool, error)
+	ReadMessages(ctx context.Context, roomName string, afterSeq int64, limit int) ([]Message, int64, bool, error)
 	RecentMessages(ctx context.Context, roomName string, limit int) ([]Message, error)
-	AdvanceCursor(ctx context.Context, roomName, handle string, seq int64, ack, delivered bool) error
+	AdvanceCursor(ctx context.Context, roomName, handle string, seq int64, delivered bool) error
 
 	ListState(ctx context.Context, roomName string) ([]StateEntry, error)
 	GetState(ctx context.Context, roomName, key string) (*StateEntry, error)
 	SetState(ctx context.Context, roomName, key, value, updatedBy string, expectedVersion *int64) (StateEntry, error)
 	DeleteState(ctx context.Context, roomName, key string) (bool, error)
-
-	ListFileClaims(ctx context.Context, roomName string) ([]FileClaim, error)
-	ClaimFiles(ctx context.Context, roomName, handle string, patterns []string, reason string, ttlSeconds int) ([]FileClaim, []FileClaimConflict, error)
-	ReleaseFiles(ctx context.Context, roomName, handle string, patterns []string) (int, error)
 }

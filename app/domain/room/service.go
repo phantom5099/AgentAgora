@@ -15,12 +15,11 @@ import (
 
 // Waiter tracks an active blocking L1 (room_wait) or L2 (agora listen) listener.
 type Waiter struct {
-	ID       uint64
-	Room     string
-	Handle   string
-	Filter   string
-	ThreadID string
-	Ch       chan struct{}
+	ID     uint64
+	Room   string
+	Handle string
+	Filter string
+	Ch     chan struct{}
 }
 
 // TailSub receives real-time published messages for CLI tail or SSE room streams.
@@ -79,12 +78,12 @@ func (s *Service) IsWaiting(roomName, handle string) bool {
 	return false
 }
 
-// ComputePresence derives accurate protocol presence from waiters, offline flag, and lease TTL.
+// ComputePresence derives accurate protocol presence from waiters and lease TTL.
 func (s *Service) ComputePresence(m Member, now time.Time) Presence {
 	if s.IsWaiting(m.Room, m.Handle) {
 		return PresenceWaiting
 	}
-	if m.Offline || m.LeaseExpiresAt.IsZero() || !m.LeaseExpiresAt.After(now) {
+	if m.LeaseExpiresAt == nil || !m.LeaseExpiresAt.After(now) {
 		return PresenceOffline
 	}
 	if m.LastDeliveredSeq > m.LastPostedSeq && now.Sub(m.LastSeenAt) < 5*time.Minute {
@@ -109,7 +108,6 @@ func toBrief(m Member) MemberBrief {
 		Harness:  m.Harness,
 		Presence: m.Presence,
 		CWD:      m.CWD,
-		Branch:   m.Branch,
 		Summary:  m.Summary,
 	}
 }
@@ -120,7 +118,7 @@ func (s *Service) List(ctx context.Context, req ListRequest) (ListResponse, erro
 	if err != nil {
 		return ListResponse{}, err
 	}
-	wsFilter := strings.ToLower(NormalizePattern(req.Workspace))
+	wsFilter := strings.ToLower(NormalizePath(req.Workspace))
 	summaries := make([]Summary, 0, len(rooms))
 
 	for _, r := range rooms {
@@ -138,7 +136,7 @@ func (s *Service) List(ctx context.Context, req ListRequest) (ListResponse, erro
 		var workspaces []string
 		for _, m := range members {
 			if m.CWD != "" {
-				norm := strings.ToLower(NormalizePattern(m.CWD))
+				norm := strings.ToLower(NormalizePath(m.CWD))
 				if _, ok := wsSet[norm]; !ok {
 					wsSet[norm] = struct{}{}
 					workspaces = append(workspaces, m.CWD)
@@ -155,7 +153,7 @@ func (s *Service) List(ctx context.Context, req ListRequest) (ListResponse, erro
 		if wsFilter != "" {
 			matched := false
 			for _, ws := range workspaces {
-				normWS := strings.ToLower(NormalizePattern(ws))
+				normWS := strings.ToLower(NormalizePath(ws))
 				if strings.Contains(normWS, wsFilter) || strings.Contains(wsFilter, normWS) {
 					matched = true
 					break
@@ -166,25 +164,18 @@ func (s *Service) List(ctx context.Context, req ListRequest) (ListResponse, erro
 			}
 		}
 
-		msgCount, err := s.store.CountMessages(ctx, r.Name)
-		if err != nil {
-			return ListResponse{}, err
-		}
-		if !req.IncludeEmpty && len(online) == 0 && msgCount == 0 {
+		if !req.IncludeEmpty && len(online) == 0 && r.Seq == 0 {
 			continue
 		}
 
 		summaries = append(summaries, Summary{
-			Name:            r.Name,
-			Topic:           r.Topic,
-			Seq:             r.Seq,
-			MessageCount:    msgCount,
-			OnlineCount:     len(online),
-			OnlineMembers:   online,
-			Workspaces:      workspaces,
-			LoopGuardPaused: r.LoopGuardPaused,
-			Closed:          r.Closed,
-			LastActivityAt:  r.UpdatedAt,
+			Name:           r.Name,
+			Topic:          r.Topic,
+			Seq:            r.Seq,
+			OnlineMembers:  online,
+			Workspaces:     workspaces,
+			Closed:         r.Closed,
+			LastActivityAt: r.UpdatedAt,
 		})
 	}
 	return ListResponse{DaemonVersion: paths.Version, Rooms: summaries}, nil
@@ -230,14 +221,6 @@ func (s *Service) Join(ctx context.Context, req JoinRequest) (JoinResponse, erro
 		recent = []Message{}
 	}
 
-	claims, err := s.store.ListFileClaims(ctx, rm.Name)
-	if err != nil {
-		return JoinResponse{}, err
-	}
-	if claims == nil {
-		claims = []FileClaim{}
-	}
-
 	return JoinResponse{
 		DaemonVersion:  paths.Version,
 		Room:           rm,
@@ -245,12 +228,10 @@ func (s *Service) Join(ctx context.Context, req JoinRequest) (JoinResponse, erro
 		Peers:          peers,
 		State:          entries,
 		RecentMessages: recent,
-		FileClaims:     claims,
-		Cursor:         member.ReadSeq,
 	}, nil
 }
 
-// Leave marks a member offline and releases their advisory file claims.
+// Leave marks a member offline cleanly.
 func (s *Service) Leave(ctx context.Context, req LeaveRequest) (LeaveResponse, error) {
 	rn, err := NormalizeRoom(req.Room)
 	if err != nil {
@@ -260,35 +241,26 @@ func (s *Service) Leave(ctx context.Context, req LeaveRequest) (LeaveResponse, e
 	if err != nil {
 		return LeaveResponse{}, err
 	}
-	released, err := s.store.LeaveMember(ctx, rn, h)
-	if err != nil {
+	if err := s.store.LeaveMember(ctx, rn, h); err != nil {
 		return LeaveResponse{}, err
 	}
-	return LeaveResponse{Room: rn, Handle: h, ReleasedClaims: released}, nil
+	return LeaveResponse{Room: rn, Handle: h}, nil
 }
 
-// Close archives a room non-destructively: marks all members offline, releases claims, and wakes blocked waiters.
+// Close archives a room non-destructively: marks all members offline and wakes blocked waiters.
 func (s *Service) Close(ctx context.Context, req CloseRequest) (CloseResponse, error) {
 	rn, err := NormalizeRoom(req.Room)
 	if err != nil {
 		return CloseResponse{}, err
 	}
-	var actor string
-	if strings.TrimSpace(req.Handle) != "" {
-		actor, err = NormalizeHandle(req.Handle)
-		if err != nil {
-			return CloseResponse{}, err
-		}
-	}
-	rm, released, err := s.store.CloseRoom(ctx, rn, actor)
+	rm, err := s.store.CloseRoom(ctx, rn)
 	if err != nil {
 		return CloseResponse{}, err
 	}
 	s.notifyAllRoomWaiters(rn)
 	return CloseResponse{
-		DaemonVersion:  paths.Version,
-		Room:           rm,
-		ReleasedClaims: released,
+		DaemonVersion: paths.Version,
+		Room:          rm,
 	}, nil
 }
 
@@ -297,7 +269,7 @@ func (s *Service) DisconnectSession(ctx context.Context, sessionID string) error
 	return s.store.DisconnectSession(ctx, sessionID)
 }
 
-// Who returns live room membership and active advisory file claims.
+// Who returns live room membership and presence state.
 func (s *Service) Who(ctx context.Context, req WhoRequest) (WhoResponse, error) {
 	rn, err := NormalizeRoom(req.Room)
 	if err != nil {
@@ -319,18 +291,10 @@ func (s *Service) Who(ctx context.Context, req WhoRequest) (WhoResponse, error) 
 		}
 		members = append(members, m)
 	}
-	claims, err := s.store.ListFileClaims(ctx, rn)
-	if err != nil {
-		return WhoResponse{}, err
-	}
-	if claims == nil {
-		claims = []FileClaim{}
-	}
 	return WhoResponse{
 		DaemonVersion: paths.Version,
 		Room:          rm,
 		Members:       members,
-		FileClaims:    claims,
 	}, nil
 }
 
@@ -356,13 +320,6 @@ func (s *Service) Detail(ctx context.Context, req DetailRequest) (DetailResponse
 	if entries == nil {
 		entries = []StateEntry{}
 	}
-	claims, err := s.store.ListFileClaims(ctx, rn)
-	if err != nil {
-		return DetailResponse{}, err
-	}
-	if claims == nil {
-		claims = []FileClaim{}
-	}
 	limit := req.HistoryLimit
 	if limit <= 0 {
 		limit = 50
@@ -379,7 +336,6 @@ func (s *Service) Detail(ctx context.Context, req DetailRequest) (DetailResponse
 		Room:           rm,
 		Members:        members,
 		State:          entries,
-		FileClaims:     claims,
 		RecentMessages: recent,
 	}, nil
 }
@@ -461,7 +417,7 @@ func (s *Service) Post(ctx context.Context, req PostRequest) (PostResponse, erro
 				})
 				continue
 			}
-			if !rm.LoopGuardPaused && dispatcher != nil && m.Driver != "" {
+			if !rm.IsLoopGuardPaused() && dispatcher != nil && m.Driver != "" {
 				if rec, handled := dispatcher.DispatchWake(ctx, WakeDispatchRequest{
 					Room:           rm.Name,
 					Member:         m,
@@ -490,7 +446,7 @@ func (s *Service) Post(ctx context.Context, req PostRequest) (PostResponse, erro
 				receipts = append(receipts, DeliveryReceipt{
 					Handle: h,
 					Status: "queued_active",
-					Note:   "target is waiting on a different thread/filter; message queued",
+					Note:   "target is waiting with a non-matching filter; message queued",
 				})
 			default:
 				receipts = append(receipts, DeliveryReceipt{
@@ -508,14 +464,13 @@ func (s *Service) Post(ctx context.Context, req PostRequest) (PostResponse, erro
 	return PostResponse{
 		Message:          msg,
 		Receipts:         receipts,
-		LoopGuardPaused:  rm.LoopGuardPaused,
 		ConsecutiveWakes: rm.ConsecutiveWakes,
 		MaxHops:          rm.MaxHops,
 		Warning:          warning,
 	}, nil
 }
 
-// Read incrementally reads room messages after a sequence cursor and advances ack state.
+// Read incrementally reads room messages after a sequence cursor and advances read state.
 func (s *Service) Read(ctx context.Context, req ReadRequest) (ReadResponse, error) {
 	rn, err := NormalizeRoom(req.Room)
 	if err != nil {
@@ -538,7 +493,7 @@ func (s *Service) Read(ctx context.Context, req ReadRequest) (ReadResponse, erro
 		}
 	}
 
-	msgs, latestSeq, hasMore, err := s.store.ReadMessages(ctx, rn, afterSeq, req.ThreadID, req.Limit)
+	msgs, latestSeq, hasMore, err := s.store.ReadMessages(ctx, rn, afterSeq, req.Limit)
 	if err != nil {
 		return ReadResponse{}, err
 	}
@@ -549,17 +504,13 @@ func (s *Service) Read(ctx context.Context, req ReadRequest) (ReadResponse, erro
 	nextCursor := afterSeq
 	if len(msgs) > 0 {
 		nextCursor = msgs[len(msgs)-1].Seq
-	} else if latestSeq > nextCursor && req.ThreadID == "" {
+	} else if latestSeq > nextCursor {
 		nextCursor = latestSeq
 	}
 
-	ack := true
-	if req.Ack != nil {
-		ack = *req.Ack
-	}
 	if handle != "" {
 		if len(msgs) > 0 {
-			_ = s.store.AdvanceCursor(ctx, rn, handle, nextCursor, ack, false)
+			_ = s.store.AdvanceCursor(ctx, rn, handle, nextCursor, false)
 		} else {
 			_ = s.store.TouchMember(ctx, rn, handle)
 		}
@@ -591,17 +542,12 @@ func (s *Service) Wait(ctx context.Context, req WaitRequest) (WaitResponse, erro
 	if filter != "mentions" && filter != "all" {
 		return WaitResponse{}, fmt.Errorf("%w: filter must be 'mentions' or 'all'", ErrInvalidArgument)
 	}
-	threadID := strings.TrimSpace(req.ThreadID)
 
 	timeoutSec := req.TimeoutSec
 	if timeoutSec <= 0 {
 		timeoutSec = 45
 	} else if timeoutSec > 300 {
 		timeoutSec = 300
-	}
-	ack := true
-	if req.Ack != nil {
-		ack = *req.Ack
 	}
 
 	rm, err := s.store.GetRoom(ctx, rn)
@@ -649,13 +595,13 @@ func (s *Service) Wait(ctx context.Context, req WaitRequest) (WaitResponse, erro
 	}
 
 	checkQueued := func() (*WaitResponse, error) {
-		msgs, latestSeq, _, err := s.store.ReadMessages(ctx, rn, afterSeq, threadID, 100)
+		msgs, latestSeq, _, err := s.store.ReadMessages(ctx, rn, afterSeq, 100)
 		if err != nil {
 			return nil, err
 		}
 		triggered := false
 		for _, m := range msgs {
-			if messageTriggersWaiter(m, handle, filter, threadID) {
+			if messageTriggersWaiter(m, handle, filter) {
 				triggered = true
 				break
 			}
@@ -664,15 +610,13 @@ func (s *Service) Wait(ctx context.Context, req WaitRequest) (WaitResponse, erro
 			return nil, nil
 		}
 		nextCursor := msgs[len(msgs)-1].Seq
-		_ = s.store.AdvanceCursor(ctx, rn, handle, nextCursor, ack, true)
-		rNow, _ := s.store.GetRoom(ctx, rn)
+		_ = s.store.AdvanceCursor(ctx, rn, handle, nextCursor, true)
 		return &WaitResponse{
-			Status:          "messages",
-			Room:            rn,
-			Messages:        msgs,
-			NextCursor:      nextCursor,
-			LatestSeq:       latestSeq,
-			LoopGuardPaused: rNow.LoopGuardPaused,
+			Status:     "messages",
+			Room:       rn,
+			Messages:   msgs,
+			NextCursor: nextCursor,
+			LatestSeq:  latestSeq,
 		}, nil
 	}
 
@@ -683,12 +627,11 @@ func (s *Service) Wait(ctx context.Context, req WaitRequest) (WaitResponse, erro
 	}
 
 	w := &Waiter{
-		ID:       s.nextID.Add(1),
-		Room:     rn,
-		Handle:   handle,
-		Filter:   filter,
-		ThreadID: threadID,
-		Ch:       make(chan struct{}, 1),
+		ID:     s.nextID.Add(1),
+		Room:   rn,
+		Handle: handle,
+		Filter: filter,
+		Ch:     make(chan struct{}, 1),
 	}
 	s.addWaiter(w)
 	roomClosed := false
@@ -750,19 +693,18 @@ func (s *Service) Wait(ctx context.Context, req WaitRequest) (WaitResponse, erro
 				roomClosed = true
 				status = "room_closed"
 				hint = fmt.Sprintf("Room %q has been closed.", rn)
-			} else if rNow.LoopGuardPaused {
+			} else if rNow.IsLoopGuardPaused() {
 				status = "loop_guard_paused"
 				hint = fmt.Sprintf("Room %q loop guard is paused; wakes are suspended until resumed via `agora resume %s`.", rn, rn)
 			}
 			return WaitResponse{
-				Status:          status,
-				Room:            rn,
-				Messages:        []Message{},
-				NextCursor:      afterSeq,
-				LatestSeq:       rNow.Seq,
-				OnlinePeers:     s.onlinePeers(ctx, rn, handle),
-				LoopGuardPaused: rNow.LoopGuardPaused,
-				Hint:            hint,
+				Status:      status,
+				Room:        rn,
+				Messages:    []Message{},
+				NextCursor:  afterSeq,
+				LatestSeq:   rNow.Seq,
+				OnlinePeers: s.onlinePeers(ctx, rn, handle),
+				Hint:        hint,
 			}, nil
 		case <-ctx.Done():
 			return WaitResponse{}, ctx.Err()
@@ -814,56 +756,6 @@ func (s *Service) State(ctx context.Context, req StateRequest) (StateResponse, e
 	}
 }
 
-// Claim manages advisory TTL file reservations in a room.
-func (s *Service) Claim(ctx context.Context, req ClaimRequest) (ClaimResponse, error) {
-	rn, err := NormalizeRoom(req.Room)
-	if err != nil {
-		return ClaimResponse{}, err
-	}
-	action := strings.ToLower(strings.TrimSpace(req.Action))
-	if action == "" {
-		action = "list"
-	}
-	switch action {
-	case "list":
-		claims, err := s.store.ListFileClaims(ctx, rn)
-		if err != nil {
-			return ClaimResponse{}, err
-		}
-		if claims == nil {
-			claims = []FileClaim{}
-		}
-		return ClaimResponse{Room: rn, Claims: claims}, nil
-	case "claim":
-		if len(req.Patterns) == 0 {
-			return ClaimResponse{}, fmt.Errorf("%w: patterns cannot be empty for action=claim", ErrInvalidArgument)
-		}
-		claims, conflicts, err := s.store.ClaimFiles(ctx, rn, req.Handle, req.Patterns, req.Reason, req.TTLSeconds)
-		if err != nil {
-			return ClaimResponse{}, err
-		}
-		if claims == nil {
-			claims = []FileClaim{}
-		}
-		return ClaimResponse{Room: rn, Claims: claims, Conflicts: conflicts}, nil
-	case "release":
-		n, err := s.store.ReleaseFiles(ctx, rn, req.Handle, req.Patterns)
-		if err != nil {
-			return ClaimResponse{}, err
-		}
-		claims, err := s.store.ListFileClaims(ctx, rn)
-		if err != nil {
-			return ClaimResponse{}, err
-		}
-		if claims == nil {
-			claims = []FileClaim{}
-		}
-		return ClaimResponse{Room: rn, Claims: claims, Released: n}, nil
-	default:
-		return ClaimResponse{}, fmt.Errorf("%w: action must be 'claim', 'release', or 'list'", ErrInvalidArgument)
-	}
-}
-
 // Resume resets loop guard state for a room.
 func (s *Service) Resume(ctx context.Context, req ResumeRequest) (ResumeResponse, error) {
 	rm, err := s.store.ResumeRoom(ctx, req.Room, req.MaxHops)
@@ -886,7 +778,7 @@ func (s *Service) CheckSummonTarget(ctx context.Context, roomName, handle string
 		return "", "", err
 	}
 	if rm, err := s.store.GetRoom(ctx, rn); err == nil {
-		if rm.LoopGuardPaused {
+		if rm.IsLoopGuardPaused() {
 			return "", "", fmt.Errorf("room %q loop guard is paused; run `agora resume %s` first", rn, rn)
 		}
 	} else if !errors.Is(err, ErrRoomNotFound) {
@@ -894,7 +786,7 @@ func (s *Service) CheckSummonTarget(ctx context.Context, roomName, handle string
 	}
 	if existing, err := s.store.GetMember(ctx, rn, h); err == nil {
 		now := time.Now().UTC()
-		live := !existing.Offline && (!existing.LeaseExpiresAt.IsZero() && existing.LeaseExpiresAt.After(now) || s.IsWaiting(rn, h))
+		live := (existing.LeaseExpiresAt != nil && existing.LeaseExpiresAt.After(now)) || s.IsWaiting(rn, h)
 		if live && existing.SessionID != "" {
 			return "", "", fmt.Errorf("%w: handle %q is already active in room %q (harness=%q)", ErrHandleInUse, h, rn, existing.Harness)
 		}
@@ -1008,7 +900,7 @@ func (s *Service) wakeMatchingWaiters(msg Message) map[string]struct{} {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	for _, w := range s.waiters[msg.Room] {
-		if messageTriggersWaiter(msg, w.Handle, w.Filter, w.ThreadID) {
+		if messageTriggersWaiter(msg, w.Handle, w.Filter) {
 			select {
 			case w.Ch <- struct{}{}:
 			default:
@@ -1057,11 +949,8 @@ func resolveTargets(msg Message, members []Member) []string {
 	return targets
 }
 
-func messageTriggersWaiter(msg Message, handle, filter, threadID string) bool {
+func messageTriggersWaiter(msg Message, handle, filter string) bool {
 	if !msg.Wake || msg.SenderHandle == handle {
-		return false
-	}
-	if threadID != "" && msg.ThreadID != threadID {
 		return false
 	}
 	if filter == "all" {

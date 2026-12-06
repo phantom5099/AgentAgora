@@ -2,7 +2,6 @@ package mcp
 
 import (
 	"context"
-	"strings"
 
 	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -25,7 +24,6 @@ type roomJoinInput struct {
 	WakePolicy        string `json:"wake_policy,omitempty" jsonschema:"'manual' (default, L1/L2 only) or 'auto' (enable L3 wake via driver)"`
 	Topic             string `json:"topic,omitempty" jsonschema:"Optional room topic when creating a new room"`
 	CWD               string `json:"cwd,omitempty" jsonschema:"Your current working directory"`
-	Branch            string `json:"branch,omitempty" jsonschema:"Your current git branch name"`
 	Summary           string `json:"summary,omitempty" jsonschema:"Short description of your role in this room"`
 	MaxHops           int    `json:"max_hops,omitempty" jsonschema:"Optional loop-guard cap for consecutive waking messages (default 20)"`
 	HistoryLimit      int    `json:"history_limit,omitempty" jsonschema:"Number of recent messages to return on join (default 15)"`
@@ -38,8 +36,7 @@ type roomLeaveInput struct {
 }
 
 type roomCloseInput struct {
-	Room   string `json:"room,omitempty" jsonschema:"Room name to archive/close (defaults to your last joined room)"`
-	Handle string `json:"handle,omitempty" jsonschema:"Optional caller handle recorded as closed_by"`
+	Room string `json:"room,omitempty" jsonschema:"Room name to archive/close (defaults to your last joined room)"`
 }
 
 type roomWhoInput struct {
@@ -52,8 +49,6 @@ type roomPostInput struct {
 	Handle         string     `json:"handle,omitempty" jsonschema:"Your handle (defaults to your joined handle)"`
 	Body           string     `json:"body" jsonschema:"Message content. Include @handle or @all to target and wake peers."`
 	Mentions       []string   `json:"mentions,omitempty" jsonschema:"Optional explicit target handles (merged with @mentions parsed from body)"`
-	ThreadID       string     `json:"thread_id,omitempty" jsonschema:"Optional thread/subtopic identifier"`
-	Kind           string     `json:"kind,omitempty" jsonschema:"Message kind: 'chat' (default), 'decision', 'handoff', or 'system'"`
 	Refs           []room.Ref `json:"refs,omitempty" jsonschema:"Lightweight file/symbol/commit pointers so peers read local source directly"`
 	Wake           *bool      `json:"wake,omitempty" jsonschema:"Whether to wake mentioned/listening peers (default true). Set false for FYI updates or sign-offs."`
 	ResetLoopGuard bool       `json:"reset_loop_guard,omitempty" jsonschema:"Reset loop guard counter ONLY when starting a fresh user-initiated task."`
@@ -61,11 +56,9 @@ type roomPostInput struct {
 
 type roomReadInput struct {
 	Room     string `json:"room,omitempty" jsonschema:"Room name (defaults to your last joined room)"`
-	Handle   string `json:"handle,omitempty" jsonschema:"Your handle (used for automatic cursor tracking and ack)"`
+	Handle   string `json:"handle,omitempty" jsonschema:"Your handle (used for automatic read cursor tracking)"`
 	AfterSeq *int64 `json:"after_seq,omitempty" jsonschema:"Read messages strictly after this sequence number (defaults to your read cursor)"`
-	ThreadID string `json:"thread_id,omitempty" jsonschema:"Optional thread filter"`
 	Limit    int    `json:"limit,omitempty" jsonschema:"Max messages to return (default 50, max 200)"`
-	Ack      *bool  `json:"ack,omitempty" jsonschema:"Advance your acked cursor to the last returned message (default true)"`
 }
 
 type roomWaitInput struct {
@@ -73,9 +66,7 @@ type roomWaitInput struct {
 	Handle     string `json:"handle,omitempty" jsonschema:"Your handle (defaults to your joined handle)"`
 	AfterSeq   *int64 `json:"after_seq,omitempty" jsonschema:"Wait for messages strictly after this seq (defaults to your read cursor)"`
 	Filter     string `json:"filter,omitempty" jsonschema:"'mentions' (default, wake on @you or @all) or 'all' (wake on any waking message)"`
-	ThreadID   string `json:"thread_id,omitempty" jsonschema:"Optional thread filter"`
 	TimeoutSec int    `json:"timeout_sec,omitempty" jsonschema:"Seconds to wait before returning status='timeout' gracefully (default 45, max 300)"`
-	Ack        *bool  `json:"ack,omitempty" jsonschema:"Advance your acked cursor on delivery (default true)"`
 }
 
 type roomStateInput struct {
@@ -85,15 +76,6 @@ type roomStateInput struct {
 	Key             string `json:"key,omitempty" jsonschema:"State key (e.g. 'goal', 'plan', 'contracts'). Omit on action='get' to list all keys."`
 	Value           string `json:"value,omitempty" jsonschema:"Value to store when action='set'"`
 	ExpectedVersion *int64 `json:"expected_version,omitempty" jsonschema:"Optional optimistic-lock version check for action='set'"`
-}
-
-type fileClaimInput struct {
-	Room       string   `json:"room,omitempty" jsonschema:"Room name (defaults to your last joined room)"`
-	Handle     string   `json:"handle,omitempty" jsonschema:"Your handle (defaults to your joined handle)"`
-	Action     string   `json:"action,omitempty" jsonschema:"'list' (default), 'claim', or 'release'"`
-	Patterns   []string `json:"patterns,omitempty" jsonschema:"File paths or glob patterns. Omit on release to release all your claims."`
-	Reason     string   `json:"reason,omitempty" jsonschema:"Short reason for claiming these files"`
-	TTLSeconds int      `json:"ttl_seconds,omitempty" jsonschema:"Lease TTL in seconds (default 600, max 86400)"`
 }
 
 func (i *Instance) registerRoomTools() {
@@ -113,7 +95,7 @@ func (i *Instance) registerRoomTools() {
 
 	sdkmcp.AddTool(i.Server, &sdkmcp.Tool{
 		Name:        "room_join",
-		Description: "Join, create, or reopen a collaboration room with your handle and workspace metadata. Returns daemon_version, blackboard state, peers, active file claims, and recent messages.",
+		Description: "Join, create, or reopen a collaboration room with your handle and workspace metadata. Returns daemon_version, blackboard state, peers, and recent messages.",
 		Annotations: localWriteAnn("Join or create room", true),
 	}, func(ctx context.Context, req *sdkmcp.CallToolRequest, in roomJoinInput) (*sdkmcp.CallToolResult, room.JoinResponse, error) {
 		sessID := i.sessionIDFor(req)
@@ -127,7 +109,6 @@ func (i *Instance) registerRoomTools() {
 			WakePolicy:        in.WakePolicy,
 			Topic:             in.Topic,
 			CWD:               in.CWD,
-			Branch:            in.Branch,
 			Summary:           in.Summary,
 			MaxHops:           in.MaxHops,
 			HistoryLimit:      in.HistoryLimit,
@@ -141,7 +122,7 @@ func (i *Instance) registerRoomTools() {
 
 	sdkmcp.AddTool(i.Server, &sdkmcp.Tool{
 		Name:        "room_leave",
-		Description: "Leave a collaboration room cleanly, marking your presence offline and releasing your advisory file claims.",
+		Description: "Leave a collaboration room cleanly, marking your presence offline.",
 		Annotations: localWriteAnn("Leave room", true),
 	}, func(ctx context.Context, req *sdkmcp.CallToolRequest, in roomLeaveInput) (*sdkmcp.CallToolResult, room.LeaveResponse, error) {
 		sessID := i.sessionIDFor(req)
@@ -162,17 +143,16 @@ func (i *Instance) registerRoomTools() {
 
 	sdkmcp.AddTool(i.Server, &sdkmcp.Tool{
 		Name:        "room_close",
-		Description: "Non-destructively close/archive a collaboration room: marks all members offline, releases file claims, wakes blocked waiters with status='room_closed', and hides the room from default room_list while preserving message history.",
+		Description: "Non-destructively close/archive a collaboration room: marks all members offline, wakes blocked waiters with status='room_closed', and hides the room from default room_list while preserving message history.",
 		Annotations: localWriteAnn("Close and archive room", true),
 	}, func(ctx context.Context, req *sdkmcp.CallToolRequest, in roomCloseInput) (*sdkmcp.CallToolResult, room.CloseResponse, error) {
 		sessID := i.sessionIDFor(req)
-		rn, handle, err := i.resolveRoomAndHandle(sessID, in.Room, in.Handle, false)
+		rn, _, err := i.resolveRoomAndHandle(sessID, in.Room, "", false)
 		if err != nil {
 			return nil, room.CloseResponse{}, err
 		}
 		resp, err := i.rooms.Close(ctx, room.CloseRequest{
-			Room:   rn,
-			Handle: handle,
+			Room: rn,
 		})
 		if err == nil {
 			i.forgetRoom(rn)
@@ -182,8 +162,8 @@ func (i *Instance) registerRoomTools() {
 
 	sdkmcp.AddTool(i.Server, &sdkmcp.Tool{
 		Name:        "room_who",
-		Description: "Inspect a room's members (presence, harness, driver, external_session_id, cursors, cwd, branch) and active advisory file claims.",
-		Annotations: readOnlyAnn("Inspect room members and claims"),
+		Description: "Inspect a room's members (presence, harness, driver, external_session_id, cursors, cwd).",
+		Annotations: readOnlyAnn("Inspect room members"),
 	}, func(ctx context.Context, req *sdkmcp.CallToolRequest, in roomWhoInput) (*sdkmcp.CallToolResult, room.WhoResponse, error) {
 		sessID := i.sessionIDFor(req)
 		rn, _, err := i.resolveRoomAndHandle(sessID, in.Room, "", false)
@@ -212,8 +192,6 @@ func (i *Instance) registerRoomTools() {
 			Handle:         handle,
 			SessionID:      sessID,
 			Harness:        i.detectHarness(req, ""),
-			ThreadID:       in.ThreadID,
-			Kind:           in.Kind,
 			Body:           in.Body,
 			Mentions:       in.Mentions,
 			Refs:           in.Refs,
@@ -225,7 +203,7 @@ func (i *Instance) registerRoomTools() {
 
 	sdkmcp.AddTool(i.Server, &sdkmcp.Tool{
 		Name:        "room_read",
-		Description: "Read unread room messages incrementally after a sequence cursor and advance your ack cursor.",
+		Description: "Read unread room messages incrementally after a sequence cursor and advance your read cursor.",
 		Annotations: readOnlyAnn("Read room messages"),
 	}, func(ctx context.Context, req *sdkmcp.CallToolRequest, in roomReadInput) (*sdkmcp.CallToolResult, room.ReadResponse, error) {
 		sessID := i.sessionIDFor(req)
@@ -237,9 +215,7 @@ func (i *Instance) registerRoomTools() {
 			Room:     rn,
 			Handle:   handle,
 			AfterSeq: in.AfterSeq,
-			ThreadID: in.ThreadID,
 			Limit:    in.Limit,
-			Ack:      in.Ack,
 		})
 		return nil, resp, err
 	})
@@ -260,9 +236,7 @@ func (i *Instance) registerRoomTools() {
 			SessionID:  sessID,
 			AfterSeq:   in.AfterSeq,
 			Filter:     in.Filter,
-			ThreadID:   in.ThreadID,
 			TimeoutSec: in.TimeoutSec,
-			Ack:        in.Ack,
 		})
 		return nil, resp, err
 	})
@@ -284,29 +258,6 @@ func (i *Instance) registerRoomTools() {
 			Key:             in.Key,
 			Value:           in.Value,
 			ExpectedVersion: in.ExpectedVersion,
-		})
-		return nil, resp, err
-	})
-
-	sdkmcp.AddTool(i.Server, &sdkmcp.Tool{
-		Name:        "file_claim",
-		Description: "Declare, renew, release, or list advisory TTL file/glob leases in a room so parallel sessions avoid editing overlapping files.",
-		Annotations: localWriteAnn("Manage advisory file claims", true),
-	}, func(ctx context.Context, req *sdkmcp.CallToolRequest, in fileClaimInput) (*sdkmcp.CallToolResult, room.ClaimResponse, error) {
-		sessID := i.sessionIDFor(req)
-		action := strings.ToLower(strings.TrimSpace(in.Action))
-		needHandle := action == "claim" || action == "release"
-		rn, handle, err := i.resolveRoomAndHandle(sessID, in.Room, in.Handle, needHandle)
-		if err != nil {
-			return nil, room.ClaimResponse{}, err
-		}
-		resp, err := i.rooms.Claim(ctx, room.ClaimRequest{
-			Room:       rn,
-			Handle:     handle,
-			Action:     action,
-			Patterns:   in.Patterns,
-			Reason:     in.Reason,
-			TTLSeconds: in.TTLSeconds,
 		})
 		return nil, resp, err
 	})

@@ -130,8 +130,8 @@ Core commands:
 
 Room & inspection commands:
   rooms     List open rooms (--closed to include archived, --online for online-only)
-  who       Show room members, presence, driver bindings, and active file claims
-  detail    Show complete room snapshot (members, state, claims, recent messages)
+  who       Show room members, presence, and driver bindings
+  detail    Show complete room snapshot (members, state, recent messages)
   post      Post a message to a room
   read      Read messages from a room
   tail      Stream real-time messages via SSE
@@ -188,7 +188,6 @@ func cmdListen(ctx context.Context, args []string, hooks Hooks) error {
 	roomFlag := fs.String("room", "", "Room name (required)")
 	asFlag := fs.String("as", "", "Your handle in the room (required)")
 	filterFlag := fs.String("filter", "mentions", "Wake filter: 'mentions' or 'all'")
-	threadFlag := fs.String("thread", "", "Optional thread filter")
 	afterFlag := fs.Int64("after", -1, "Optional sequence cursor override")
 	onceFlag := fs.Bool("once", true, "Exit after first waking batch")
 	timeoutFlag := fs.Int("timeout", 0, "Total timeout in seconds (0 = wait indefinitely)")
@@ -233,7 +232,6 @@ func cmdListen(ctx context.Context, args []string, hooks Hooks) error {
 			Handle:     *asFlag,
 			AfterSeq:   afterPtr,
 			Filter:     *filterFlag,
-			ThreadID:   *threadFlag,
 			TimeoutSec: pollSec,
 		})
 		if err != nil {
@@ -295,11 +293,7 @@ func printListenBatch(resp room.WaitResponse) {
 		if m.SenderHarness != "" {
 			harnessTag = "/" + m.SenderHarness
 		}
-		threadTag := ""
-		if m.ThreadID != "" {
-			threadTag = " thread:" + m.ThreadID
-		}
-		fmt.Printf("  #%d @%s%s [%s%s]: %s\n", m.Seq, m.SenderHandle, harnessTag, m.Kind, threadTag, body)
+		fmt.Printf("  #%d @%s%s: %s\n", m.Seq, m.SenderHandle, harnessTag, body)
 		for _, ref := range m.Refs {
 			note := ""
 			if ref.Note != "" {
@@ -436,7 +430,6 @@ func cmdSummon(ctx context.Context, args []string, hooks Hooks) error {
 	fromFlag := fs.String("from", "", "Optional caller handle")
 	driverFlag := fs.String("driver", "", "Driver name or alias: codex|claude|codingcode|gemini|antigravity-app|opencode|agy|manual (required)")
 	cwdFlag := fs.String("cwd", "", "Working directory for summoned session")
-	branchFlag := fs.String("branch", "", "Optional git branch")
 	modelFlag := fs.String("model", "", "Optional model override")
 	baseURLFlag := fs.String("base-url", "", "Optional HTTP base URL override")
 	wakeFlag := fs.String("wake-policy", "", "Optional wake policy: auto|manual")
@@ -464,7 +457,6 @@ func cmdSummon(ctx context.Context, args []string, hooks Hooks) error {
 		Driver:       *driverFlag,
 		Prompt:       prompt,
 		CWD:          cwd,
-		Branch:       *branchFlag,
 		Model:        *modelFlag,
 		BaseURL:      *baseURLFlag,
 		WakePolicy:   *wakeFlag,
@@ -530,15 +522,12 @@ func cmdRooms(ctx context.Context, args []string, hooks Hooks) error {
 		if r.Closed {
 			tags += " [CLOSED]"
 		}
-		if r.LoopGuardPaused {
-			tags += " [LOOP_GUARD_PAUSED]"
-		}
 		topic := ""
 		if r.Topic != "" {
 			topic = " — " + r.Topic
 		}
 		fmt.Printf("#%-24s msgs=%-4d online=%-2d %s%s%s\n",
-			r.Name, r.MessageCount, r.OnlineCount, strings.Join(members, ", "), topic, tags)
+			r.Name, r.Seq, len(r.OnlineMembers), strings.Join(members, ", "), topic, tags)
 	}
 	return nil
 }
@@ -571,7 +560,7 @@ func cmdWho(ctx context.Context, args []string, hooks Hooks) error {
 		return encodeJSON(resp)
 	}
 	fmt.Printf("Room #%s (seq=%d, wakes=%d/%d, paused=%v, closed=%v)\n",
-		resp.Room.Name, resp.Room.Seq, resp.Room.ConsecutiveWakes, resp.Room.MaxHops, resp.Room.LoopGuardPaused, resp.Room.Closed)
+		resp.Room.Name, resp.Room.Seq, resp.Room.ConsecutiveWakes, resp.Room.MaxHops, resp.Room.IsLoopGuardPaused(), resp.Room.Closed)
 	for _, m := range resp.Members {
 		sid := m.ExternalSessionID
 		if sid == "" {
@@ -579,12 +568,6 @@ func cmdWho(ctx context.Context, args []string, hooks Hooks) error {
 		}
 		fmt.Printf("  @%-14s %-8s harness=%-14s wake=%-6s ext_sid=%-16s read=%d cwd=%s\n",
 			m.Handle, m.Presence, m.Harness, m.WakePolicy, sid, m.ReadSeq, m.CWD)
-	}
-	if len(resp.FileClaims) > 0 {
-		fmt.Println("Active file claims:")
-		for _, c := range resp.FileClaims {
-			fmt.Printf("  @%-14s %s (expires %s) %s\n", c.Handle, c.Pattern, c.ExpiresAt.Local().Format("15:04:05"), c.Reason)
-		}
 	}
 	return nil
 }
@@ -620,8 +603,6 @@ func cmdPost(ctx context.Context, args []string, hooks Hooks) error {
 	fs := flag.NewFlagSet("post", flag.ContinueOnError)
 	roomFlag := fs.String("room", "", "Room name (required)")
 	asFlag := fs.String("as", "", "Sender handle (required)")
-	threadFlag := fs.String("thread", "", "Optional thread ID")
-	kindFlag := fs.String("kind", "chat", "Message kind: chat|decision|handoff|system")
 	noWake := fs.Bool("no-wake", false, "Persist message without waking peers")
 	resetGuard := fs.Bool("reset-guard", false, "Reset room loop guard")
 	cm := bindCommon(fs, true)
@@ -642,8 +623,6 @@ func cmdPost(ctx context.Context, args []string, hooks Hooks) error {
 		Room:           *roomFlag,
 		Handle:         *asFlag,
 		Harness:        "cli",
-		ThreadID:       *threadFlag,
-		Kind:           *kindFlag,
 		Body:           body,
 		Wake:           &wake,
 		ResetLoopGuard: *resetGuard,
@@ -672,7 +651,7 @@ func cmdPost(ctx context.Context, args []string, hooks Hooks) error {
 func cmdRead(ctx context.Context, args []string, hooks Hooks) error {
 	fs := flag.NewFlagSet("read", flag.ContinueOnError)
 	roomFlag := fs.String("room", "", "Room name")
-	asFlag := fs.String("as", "", "Optional handle for cursor/ack tracking")
+	asFlag := fs.String("as", "", "Optional handle for read cursor tracking")
 	afterFlag := fs.Int64("after", -1, "Read messages strictly after seq")
 	limitFlag := fs.Int("limit", 50, "Max messages")
 	cm := bindCommon(fs, true)
@@ -756,7 +735,6 @@ func printMessageLine(m room.Message) {
 
 func cmdClose(ctx context.Context, args []string, hooks Hooks) error {
 	fs := flag.NewFlagSet("close", flag.ContinueOnError)
-	asFlag := fs.String("as", "", "Optional caller handle recorded as closed_by")
 	allInactive := fs.Bool("all-inactive", false, "Close all open rooms that currently have 0 online members")
 	cm := bindCommon(fs, true)
 	if err := fs.Parse(args); err != nil {
@@ -764,7 +742,7 @@ func cmdClose(ctx context.Context, args []string, hooks Hooks) error {
 	}
 	targets := fs.Args()
 	if !*allInactive && len(targets) == 0 {
-		return errors.New("usage: agora close [--all-inactive] [--as <handle>] [room...]")
+		return errors.New("usage: agora close [--all-inactive] [room...]")
 	}
 
 	d, _, err := cm.connect(ctx, hooks)
@@ -778,7 +756,7 @@ func cmdClose(ctx context.Context, args []string, hooks Hooks) error {
 			return err
 		}
 		for _, r := range list.Rooms {
-			if r.OnlineCount == 0 && !r.Closed {
+			if len(r.OnlineMembers) == 0 && !r.Closed {
 				targets = append(targets, r.Name)
 			}
 		}
@@ -786,7 +764,7 @@ func cmdClose(ctx context.Context, args []string, hooks Hooks) error {
 
 	closed := make([]string, 0, len(targets))
 	for _, rn := range targets {
-		resp, err := d.Close(ctx, room.CloseRequest{Room: rn, Handle: *asFlag})
+		resp, err := d.Close(ctx, room.CloseRequest{Room: rn})
 		if err != nil {
 			return err
 		}
@@ -858,7 +836,7 @@ func cmdStatus(ctx context.Context, args []string, hooks Hooks) error {
 	fmt.Printf("AgentAgora daemon v%s — RUNNING (pid=%d, url=%s, mcp=%s/mcp)\n", st.Version, st.PID, d.BaseURL(), d.BaseURL())
 	fmt.Printf("Data dir: %s | Open rooms: %d | Online members: %d\n", st.DataDir, st.RoomCount, st.OnlineCount)
 	for _, r := range st.Rooms {
-		fmt.Printf("  #%-24s msgs=%-4d online=%d paused=%v\n", r.Name, r.MessageCount, r.OnlineCount, r.LoopGuardPaused)
+		fmt.Printf("  #%-24s msgs=%-4d online=%d\n", r.Name, r.Seq, len(r.OnlineMembers))
 	}
 	return nil
 }

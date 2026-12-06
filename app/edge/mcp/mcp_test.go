@@ -27,7 +27,7 @@ func (b *testBridge) StageSummon(ctx context.Context, in harness.StageInput) (ha
 		Room: in.Room, Handle: in.Handle, CallerHandle: in.CallerHandle,
 		Driver: in.Driver, ExternalSessionID: in.ExternalSessionID,
 		WakePolicy: in.WakePolicy, DriverMeta: in.DriverMeta,
-		CWD: in.CWD, Branch: in.Branch, HandoffBody: in.HandoffBody,
+		CWD: in.CWD, HandoffBody: in.HandoffBody,
 	})
 	return st, msg.Seq, err
 }
@@ -90,8 +90,8 @@ func TestMCPAnnotationsSharedConnectionGuardAndClose(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListTools: %v", err)
 	}
-	if len(toolsRes.Tools) != 11 {
-		t.Fatalf("expected 11 MCP tools, got %d", len(toolsRes.Tools))
+	if len(toolsRes.Tools) != 10 {
+		t.Fatalf("expected 10 MCP tools, got %d", len(toolsRes.Tools))
 	}
 	for _, tl := range toolsRes.Tools {
 		if tl.Annotations == nil || tl.Annotations.DestructiveHint == nil || *tl.Annotations.DestructiveHint {
@@ -157,7 +157,7 @@ func TestMCPAnnotationsSharedConnectionGuardAndClose(t *testing.T) {
 	// Close room and verify default room_list excludes it.
 	closeRes, err := cliSess.CallTool(ctx, &sdkmcp.CallToolParams{
 		Name:      "room_close",
-		Arguments: map[string]any{"room": "shared", "handle": "alice"},
+		Arguments: map[string]any{"room": "shared"},
 	})
 	if err != nil || closeRes.IsError {
 		t.Fatalf("room_close failed: %v %+v", err, closeRes)

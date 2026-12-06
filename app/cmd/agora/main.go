@@ -85,7 +85,6 @@ func (b *roomHarnessBridge) StageSummon(ctx context.Context, in harness.StageInp
 		WakePolicy:        in.WakePolicy,
 		DriverMeta:        in.DriverMeta,
 		CWD:               in.CWD,
-		Branch:            in.Branch,
 		HandoffBody:       in.HandoffBody,
 	})
 	return st, msg.Seq, err
@@ -110,7 +109,7 @@ func (b *roomHarnessBridge) InspectWakeTarget(ctx context.Context, roomName, han
 	}
 	return harness.TargetCheckSnapshot{
 		Waiting:           b.rooms.IsWaiting(roomName, handle),
-		LoopGuardPaused:   rm.LoopGuardPaused,
+		LoopGuardPaused:   rm.IsLoopGuardPaused(),
 		Closed:            rm.Closed,
 		Driver:            mem.Driver,
 		ExternalSessionID: mem.ExternalSessionID,

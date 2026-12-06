@@ -7,7 +7,7 @@
 ## 1. 核心架构取舍
 
 1. **去中心化对等房间（Blackboard / Shared Room）**
-   - 每个 Harness 会话在自身原生环境运行，保留各自 UI/TUI、长上下文、模型配置与沙箱权限，仅通过共享房间交换结构化黑板状态（`room_state`）、带源码指针的消息（`refs`）与建议性文件租约（`file_claim`）。
+   - 每个 Harness 会话在自身原生环境运行，保留各自 UI/TUI、长上下文、模型配置与沙箱权限，仅通过共享房间交换结构化黑板状态（`room_state`）与带源码指针的消息（`refs`）。
 2. **横层 × 纵域无环解耦（`app/` 二维矩阵）**
    - Go 后端统一收口于 `app/`，按 `cmd → edge → domain → platform` 单向依赖组织，由 `app/arch_test.go` 在每次测试时静态扫描 AST 强制拦截违规引用与无归属共享包（`model` / `common` / `util`）。
    - 核心房间域 `app/domain/room` 与外部驱动扩展域 `app/domain/harness` 彼此零导入：房间不拆读任何驱动配置字段，仅通过消费方单方法接口 `WakeDispatcher` 请求投递回执；召唤与 L3 唤醒通过 `RoomPort` 窄接口在唯一组合根 `app/cmd/agora` 桥接。
@@ -43,8 +43,8 @@
 | `app/cmd/agora` | 组合根 | 进程唯一入口，装配 SQLite、`room`、`harness`、`mcp`、`httpapi` 与 `cli` |
 | `app/edge/cli` | 接入层 | CLI 子命令、统一连接辅助、`env-sync [--sidecar]` 及沙盒内只读本地探测降级 |
 | `app/edge/httpapi` | 接入层 | Loopback HTTP/JSON API、只读房间详情聚合端点、SSE 实时事件流与断线自愈 `Client` |
-| `app/edge/mcp` | 接入层 | 官方 Go MCP SDK 封装，分模块注册 10 个核心房间工具与 `room_summon` 扩展工具 |
-| `app/domain/room` | 领域层 | 房间状态机、成员租约与在线态推导、Waiter 防竞态唤醒、黑板乐观锁、文件锁、软关闭归档 |
+| `app/edge/mcp` | 接入层 | 官方 Go MCP SDK 封装，分模块注册 9 个核心房间工具与 `room_summon` 扩展工具 |
+| `app/domain/room` | 领域层 | 房间状态机、成员租约与在线态推导、Waiter 防竞态唤醒、黑板乐观锁、软关闭归档 |
 | `app/domain/room/sqlite` | 领域适配器 | `room.Store` 的纯 Go SQLite WAL 实现（仅由 `app/cmd` 与测试导入） |
 | `app/domain/harness` | 领域层 | 声明式 `DriverSpec`（别名、宿主态按需 `AutoStart`、动作级模式覆盖）、环境持久化探活、三阶段 `Summon`、单飞 `Waker` |
 | `app/platform/paths` | 平台底座 | `~/.agentagora` 目录、PID 级临时文件原子替换、`daemon.json` 与 `ambient_env.json` |
@@ -56,8 +56,8 @@
 
 ### 3.1 三阶段 `Summon`（预检零污染 + 待握手态 + 同步失败回滚）
 1. **阶段 A（纯预检 `PrepareSpawn`）**：解析驱动及别名（如 `gemini` -> `antigravity-app`）、校验环境变量与端点 TCP 活性、查找可执行二进制、按需在**宿主态**拉起本地 HTTP 运行时（绕开调用方 Shell 沙盒目录禁写与防火墙隔离），并执行 `Preflight` 请求。任一步失败直接返回错误，数据库零写入。
-2. **阶段 B（待握手态落库 `StageSummon`）**：在同一 SQLite 事务内预注册目标成员（标记 `offline = true` 且不授予假在线租约，直至被召入会话真实调用 `room_join`）并写入初始 `handoff` 消息。
-3. **阶段 C（执行与瞬时失败回滚）**：启动后台子进程或 SSE 消息流；若在同步启动窗口内立即失败且目标尚未入房，自动回滚预注册成员与孤儿 `handoff` 消息。
+2. **阶段 B（待握手态落库 `StageSummon`）**：在同一 SQLite 事务内预注册目标成员（`lease_expires_at` 置空，不授予假在线租约，直至被召入会话真实调用 `room_join`）并写入初始任务交接消息。
+3. **阶段 C（执行与瞬时失败回滚）**：启动后台子进程或 SSE 消息流；若在同步启动窗口内立即失败且目标尚未入房，自动回滚预注册成员、调用方游标与孤儿交接消息。
 
 ### 3.2 环境桥接与混合动作模式（打通桌面 GUI 宿主）
 - 针对仅向子 Shell 或 Sidecar 注入动态地址与令牌的桌面宿主（如 Antigravity 的 `ANTIGRAVITY_LS_ADDRESS` / `ANTIGRAVITY_CSRF_TOKEN`）：
@@ -70,4 +70,4 @@
 
 ### 3.4 面向未来房间详情 Web 页面的架构预留
 - Go 代码收口于 `app/`，后续新增前端工程时直接在仓库根创建平级 `web/` 目录，互不干扰。
-- `edge/httpapi` 已内置只读聚合端点 `GET /api/v1/rooms`、`GET /api/v1/rooms/{room}`（单次返回房间元信息、全体成员实时状态、共享黑板、文件租约与最近消息）及 `GET /api/v1/events?room={room}` SSE 实时流，并预留静态 `fs.FS` 挂载槽支持未来单二进制内嵌分发。
+- `edge/httpapi` 已内置只读聚合端点 `GET /api/v1/rooms`、`GET /api/v1/rooms/{room}`（单次返回房间元信息、全体成员实时状态、共享黑板与最近消息）及 `GET /api/v1/events?room={room}` SSE 实时流，并预留静态 `fs.FS` 挂载槽支持未来单二进制内嵌分发。

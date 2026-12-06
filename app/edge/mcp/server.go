@@ -32,7 +32,6 @@ type RoomBackend interface {
 	Read(ctx context.Context, req room.ReadRequest) (room.ReadResponse, error)
 	Wait(ctx context.Context, req room.WaitRequest) (room.WaitResponse, error)
 	State(ctx context.Context, req room.StateRequest) (room.StateResponse, error)
-	Claim(ctx context.Context, req room.ClaimRequest) (room.ClaimResponse, error)
 	DisconnectSession(ctx context.Context, sessionID string) error
 }
 

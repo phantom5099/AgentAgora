@@ -31,7 +31,6 @@ type SummonRequest struct {
 	Driver       string `json:"driver"`
 	Prompt       string `json:"prompt"`
 	CWD          string `json:"cwd,omitempty"`
-	Branch       string `json:"branch,omitempty"`
 	Model        string `json:"model,omitempty"`
 	BaseURL      string `json:"base_url,omitempty"`
 	WakePolicy   string `json:"wake_policy,omitempty"`
@@ -63,7 +62,6 @@ type StageInput struct {
 	WakePolicy        string
 	DriverMeta        map[string]string
 	CWD               string
-	Branch            string
 	HandoffBody       string
 }
 
@@ -219,7 +217,6 @@ func (s *Service) Summon(ctx context.Context, req SummonRequest) (SummonResponse
 		Room:    rn,
 		Handle:  handle,
 		CWD:     req.CWD,
-		Branch:  req.Branch,
 		Model:   req.Model,
 		BaseURL: req.BaseURL,
 		Task:    taskPrompt,
@@ -262,7 +259,6 @@ func (s *Service) Summon(ctx context.Context, req SummonRequest) (SummonResponse
 		WakePolicy:        wakePol,
 		DriverMeta:        meta,
 		CWD:               req.CWD,
-		Branch:            req.Branch,
 		HandoffBody:       handoffBody,
 	})
 	if err != nil {

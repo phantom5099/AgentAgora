@@ -287,10 +287,6 @@ func (c *Client) State(ctx context.Context, req room.StateRequest) (room.StateRe
 	return callPost[room.StateRequest, room.StateResponse](ctx, c, c.httpClient, "/api/v1/rooms/state", req)
 }
 
-func (c *Client) Claim(ctx context.Context, req room.ClaimRequest) (room.ClaimResponse, error) {
-	return callPost[room.ClaimRequest, room.ClaimResponse](ctx, c, c.httpClient, "/api/v1/rooms/claim", req)
-}
-
 func (c *Client) Resume(ctx context.Context, req room.ResumeRequest) (room.ResumeResponse, error) {
 	return callPost[room.ResumeRequest, room.ResumeResponse](ctx, c, c.httpClient, "/api/v1/rooms/resume", req)
 }

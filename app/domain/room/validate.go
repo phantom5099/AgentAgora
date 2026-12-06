@@ -1,5 +1,5 @@
 // Package room implements the protocol-agnostic collaboration room domain:
-// memberships, monotonic message logs, L1/L2 wakeup waiters, blackboard state, and file leases.
+// memberships, monotonic message logs, L1/L2 wakeup waiters, and shared blackboard state.
 package room
 
 import (
@@ -55,8 +55,8 @@ func NormalizeHandle(raw string) (string, error) {
 	return s, nil
 }
 
-// NormalizePattern canonicalizes path separators for cross-platform advisory file leases.
-func NormalizePattern(raw string) string {
+// NormalizePath canonicalizes path separators for cross-platform workspace matching.
+func NormalizePath(raw string) string {
 	s := strings.ReplaceAll(strings.TrimSpace(raw), "\\", "/")
 	s = strings.TrimPrefix(s, "./")
 	for strings.Contains(s, "//") {
