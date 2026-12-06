@@ -59,8 +59,9 @@
 | `internal/config` | 数据目录解析（`~/.agentagora` / `AGENTAGORA_HOME`）、`daemon.json` 原子读写、房间名/Handle/Glob 归一化 | `internal/config/config.go` |
 | `internal/model` | 跨层共享的领域结构体与请求/响应 DTO | `internal/model/types.go` |
 | `internal/store` | SQLite WAL 持久化、事务序列化、游标、黑板乐观锁（CAS）、Loop Guard 状态与跨平台 Glob 冲突判定 | `internal/store/sqlite.go`, `glob.go` |
-| `internal/broker` | 内存实时唤醒引擎（`Waiter` 注册表、check-register-recheck 防竞态、协议级 Presence 推导、即时投递回执、SSE 广播） | `internal/broker/broker.go` |
-| `internal/mcpserver` | 官方 Go MCP SDK 封装，定义 9 个工具、`ToolAnnotations`、ClientInfo 自动识别 Harness、会话默认态与共享连接多 Handle 防串扰 | `internal/mcpserver/server.go` |
+| `internal/driver` | 声明式宿主驱动引擎（内置 `codex`/`claude`/`codingcode`/`opencode`/`agy`/`antigravity-app`/`manual` + `~/.agentagora/drivers.json` 覆盖，支持 `exec`、本地 `http`/SSE 排空、前置 `preflight` 与 Session ID 提取） | `internal/driver/spec.go`, `runner.go` |
+| `internal/broker` | 内存实时唤醒引擎（`Waiter` 注册表、单飞合并 L3 `Waker`、check-register-recheck 防竞态、协议级 Presence 推导、即时投递回执、SSE 广播） | `internal/broker/broker.go`, `waker.go` |
+| `internal/mcpserver` | 官方 Go MCP SDK 封装，定义 10 个工具、`ToolAnnotations`、ClientInfo 自动识别 Harness、会话默认态与共享连接多 Handle 防串扰 | `internal/mcpserver/server.go` |
 | `internal/daemon` | Loopback HTTP 服务、Streamable HTTP `/mcp` 挂载、带断线自愈的 HTTP Client、跨平台后台静默自启动 | `internal/daemon/server.go`, `client.go`, `autostart*.go` |
 
 ### 依赖解耦亮点：`mcpserver.Backend`
@@ -81,7 +82,7 @@
 ### 核心表结构
 
 1. **`rooms`**：`name (PK)`、`topic`、`seq`（单调递增消息序号）、`max_hops`（默认 20）、`consecutive_wakes`、`loop_guard_paused`、`created_at`、`updated_at`
-2. **`members`**：`(room, handle) PK`、`session_id`、`harness`、`cwd`、`branch`、`summary`、`read_seq`、`acked_seq`、`last_delivered_seq`、`last_posted_seq`、`joined_at`、`last_seen_at`、`lease_expires_at`（默认 15 分钟租约）、`offline`
+2. **`members`**：`(room, handle) PK`、`session_id`、`harness`、`driver`、`external_session_id`、`wake_policy`（`manual`\|`auto`）、`driver_meta_json`、`cwd`、`branch`、`summary`、`read_seq`、`acked_seq`、`last_delivered_seq`、`last_posted_seq`、`joined_at`、`last_seen_at`、`lease_expires_at`（默认 15 分钟租约）、`offline`
 3. **`messages`**：`(room, seq) PK`、`thread_id`、`sender_handle`、`sender_harness`、`kind`、`body`、`mentions_json`、`refs_json`、`wake`、`created_at`
 4. **`room_state`**：`(room, key) PK`、`value`、`version`（乐观锁版本号）、`updated_by`、`updated_at`
 5. **`file_claims`**：`id (PK)`、`room`、`handle`、`pattern`（归一化正斜杠路径/Glob）、`reason`、`created_at`、`expires_at`（TTL 自动清理），`UNIQUE(room, handle, pattern)`
@@ -104,8 +105,12 @@
 
 ---
 
-## 6. 后续演进方向（非 v0.1 范围）
+## 6. 声明式 Summon 与单飞合并 L3 唤醒架构（v0.2）
 
-- **v0.2 人类只读/交互 Web UI**：直接消费现有 `/api/v1/events` SSE 与 `/api/v1/*` JSON API，零协议改动。
-- **可选 L3 原生推送适配器**：为提供异步外部注入 API 的宿主（如 Codex app-server、OpenCode HTTP `prompt_async`）提供可插拔 `WakeAdapter`。
+- **三原语覆盖无 CLI 宿主**：`internal/driver` 抽象出 `exec`（CLI 命令 + stdin 提示词 + fallback）、`http`（支持前置 `preflight` 请求与后台排空 `text/event-stream` SSE 流防止服务端 `AbortSignal` 中断回合，原生打通 Coding Code 与 Antigravity Desktop）以及 `manual`（对封闭 GUI 生成一键可粘贴入房口令并入队保留任务）。
+- **L1/L2 优先 + 单飞合并（`internal/broker/waker.go`）**：当成员正挂在 `room_wait` 或 `agora listen` 时只走内存秒唤醒；仅在未监听且 `wake_policy == "auto"` 时走 L3 `Waker`。同一 `(room, handle)` 最多运行 1 个 L3 任务，执行期间的新提及置 `dirty = true` 并在回合结束后按 `read_seq` 复核决定是否合并补跑，联动房间 Loop Guard 防失控。
+
+## 7. 后续演进方向
+
+- **人类只读/交互 Web UI**：直接消费现有 `/api/v1/events` SSE 与 `/api/v1/*` JSON API，零协议改动。
 - **上层协作模板插件**：在不污染核心房间的原则下，按需提供验收卡片、任务依赖图等衍生工作流。

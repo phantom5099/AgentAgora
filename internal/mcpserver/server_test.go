@@ -76,8 +76,8 @@ func TestMCPTwoIsolatedHarnessSessionsCollaborate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListTools: %v", err)
 	}
-	if len(listRes.Tools) != 9 {
-		t.Fatalf("expected 9 MCP tools, got %d", len(listRes.Tools))
+	if len(listRes.Tools) != 10 {
+		t.Fatalf("expected 10 MCP tools, got %d", len(listRes.Tools))
 	}
 
 	// Session 1 (Antigravity) creates/joins room; harness auto-detected!
@@ -148,6 +148,16 @@ func TestMCPTwoIsolatedHarnessSessionsCollaborate(t *testing.T) {
 	})
 	if len(claim2.Conflicts) != 1 || claim2.Conflicts[0].ExistingClaim.Handle != "codex" {
 		t.Fatalf("expected conflict with codex, got %+v", claim2)
+	}
+
+	// Session 1 summons a manual closed-GUI peer and gets a ready-to-paste invite prompt
+	summoned := callToolJSON[model.SummonResponse](t, agy, "room_summon", map[string]any{
+		"handle": "cursor-ui",
+		"driver": "manual",
+		"prompt": "Review UI components",
+	})
+	if summoned.Status != "manual_invite_required" || summoned.InvitePrompt == "" {
+		t.Fatalf("unexpected manual room_summon: %+v", summoned)
 	}
 }
 

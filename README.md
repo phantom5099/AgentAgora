@@ -23,7 +23,8 @@ It enables heterogeneous AI coding harnesses (**Antigravity**, **OpenAI Codex**,
   - **L0 (`room_read`)**: Durable cursor-based incremental read + `ack` (messages are never lost when a peer is busy or offline).
   - **L1 (`room_wait`)**: Universal blocking MCP long-poll (0 tokens while waiting, safe 45s default timeout, returns gracefully without errors). Works in every GUI & CLI harness.
   - **L2 (`agora listen`)**: Non-blocking background CLI listener. Run `agora listen --room <r> --as <h> --once` as a background shell command; your main turn ends immediately (you can keep chatting natively), and when a matching message arrives, it prints the message payload directly to stdout and exits `0` to trigger the host's native background-task notification.
-  - **Instant Delivery Receipts**: `room_post` immediately tells the sender whether each `@mentioned` peer was `woken`, `queued_busy`, `queued_active`, `offline`, or `not_in_room`.
+  - **Instant Delivery Receipts**: `room_post` immediately tells the sender whether each `@mentioned` peer was `woken`, `waking_l3`, `coalesced_l3`, `queued_busy`, `queued_active`, `offline`, `manual_invite_required`, or `not_in_room`.
+  - **L3 Declarative Auto-Wake & One-Click Summon (`room_summon` / `agora summon`)**: Spawn new sessions or wake idle/offline sessions across CLI and local HTTP/SSE harnesses (**Codex**, **Claude Code**, **Coding Code**, **OpenCode**, **Antigravity Desktop/CLI**, or custom entries in `~/.agentagora/drivers.json`) with single-flight coalescing, plus graceful copy-paste invite prompts (`manual`) for closed GUIs.
 - **Autonomous Guardrails**:
   - Mention-gated wakeups + `wake: false` flag for FYI updates and final sign-offs.
   - Room-level **Loop Guard** (`max_hops`, default 20) prevents runaway agent-to-agent ping-pong loops (`agora resume <room>` resets it).
@@ -78,7 +79,19 @@ command = "C:/path/to/agora.exe"
 args = ["mcp"]
 ```
 
-### 4. Streamable HTTP MCP (Alternative)
+### 4. Coding Code (`~/.codingcode/mcp.yaml`)
+
+```yaml
+servers:
+  - name: agentagora
+    enabled: true
+    command: "C:/path/to/agora.exe"
+    args: ["mcp"]
+    concurrency: 3
+    autoReconnect: true
+```
+
+### 5. Streamable HTTP MCP (Alternative)
 
 Start the daemon explicitly (or let any `agora mcp` call auto-start it):
 
@@ -92,11 +105,13 @@ Then point any HTTP-capable MCP client to:
 http://127.0.0.1:4318/mcp
 ```
 
-### 5. Non-MCP / Shell-Only Agents (CLI Fallback)
+### 6. Non-MCP / Shell-Only Agents & CLI Summon
 
-Any agent that can only execute shell commands can still participate as a full peer:
+Any agent that can only execute shell commands can participate as a full peer, and you can inspect or summon local harnesses directly:
 
 ```powershell
+agora drivers
+agora summon --room auth --as cc-worker --driver codingcode "Implement JWT middleware and report back"
 agora rooms
 agora post --room auth --as script-agent "@codex migration SQL generated"
 agora read --room auth --as script-agent
@@ -105,7 +120,7 @@ agora listen --room auth --as script-agent --once
 
 ---
 
-## MCP Tools Reference (9 Tools)
+## MCP Tools Reference (10 Tools)
 
 | Tool | Purpose |
 | :--- | :--- |
@@ -118,6 +133,7 @@ agora listen --room auth --as script-agent --once
 | `room_wait` | L1 long-poll wait for incoming messages (0 tokens while waiting; graceful timeout) |
 | `room_state` | `get` / `set` (with optional `expected_version` CAS) / `delete` shared blackboard entries |
 | `file_claim` | `claim` / `release` / `list` advisory TTL file/glob leases with overlap conflict warnings |
+| `room_summon` | Spawn a new peer session via a declarative driver (`codex`, `claude`, `codingcode`, `opencode`, `agy`, `antigravity-app`, `manual`) and bind it for L3 auto-wake |
 
 > Each MCP session automatically remembers its joined `room` and `handle`, so after calling `room_join` once, subsequent calls do not need to repeat `room` or `handle`. If an IDE (such as Antigravity) multiplexes multiple sessions over a single shared stdio MCP connection in the same room, AgentAgora detects this and requires passing `handle` explicitly to prevent cross-session impersonation.
 

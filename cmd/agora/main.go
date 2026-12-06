@@ -19,6 +19,7 @@ import (
 	"github.com/agentagora/agentagora/internal/broker"
 	"github.com/agentagora/agentagora/internal/config"
 	"github.com/agentagora/agentagora/internal/daemon"
+	"github.com/agentagora/agentagora/internal/driver"
 	"github.com/agentagora/agentagora/internal/mcpserver"
 	"github.com/agentagora/agentagora/internal/model"
 	"github.com/agentagora/agentagora/internal/store"
@@ -41,6 +42,10 @@ func main() {
 		err = cmdServe(args)
 	case "listen":
 		err = cmdListen(args)
+	case "summon":
+		err = cmdSummon(args)
+	case "drivers":
+		err = cmdDrivers(args)
 	case "rooms", "list":
 		err = cmdRooms(args)
 	case "who":
@@ -83,6 +88,8 @@ Core commands:
   mcp      Run stdio MCP server (auto-starts local daemon if needed)
   serve    Run the local loopback daemon (HTTP API + Streamable HTTP MCP at /mcp)
   listen   L2 background wakeup listener (blocks until matching message, prints payload, exits 0)
+  summon   Spawn a new session in another harness and bind it into a room
+  drivers  Probe available local harness drivers (codex, claude, codingcode, opencode, etc.)
 
 Inspection & CLI fallback commands:
   rooms    List active rooms
@@ -133,6 +140,7 @@ func cmdMCP(args []string) error {
 	if err != nil {
 		return err
 	}
+	_ = cli.SyncEnv(ctx, driver.CollectAmbientEnv())
 
 	inst := mcpserver.New(cli)
 	defer func() {
@@ -172,7 +180,8 @@ func cmdServe(args []string) error {
 	}
 	defer st.Close()
 
-	br := broker.New(st)
+	br := broker.NewWithDrivers(st, driver.NewRegistry(dataDir))
+	defer br.Close()
 	srv := daemon.NewServer(br, dataDir, *hostFlag, *portFlag)
 
 	ctx, cancel := signalContext()
@@ -669,5 +678,113 @@ func cmdStop(args []string) error {
 		return err
 	}
 	fmt.Println("AgentAgora daemon stopping.")
+	return nil
+}
+
+func cmdDrivers(args []string) error {
+	fs := flag.NewFlagSet("drivers", flag.ContinueOnError)
+	jsonFlag := fs.Bool("json", false, "Output JSON")
+	dataDirFlag := fs.String("data-dir", "", "Override local data directory")
+	urlFlag := fs.String("url", "", "Explicit daemon URL")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	dataDir, err := resolveDataDir(*dataDirFlag)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := signalContext()
+	defer cancel()
+	cli, err := daemon.EnsureDaemon(ctx, dataDir, *urlFlag, config.DefaultPort)
+	if err != nil {
+		return err
+	}
+	_ = cli.SyncEnv(ctx, driver.CollectAmbientEnv())
+	resp, err := cli.ListDrivers(ctx)
+	if err != nil {
+		return err
+	}
+	if *jsonFlag {
+		return json.NewEncoder(os.Stdout).Encode(resp)
+	}
+	for _, d := range resp.Drivers {
+		state := "UNAVAILABLE"
+		if d.Available {
+			state = "READY"
+		}
+		target := d.ResolvedTarget
+		if !d.Available && d.Note != "" {
+			target = d.Note
+		}
+		fmt.Printf("%-16s [%-11s] mode=%-6s spawn=%-5v wake=%-5v %s\n",
+			d.Name, state, d.Mode, d.SupportsSpawn, d.SupportsWake, target)
+	}
+	return nil
+}
+
+func cmdSummon(args []string) error {
+	fs := flag.NewFlagSet("summon", flag.ContinueOnError)
+	roomFlag := fs.String("room", "", "Room name (required)")
+	asFlag := fs.String("as", "", "Target handle to summon (required)")
+	fromFlag := fs.String("from", "", "Optional caller handle")
+	driverFlag := fs.String("driver", "", "Driver name: codex|claude|codingcode|opencode|agy|antigravity-app|manual (required)")
+	cwdFlag := fs.String("cwd", "", "Working directory for summoned session")
+	branchFlag := fs.String("branch", "", "Optional git branch")
+	modelFlag := fs.String("model", "", "Optional model override")
+	baseURLFlag := fs.String("base-url", "", "Optional HTTP base URL override")
+	jsonFlag := fs.Bool("json", false, "Output JSON")
+	dataDirFlag := fs.String("data-dir", "", "Override local data directory")
+	urlFlag := fs.String("url", "", "Explicit daemon URL")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	prompt := strings.TrimSpace(strings.Join(fs.Args(), " "))
+	if *roomFlag == "" || *asFlag == "" || *driverFlag == "" || prompt == "" {
+		return errors.New("usage: agora summon --room <room> --as <handle> --driver <driver> [--cwd <dir>] <prompt...>")
+	}
+	cwd := *cwdFlag
+	if cwd == "" {
+		cwd, _ = os.Getwd()
+	}
+	dataDir, err := resolveDataDir(*dataDirFlag)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := signalContext()
+	defer cancel()
+	cli, err := daemon.EnsureDaemon(ctx, dataDir, *urlFlag, config.DefaultPort)
+	if err != nil {
+		return err
+	}
+	_ = cli.SyncEnv(ctx, driver.CollectAmbientEnv())
+	resp, err := cli.Summon(ctx, model.SummonRequest{
+		Room:         *roomFlag,
+		Handle:       *asFlag,
+		CallerHandle: *fromFlag,
+		Driver:       *driverFlag,
+		Prompt:       prompt,
+		CWD:          cwd,
+		Branch:       *branchFlag,
+		Model:        *modelFlag,
+		BaseURL:      *baseURLFlag,
+	})
+	if err != nil {
+		return err
+	}
+	if *jsonFlag {
+		return json.NewEncoder(os.Stdout).Encode(resp)
+	}
+	fmt.Printf("Summon #%s @%s via %s -> status=%s msg_seq=%d",
+		resp.Room, resp.Handle, resp.Driver, resp.Status, resp.MessageSeq)
+	if resp.ExternalSessionID != "" {
+		fmt.Printf(" session_id=%s", resp.ExternalSessionID)
+	}
+	fmt.Println()
+	if resp.InvitePrompt != "" {
+		fmt.Printf("Invite prompt:\n  %s\n", resp.InvitePrompt)
+	}
+	if resp.Note != "" {
+		fmt.Printf("Note: %s\n", resp.Note)
+	}
 	return nil
 }

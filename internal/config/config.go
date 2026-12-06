@@ -16,7 +16,7 @@ const (
 	DefaultPort    = 4318
 	DefaultMaxHops = 20
 	DefaultLease   = 15 * time.Minute
-	Version        = "0.1.0"
+	Version        = "0.2.0"
 )
 
 var slugRe = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
@@ -60,9 +60,10 @@ func EnsureDataDir(dir string) error {
 	return os.MkdirAll(dir, 0o755)
 }
 
-func DBPath(dir string) string         { return filepath.Join(dir, "agora.db") }
-func DaemonFilePath(dir string) string { return filepath.Join(dir, "daemon.json") }
-func DaemonLogPath(dir string) string  { return filepath.Join(dir, "daemon.log") }
+func DBPath(dir string) string          { return filepath.Join(dir, "agora.db") }
+func DaemonFilePath(dir string) string  { return filepath.Join(dir, "daemon.json") }
+func DaemonLogPath(dir string) string   { return filepath.Join(dir, "daemon.log") }
+func DriversFilePath(dir string) string { return filepath.Join(dir, "drivers.json") }
 
 // ReadDaemonInfo loads daemon.json if present.
 func ReadDaemonInfo(dir string) (DaemonInfo, error) {

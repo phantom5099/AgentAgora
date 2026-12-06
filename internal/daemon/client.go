@@ -200,6 +200,25 @@ func (c *Client) DisconnectSession(ctx context.Context, sessionID string) error 
 	}, nil)
 }
 
+func (c *Client) ListDrivers(ctx context.Context) (model.ListDriversResponse, error) {
+	var out model.ListDriversResponse
+	err := c.doJSON(ctx, c.httpClient, http.MethodGet, "/api/v1/drivers", nil, &out)
+	return out, err
+}
+
+func (c *Client) SyncEnv(ctx context.Context, env map[string]string) error {
+	if len(env) == 0 {
+		return nil
+	}
+	return c.doJSON(ctx, c.httpClient, http.MethodPost, "/api/v1/env/sync", model.SyncEnvRequest{Env: env}, nil)
+}
+
+func (c *Client) Summon(ctx context.Context, req model.SummonRequest) (model.SummonResponse, error) {
+	var out model.SummonResponse
+	err := c.doJSON(ctx, c.httpClient, http.MethodPost, "/api/v1/rooms/summon", req, &out)
+	return out, err
+}
+
 // Tail streams real-time messages via SSE for read-only CLI inspection (`agora tail`).
 func (c *Client) Tail(ctx context.Context, room string, onMsg func(model.Message)) error {
 	url := c.baseURL + "/api/v1/events"

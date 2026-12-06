@@ -15,7 +15,7 @@
    - 代码验收流、串行任务依赖图等仅属于可选衍生场景，不得侵入核心房间原语。
 2. **严禁引入 Harness 私有硬依赖**
    - 不得要求接入方实现特定生命周期 Hook（如 `hooks.json`）、私有协议、`tmux` 或 Windows 终端抓屏/按键注入（`WriteConsoleInput` / `ReadConsoleOutputW`）。
-   - 核心能力必须仅靠标准 **MCP（stdio / Streamable HTTP）** 或基础 **CLI** 完整跑通。
+   - 核心能力必须仅靠标准 **MCP（stdio / Streamable HTTP）** 或基础 **CLI** 完整跑通；可选的会话召入（`room_summon`）与 L3 离线唤醒必须保持在 `internal/driver` 的**纯声明式配置模型（`exec` / `http` / `manual`）**内，禁止为单一具体 Agent 在核心包编写硬编码耦合分支。
 3. **纯本地优先、Windows 一等公民**
    - 守护进程默认仅绑定 `127.0.0.1`，不强加多机部署鉴权复杂度。
    - 任何涉及子进程启动、路径解析、Glob 匹配、文件锁的改动都必须优先保证 Windows 正确性（如 `CREATE_NO_WINDOW`、`CREATE_BREAKAWAY_FROM_JOB` 回退、绝对路径直传 SQLite、反斜杠归一化）。

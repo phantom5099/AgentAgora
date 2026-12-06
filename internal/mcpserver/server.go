@@ -26,6 +26,7 @@ type Backend interface {
 	Wait(ctx context.Context, req model.WaitRequest) (model.WaitResponse, error)
 	State(ctx context.Context, req model.StateRequest) (model.StateResponse, error)
 	FileClaim(ctx context.Context, req model.FileClaimRequest) (model.FileClaimResponse, error)
+	Summon(ctx context.Context, req model.SummonRequest) (model.SummonResponse, error)
 	DisconnectSession(ctx context.Context, sessionID string) error
 }
 
@@ -51,7 +52,8 @@ Recommended workflow:
 3. Share structured decisions, plans, or handoffs in room_state rather than repeating long summaries. Attach compact refs (file path/lines, symbol, commit) on room_post instead of pasting large code blocks.
 4. Mention specific peers with @handle in room_post to wake them. Set wake=false when posting status updates or final sign-offs that do not require a reply.
 5. Wait for replies with room_wait (blocking long-poll, 0 tokens while waiting) or run 'agora listen --room <room> --as <handle> --once' as a background shell task so you stay non-blocking.
-6. Before editing shared files in the same repo, check or declare advisory leases with file_claim.`
+6. Use room_summon when you need to spawn a new session in another harness (e.g. codex, claude, codingcode, opencode, antigravity-app, or manual) and bring it into the room.
+7. Before editing shared files in the same repo, check or declare advisory leases with file_claim.`
 
 func New(backend Backend) *Instance {
 	inst := &Instance{
@@ -209,10 +211,13 @@ type roomListInput struct {
 }
 
 type roomJoinInput struct {
-	Room         string `json:"room" jsonschema:"Room name to join or create (e.g. 'general', 'auth-refactor')"`
-	Handle       string `json:"handle" jsonschema:"Your unique short @handle inside the room (e.g. 'agy', 'codex', 'claude-be')"`
-	Harness      string `json:"harness,omitempty" jsonschema:"Optional harness identifier (e.g. 'antigravity', 'codex', 'claude-code', 'cursor'); auto-detected from MCP client if omitted"`
-	Topic        string `json:"topic,omitempty" jsonschema:"Optional room topic when creating a new room"`
+	Room              string `json:"room" jsonschema:"Room name to join or create (e.g. 'general', 'auth-refactor')"`
+	Handle            string `json:"handle" jsonschema:"Your unique short @handle inside the room (e.g. 'agy', 'codex', 'claude-be')"`
+	Harness           string `json:"harness,omitempty" jsonschema:"Optional harness identifier (e.g. 'antigravity', 'codex', 'claude-code', 'codingcode'); auto-detected from MCP client if omitted"`
+	Driver            string `json:"driver,omitempty" jsonschema:"Optional L3 wake driver name (e.g. 'codex', 'claude', 'codingcode', 'opencode', 'agy')"`
+	ExternalSessionID string `json:"external_session_id,omitempty" jsonschema:"Optional session/thread ID in your host harness for L3 offline auto-wake"`
+	WakePolicy        string `json:"wake_policy,omitempty" jsonschema:"'manual' (default, L1/L2 only) or 'auto' (enable L3 wake via driver when offline/idle)"`
+	Topic             string `json:"topic,omitempty" jsonschema:"Optional room topic when creating a new room"`
 	CWD          string `json:"cwd,omitempty" jsonschema:"Your current working directory so peers know which repo/worktree you are in"`
 	Branch       string `json:"branch,omitempty" jsonschema:"Your current git branch name"`
 	Summary      string `json:"summary,omitempty" jsonschema:"Short description of your current focus or role in this room"`
@@ -320,17 +325,20 @@ func (i *Instance) registerTools() {
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in roomJoinInput) (*mcp.CallToolResult, model.JoinRoomResponse, error) {
 		sessID := i.sessionIDFor(req)
 		resp, err := i.backend.JoinRoom(ctx, model.JoinRoomRequest{
-			Room:         in.Room,
-			Handle:       in.Handle,
-			SessionID:    sessID,
-			Harness:      i.detectHarness(req, in.Harness),
-			Topic:        in.Topic,
-			CWD:          in.CWD,
-			Branch:       in.Branch,
-			Summary:      in.Summary,
-			MaxHops:      in.MaxHops,
-			HistoryLimit: in.HistoryLimit,
-			Force:        in.Force,
+			Room:              in.Room,
+			Handle:            in.Handle,
+			SessionID:         sessID,
+			Harness:           i.detectHarness(req, in.Harness),
+			Driver:            in.Driver,
+			ExternalSessionID: in.ExternalSessionID,
+			WakePolicy:        in.WakePolicy,
+			Topic:             in.Topic,
+			CWD:               in.CWD,
+			Branch:            in.Branch,
+			Summary:           in.Summary,
+			MaxHops:           in.MaxHops,
+			HistoryLimit:      in.HistoryLimit,
+			Force:             in.Force,
 		})
 		if err == nil {
 			i.rememberJoin(sessID, resp.Room.Name, resp.Member.Handle)
@@ -489,4 +497,42 @@ func (i *Instance) registerTools() {
 		})
 		return nil, resp, err
 	})
+
+	mcp.AddTool(i.Server, &mcp.Tool{
+		Name:        "room_summon",
+		Description: "Summon a new session from another harness (e.g. 'codex', 'claude', 'codingcode', 'opencode', 'agy', 'antigravity-app', or 'manual') into a room with an initial task prompt, binding its external session ID for L3 auto-wake.",
+		Annotations: localWriteAnn("Summon a new peer session into room", false),
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in roomSummonInput) (*mcp.CallToolResult, model.SummonResponse, error) {
+		sessID := i.sessionIDFor(req)
+		room, callerHandle, err := i.resolveRoomAndHandle(sessID, in.Room, in.CallerHandle, false)
+		if err != nil {
+			return nil, model.SummonResponse{}, err
+		}
+		resp, err := i.backend.Summon(ctx, model.SummonRequest{
+			Room:         room,
+			Handle:       in.Handle,
+			CallerHandle: callerHandle,
+			Driver:       in.Driver,
+			Prompt:       in.Prompt,
+			CWD:          in.CWD,
+			Branch:       in.Branch,
+			Model:        in.Model,
+			BaseURL:      in.BaseURL,
+			WakePolicy:   in.WakePolicy,
+		})
+		return nil, resp, err
+	})
+}
+
+type roomSummonInput struct {
+	Room         string `json:"room,omitempty" jsonschema:"Room name (defaults to your last joined room)"`
+	Handle       string `json:"handle" jsonschema:"Target @handle to assign to the newly summoned peer (e.g. 'codex-rev', 'cc-worker')"`
+	CallerHandle string `json:"caller_handle,omitempty" jsonschema:"Your handle as the summoner (defaults to your joined handle)"`
+	Driver       string `json:"driver" jsonschema:"Harness driver: 'codex', 'claude', 'codingcode', 'opencode', 'agy', 'antigravity-app', or 'manual' (or custom from drivers.json)"`
+	Prompt       string `json:"prompt" jsonschema:"Initial task instructions for the summoned session"`
+	CWD          string `json:"cwd,omitempty" jsonschema:"Working directory for the summoned session"`
+	Branch       string `json:"branch,omitempty" jsonschema:"Optional git branch label"`
+	Model        string `json:"model,omitempty" jsonschema:"Optional model override for drivers that accept a model"`
+	BaseURL      string `json:"base_url,omitempty" jsonschema:"Optional HTTP base URL override for HTTP drivers (e.g. codingcode)"`
+	WakePolicy   string `json:"wake_policy,omitempty" jsonschema:"'auto' (default when driver supports wake) or 'manual'"`
 }

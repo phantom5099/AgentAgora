@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/agentagora/agentagora/internal/config"
+	"github.com/agentagora/agentagora/internal/driver"
 	"github.com/agentagora/agentagora/internal/model"
 	"github.com/agentagora/agentagora/internal/store"
 )
@@ -35,24 +36,49 @@ type TailSub struct {
 // Broker coordinates durable SQLite storage with live in-memory wakeup waiters and presence.
 type Broker struct {
 	store     *store.Store
+	drivers   *driver.Registry
+	waker     *Waker
+	bgCtx     context.Context
+	cancelBG  context.CancelFunc
 	mu        sync.RWMutex
-	waiters   map[string]map[uint64]*Waiter  // room -> waiterID -> waiter
+	waiters   map[string]map[uint64]*Waiter // room -> waiterID -> waiter
 	tailSubs  map[uint64]*TailSub
 	nextID    atomic.Uint64
 	startedAt time.Time
 }
 
 func New(st *store.Store) *Broker {
-	return &Broker{
+	return NewWithDrivers(st, driver.NewRegistry(""))
+}
+
+func NewWithDrivers(st *store.Store, drv *driver.Registry) *Broker {
+	if drv == nil {
+		drv = driver.NewRegistry("")
+	}
+	bgCtx, cancelBG := context.WithCancel(context.Background())
+	b := &Broker{
 		store:     st,
+		drivers:   drv,
+		bgCtx:     bgCtx,
+		cancelBG:  cancelBG,
 		waiters:   make(map[string]map[uint64]*Waiter),
 		tailSubs:  make(map[uint64]*TailSub),
 		startedAt: time.Now().UTC(),
 	}
+	b.waker = NewWaker(st, drv, b.IsWaiting)
+	return b
 }
 
-func (b *Broker) Store() *store.Store  { return b.store }
-func (b *Broker) StartedAt() time.Time { return b.startedAt }
+func (b *Broker) Close() {
+	b.cancelBG()
+	if b.waker != nil {
+		b.waker.Close()
+	}
+}
+
+func (b *Broker) Store() *store.Store          { return b.store }
+func (b *Broker) Drivers() *driver.Registry    { return b.drivers }
+func (b *Broker) StartedAt() time.Time         { return b.startedAt }
 
 // IsWaiting reports whether (room, handle) currently has an active L1/L2 waiter.
 func (b *Broker) IsWaiting(room, handle string) bool {
@@ -361,6 +387,28 @@ func (b *Broker) PostMessage(ctx context.Context, req model.PostMessageRequest) 
 						Note:   "target handle has not joined this room",
 					})
 					continue
+				}
+				// L3 auto-wake when target is NOT waiting on L1/L2 and opted into wake_policy=auto.
+				if !room.LoopGuardPaused && m.WakePolicy == "auto" && m.Driver != "" {
+					if spec, derr := b.drivers.GetSpec(m.Driver); derr == nil {
+						if spec.Wake != nil && m.ExternalSessionID != "" {
+							l3Status := b.waker.Trigger(room.Name, h, msg.SenderHandle, msg.Seq)
+							receipts = append(receipts, model.DeliveryReceipt{
+								Handle: h,
+								Status: l3Status,
+								Note:   fmt.Sprintf("driver=%s session=%s", m.Driver, m.ExternalSessionID),
+							})
+							continue
+						}
+						if spec.Mode == driver.ModeManual {
+							receipts = append(receipts, model.DeliveryReceipt{
+								Handle: h,
+								Status: "manual_invite_required",
+								Note:   "message queued; target uses manual driver",
+							})
+							continue
+						}
+					}
 				}
 				switch m.Presence {
 				case model.PresenceOffline:
@@ -884,4 +932,149 @@ func (b *Broker) ResumeRoom(ctx context.Context, req model.ResumeRoomRequest) (m
 		return model.ResumeRoomResponse{}, err
 	}
 	return model.ResumeRoomResponse{Room: room}, nil
+}
+
+// ListDrivers probes all built-in and user-configured harness drivers.
+func (b *Broker) ListDrivers(ctx context.Context) (model.ListDriversResponse, error) {
+	list, err := b.drivers.ProbeAll(ctx)
+	if err != nil {
+		return model.ListDriversResponse{}, err
+	}
+	return model.ListDriversResponse{Drivers: list}, nil
+}
+
+// SyncEnv caches whitelisted harness environment variables forwarded from MCP stdio bridges.
+func (b *Broker) SyncEnv(vars map[string]string) {
+	b.drivers.UpdateAmbientEnv(vars)
+}
+
+// Summon creates/binds a new session in a target harness (or prepares a manual invite ticket)
+// and queues the initial task message in the room.
+func (b *Broker) Summon(ctx context.Context, req model.SummonRequest) (model.SummonResponse, error) {
+	rn, err := config.NormalizeRoom(req.Room)
+	if err != nil {
+		return model.SummonResponse{}, fmt.Errorf("%w: %v", store.ErrInvalidArgument, err)
+	}
+	handle, err := config.NormalizeHandle(req.Handle)
+	if err != nil {
+		return model.SummonResponse{}, fmt.Errorf("%w: %v", store.ErrInvalidArgument, err)
+	}
+	drvName := strings.ToLower(strings.TrimSpace(req.Driver))
+	if drvName == "" {
+		return model.SummonResponse{}, fmt.Errorf("%w: driver is required", store.ErrInvalidArgument)
+	}
+	taskPrompt := strings.TrimSpace(req.Prompt)
+	if taskPrompt == "" {
+		return model.SummonResponse{}, fmt.Errorf("%w: prompt cannot be empty", store.ErrInvalidArgument)
+	}
+
+	spec, err := b.drivers.GetSpec(drvName)
+	if err != nil {
+		return model.SummonResponse{}, fmt.Errorf("%w: %v", store.ErrInvalidArgument, err)
+	}
+
+	room, err := b.store.EnsureRoom(ctx, rn, "", 0)
+	if err != nil {
+		return model.SummonResponse{}, err
+	}
+	if room.LoopGuardPaused {
+		return model.SummonResponse{}, fmt.Errorf("room %q loop guard is paused; run `agora resume %s` first", rn, rn)
+	}
+
+	wakePol := req.WakePolicy
+	if wakePol == "" {
+		if spec.Wake != nil {
+			wakePol = "auto"
+		} else {
+			wakePol = "manual"
+		}
+	}
+
+	meta := make(map[string]string)
+	if strings.TrimSpace(req.BaseURL) != "" {
+		meta["base_url"] = strings.TrimSpace(req.BaseURL)
+	}
+	if strings.TrimSpace(req.Model) != "" {
+		meta["model"] = strings.TrimSpace(req.Model)
+	}
+
+	// Pre-register target member BEFORE posting the task message so its initial read_seq precedes the task message.
+	_, _, err = b.store.JoinRoom(ctx, model.JoinRoomRequest{
+		Room:       rn,
+		Handle:     handle,
+		Harness:    drvName,
+		Driver:     drvName,
+		WakePolicy: wakePol,
+		DriverMeta: meta,
+		CWD:        req.CWD,
+		Branch:     req.Branch,
+		Summary:    "summoned via " + drvName,
+	}, b.IsWaiting)
+	if err != nil {
+		return model.SummonResponse{}, err
+	}
+
+	caller := strings.TrimSpace(req.CallerHandle)
+	if caller == "" || caller == handle {
+		caller = "summon"
+	} else if normCaller, cerr := config.NormalizeHandle(caller); cerr == nil {
+		caller = normCaller
+	}
+
+	// Persist the task message in the room timeline with wake=false because Summon spawns directly below.
+	wakeFalse := false
+	msgBody := fmt.Sprintf("@%s %s", handle, taskPrompt)
+	postResp, err := b.PostMessage(ctx, model.PostMessageRequest{
+		Room:     rn,
+		Handle:   caller,
+		Kind:     "handoff",
+		Body:     msgBody,
+		Mentions: []string{handle},
+		Wake:     &wakeFalse,
+	})
+	if err != nil {
+		return model.SummonResponse{}, err
+	}
+
+	outcome, err := b.drivers.Spawn(ctx, b.bgCtx, driver.SpawnParams{
+		Driver:  drvName,
+		Room:    rn,
+		Handle:  handle,
+		CWD:     req.CWD,
+		Branch:  req.Branch,
+		Model:   req.Model,
+		BaseURL: req.BaseURL,
+		Task:    taskPrompt,
+	}, func(sid string) {
+		bindMeta := make(map[string]string)
+		if req.BaseURL != "" {
+			bindMeta["base_url"] = req.BaseURL
+		}
+		if req.Model != "" {
+			bindMeta["model"] = req.Model
+		}
+		_ = b.store.SetMemberDriverBinding(context.Background(), rn, handle, drvName, sid, wakePol, bindMeta)
+	})
+	if err != nil {
+		return model.SummonResponse{}, err
+	}
+
+	if outcome.ResolvedBaseURL != "" || outcome.ExternalSessionID != "" {
+		bindMeta := map[string]string{}
+		if outcome.ResolvedBaseURL != "" {
+			bindMeta["base_url"] = outcome.ResolvedBaseURL
+		}
+		_ = b.store.SetMemberDriverBinding(ctx, rn, handle, drvName, outcome.ExternalSessionID, wakePol, bindMeta)
+	}
+
+	return model.SummonResponse{
+		Status:            outcome.Status,
+		Room:              rn,
+		Handle:            handle,
+		Driver:            drvName,
+		ExternalSessionID: outcome.ExternalSessionID,
+		MessageSeq:        postResp.Message.Seq,
+		InvitePrompt:      outcome.InvitePrompt,
+		Note:              outcome.Note,
+	}, nil
 }

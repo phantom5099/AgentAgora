@@ -107,6 +107,10 @@ CREATE TABLE IF NOT EXISTS members (
 	handle TEXT NOT NULL,
 	session_id TEXT NOT NULL DEFAULT '',
 	harness TEXT NOT NULL DEFAULT '',
+	driver TEXT NOT NULL DEFAULT '',
+	external_session_id TEXT NOT NULL DEFAULT '',
+	wake_policy TEXT NOT NULL DEFAULT 'manual',
+	driver_meta_json TEXT NOT NULL DEFAULT '{}',
 	cwd TEXT NOT NULL DEFAULT '',
 	branch TEXT NOT NULL DEFAULT '',
 	summary TEXT NOT NULL DEFAULT '',
@@ -169,6 +173,42 @@ CREATE INDEX IF NOT EXISTS idx_file_claims_room_exp ON file_claims(room, expires
 `
 	if _, err := s.db.Exec(schema); err != nil {
 		return fmt.Errorf("migrate schema: %w", err)
+	}
+	return s.ensureMemberColumns()
+}
+
+func (s *Store) ensureMemberColumns() error {
+	rows, err := s.db.Query(`PRAGMA table_info(members)`)
+	if err != nil {
+		return err
+	}
+	existing := make(map[string]bool)
+	for rows.Next() {
+		var cid int
+		var name, ctype string
+		var notNull int
+		var dflt sql.NullString
+		var pk int
+		if err := rows.Scan(&cid, &name, &ctype, &notNull, &dflt, &pk); err != nil {
+			rows.Close()
+			return err
+		}
+		existing[name] = true
+	}
+	rows.Close()
+
+	additions := []struct{ col, ddl string }{
+		{"driver", `ALTER TABLE members ADD COLUMN driver TEXT NOT NULL DEFAULT ''`},
+		{"external_session_id", `ALTER TABLE members ADD COLUMN external_session_id TEXT NOT NULL DEFAULT ''`},
+		{"wake_policy", `ALTER TABLE members ADD COLUMN wake_policy TEXT NOT NULL DEFAULT 'manual'`},
+		{"driver_meta_json", `ALTER TABLE members ADD COLUMN driver_meta_json TEXT NOT NULL DEFAULT '{}'`},
+	}
+	for _, a := range additions {
+		if !existing[a.col] {
+			if _, err := s.db.Exec(a.ddl); err != nil {
+				return fmt.Errorf("migrate column %s: %w", a.col, err)
+			}
+		}
 	}
 	return nil
 }
@@ -354,24 +394,55 @@ func (s *Store) JoinRoom(ctx context.Context, req model.JoinRoomRequest, isWaiti
 		if sessionID == "" {
 			sessionID = existing.SessionID
 		}
+		drv := strings.ToLower(strings.TrimSpace(req.Driver))
+		if drv == "" {
+			drv = existing.Driver
+		}
+		extSID := strings.TrimSpace(req.ExternalSessionID)
+		if extSID == "" {
+			extSID = existing.ExternalSessionID
+		}
+		wakePol := normalizeWakePolicy(req.WakePolicy, existing.WakePolicy)
+		mergedMeta := make(map[string]string)
+		for k, v := range existing.DriverMeta {
+			mergedMeta[k] = v
+		}
+		for k, v := range req.DriverMeta {
+			if v != "" {
+				mergedMeta[k] = v
+			}
+		}
+		metaJSON, _ := json.Marshal(mergedMeta)
 
 		_, err = s.db.ExecContext(ctx, `
 			UPDATE members
-			SET session_id = ?, harness = ?, cwd = ?, branch = ?, summary = ?,
+			SET session_id = ?, harness = ?, driver = ?, external_session_id = ?, wake_policy = ?, driver_meta_json = ?,
+				cwd = ?, branch = ?, summary = ?,
 				last_seen_at = ?, lease_expires_at = ?, offline = 0
 			WHERE room = ? AND handle = ?
-		`, sessionID, harness, cwd, branch, summary, fmtTime(now), fmtTime(leaseExp), roomName, handle)
+		`, sessionID, harness, drv, extSID, wakePol, string(metaJSON), cwd, branch, summary, fmtTime(now), fmtTime(leaseExp), roomName, handle)
 		if err != nil {
 			return model.Room{}, model.Member{}, err
 		}
 	} else {
+		drv := strings.ToLower(strings.TrimSpace(req.Driver))
+		extSID := strings.TrimSpace(req.ExternalSessionID)
+		wakePol := normalizeWakePolicy(req.WakePolicy, "manual")
+		meta := req.DriverMeta
+		if meta == nil {
+			meta = map[string]string{}
+		}
+		metaJSON, _ := json.Marshal(meta)
+
 		_, err = s.db.ExecContext(ctx, `
 			INSERT INTO members (
-				room, handle, session_id, harness, cwd, branch, summary,
+				room, handle, session_id, harness, driver, external_session_id, wake_policy, driver_meta_json,
+				cwd, branch, summary,
 				read_seq, acked_seq, last_delivered_seq, last_posted_seq,
 				joined_at, last_seen_at, lease_expires_at, offline
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, 0)
-		`, roomName, handle, req.SessionID, req.Harness, req.CWD, req.Branch, req.Summary,
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, 0)
+		`, roomName, handle, req.SessionID, req.Harness, drv, extSID, wakePol, string(metaJSON),
+			req.CWD, req.Branch, req.Summary,
 			room.Seq, room.Seq, fmtTime(now), fmtTime(now), fmtTime(leaseExp))
 		if err != nil {
 			return model.Room{}, model.Member{}, err
@@ -386,9 +457,54 @@ func (s *Store) JoinRoom(ctx context.Context, req model.JoinRoomRequest, isWaiti
 	return room, member, nil
 }
 
+func normalizeWakePolicy(raw, fallback string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "auto":
+		return "auto"
+	case "manual":
+		return "manual"
+	default:
+		if fallback == "auto" {
+			return "auto"
+		}
+		return "manual"
+	}
+}
+
+// SetMemberDriverBinding updates a member's driver/external_session_id/wake_policy/meta atomically.
+func (s *Store) SetMemberDriverBinding(ctx context.Context, roomName, handle, drv, extSessionID, wakePolicy string, meta map[string]string) error {
+	existing, err := s.GetMember(ctx, roomName, handle)
+	if err != nil {
+		return err
+	}
+	if drv == "" {
+		drv = existing.Driver
+	}
+	if extSessionID == "" {
+		extSessionID = existing.ExternalSessionID
+	}
+	wp := normalizeWakePolicy(wakePolicy, existing.WakePolicy)
+	merged := make(map[string]string)
+	for k, v := range existing.DriverMeta {
+		merged[k] = v
+	}
+	for k, v := range meta {
+		if v != "" {
+			merged[k] = v
+		}
+	}
+	metaJSON, _ := json.Marshal(merged)
+	_, err = s.db.ExecContext(ctx, `
+		UPDATE members SET driver = ?, external_session_id = ?, wake_policy = ?, driver_meta_json = ?
+		WHERE room = ? AND handle = ?
+	`, strings.ToLower(strings.TrimSpace(drv)), strings.TrimSpace(extSessionID), wp, string(metaJSON), roomName, handle)
+	return err
+}
+
 func (s *Store) GetMember(ctx context.Context, roomName, handle string) (model.Member, error) {
 	row := s.db.QueryRowContext(ctx, `
-		SELECT room, handle, session_id, harness, cwd, branch, summary,
+		SELECT room, handle, session_id, harness, driver, external_session_id, wake_policy, driver_meta_json,
+			cwd, branch, summary,
 			read_seq, acked_seq, last_delivered_seq, last_posted_seq,
 			joined_at, last_seen_at, lease_expires_at, offline
 		FROM members WHERE room = ? AND handle = ?
@@ -402,7 +518,8 @@ func (s *Store) GetMember(ctx context.Context, roomName, handle string) (model.M
 
 func (s *Store) ListMembers(ctx context.Context, roomName string) ([]model.Member, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT room, handle, session_id, harness, cwd, branch, summary,
+		SELECT room, handle, session_id, harness, driver, external_session_id, wake_policy, driver_meta_json,
+			cwd, branch, summary,
 			read_seq, acked_seq, last_delivered_seq, last_posted_seq,
 			joined_at, last_seen_at, lease_expires_at, offline
 		FROM members WHERE room = ? ORDER BY handle ASC
@@ -429,14 +546,18 @@ type scanner interface {
 
 func scanMember(sc scanner) (model.Member, error) {
 	var m model.Member
-	var joinedAt, lastSeenAt, leaseExp string
+	var metaJSON, joinedAt, lastSeenAt, leaseExp string
 	var offline int
 	if err := sc.Scan(
-		&m.Room, &m.Handle, &m.SessionID, &m.Harness, &m.CWD, &m.Branch, &m.Summary,
+		&m.Room, &m.Handle, &m.SessionID, &m.Harness, &m.Driver, &m.ExternalSessionID, &m.WakePolicy, &metaJSON,
+		&m.CWD, &m.Branch, &m.Summary,
 		&m.ReadSeq, &m.AckedSeq, &m.LastDeliveredSeq, &m.LastPostedSeq,
 		&joinedAt, &lastSeenAt, &leaseExp, &offline,
 	); err != nil {
 		return model.Member{}, err
+	}
+	if metaJSON != "" && metaJSON != "{}" {
+		_ = json.Unmarshal([]byte(metaJSON), &m.DriverMeta)
 	}
 	m.JoinedAt = parseTime(joinedAt)
 	m.LastSeenAt = parseTime(lastSeenAt)

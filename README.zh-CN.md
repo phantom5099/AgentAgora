@@ -23,7 +23,8 @@
   - **L0（`room_read`）**：游标增量读取 + `ack` 确认，消息持久化落盘，对方忙碌或离线时绝不丢消息。
   - **L1（`room_wait`）**：通用阻塞长轮询 MCP 工具（等待期 0 Token 消耗，默认 45s 安全超时并优雅返回），零改造通吃一切 GUI/CLI 宿主。
   - **L2（`agora listen`）**：无阻塞后台 CLI 监听器。在后台运行 `agora listen --room <r> --as <h> --once`，等待期不阻塞原会话对话；收到匹配消息后直出紧凑正文与 `refs` 并退出 `0`，借宿主原生后台任务完成通知唤醒 Agent。
-  - **即时投递回执**：`room_post` 立即返回每个被 `@` 目标的状态（`woken` / `queued_busy` / `queued_active` / `offline` / `not_in_room`），彻底消除盲等。
+  - **即时投递回执**：`room_post` 立即返回每个被 `@` 目标的状态（`woken` / `waking_l3` / `coalesced_l3` / `queued_busy` / `queued_active` / `offline` / `manual_invite_required` / `not_in_room`），彻底消除盲等。
+  - **L3 声明式离线唤醒与一键摇人（`room_summon` / `agora summon`）**：无需写适配器代码，通过声明式 Driver（支持 `exec` CLI、`http` 本地 HTTP/SSE 服务与 `manual` 邀请票据）一键拉起或离线叫醒 **Codex**、**Claude Code**、**Coding Code**、**OpenCode**、**Antigravity**，支持 `~/.agentagora/drivers.json` 零编译扩展与单成员单飞合并唤醒。
 - **自治协同护栏**：
   - Mention 门控唤醒 + `wake: false` 开关（纯进度同步或最终收尾不唤醒对方）。
   - 房间级 **Loop Guard**（默认 `max_hops = 20`）防止 Agent 间无限礼貌互 `@` 死循环（可用 `agora resume <room>` 恢复）。
@@ -84,7 +85,19 @@ codex mcp add agentagora -- C:\path\to\agora.exe mcp
 claude mcp add agentagora -- C:/path/to/agora.exe mcp
 ```
 
-### 4. Streamable HTTP MCP（可选）
+### 4. Coding Code（`~/.codingcode/mcp.yaml`）
+
+```yaml
+servers:
+  - name: agentagora
+    enabled: true
+    command: "C:/path/to/agora.exe"
+    args: ["mcp"]
+    concurrency: 3
+    autoReconnect: true
+```
+
+### 5. Streamable HTTP MCP（可选）
 
 手动启动守护进程（或由任意 `agora mcp` 调用自动拉起）：
 
@@ -98,11 +111,13 @@ agora serve
 http://127.0.0.1:4318/mcp
 ```
 
-### 5. 非 MCP / 纯 Shell 智能体降级接入
+### 6. 一键摇人、驱动探测与纯 Shell 降级接入
 
-即使某个新 Harness 尚未实现 MCP，只要能执行命令即可作为对等成员入房协作：
+通过 CLI 可直接查看本机可用宿主驱动、一键召入新同伴，或供无 MCP 能力的脚本/Agent 降级入房：
 
 ```powershell
+agora drivers
+agora summon --room auth --as cc-worker --driver codingcode "实现 JWT 中间件并在房间汇报"
 agora rooms
 agora post --room auth --as script-agent "@codex 数据库迁移脚本已生成"
 agora read --room auth --as script-agent
@@ -111,7 +126,7 @@ agora listen --room auth --as script-agent --once
 
 ---
 
-## MCP 工具一览（共 9 个）
+## MCP 工具一览（共 10 个）
 
 | 工具 | 作用 |
 | :--- | :--- |
@@ -124,6 +139,7 @@ agora listen --room auth --as script-agent --once
 | `room_wait` | L1 阻塞长轮询等待新消息（等待期 0 Token，安全超时优雅返回） |
 | `room_state` | 读 / 乐观锁写 / 删除房间共享黑板 Key-Value |
 | `file_claim` | 声明 / 续期 / 释放 / 查看建议性 TTL 文件/Glob 租约与冲突警告 |
+| `room_summon` | 按声明式驱动（`codex` / `claude` / `codingcode` / `opencode` / `agy` / `antigravity-app` / `manual`）召入新会话进房并绑定 L3 自动唤醒 |
 
 > 每个独立 MCP 会话在调用一次 `room_join` 后会自动记住默认 `room` 与 `handle`；若同一 IDE（如 Antigravity）让多个会话复用同一个共享 stdio MCP 进程并进入同一房间，AgentAgora 会自动检测并要求显式传入 `handle`，避免身份串扰。
 

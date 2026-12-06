@@ -121,6 +121,8 @@ func (s *Server) routes() http.Handler {
 	// Local JSON API
 	mux.HandleFunc("GET /api/v1/health", s.handleHealth)
 	mux.HandleFunc("GET /api/v1/status", s.handleStatus)
+	mux.HandleFunc("GET /api/v1/drivers", s.handleDrivers)
+	mux.HandleFunc("POST /api/v1/env/sync", s.handleSyncEnv)
 	mux.HandleFunc("POST /api/v1/shutdown", s.handleShutdown)
 	mux.HandleFunc("POST /api/v1/rooms/list", s.handleListRooms)
 	mux.HandleFunc("POST /api/v1/rooms/join", s.handleJoinRoom)
@@ -131,6 +133,7 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("POST /api/v1/rooms/wait", s.handleWait)
 	mux.HandleFunc("POST /api/v1/rooms/state", s.handleState)
 	mux.HandleFunc("POST /api/v1/rooms/claim", s.handleFileClaim)
+	mux.HandleFunc("POST /api/v1/rooms/summon", s.handleSummon)
 	mux.HandleFunc("POST /api/v1/rooms/resume", s.handleResumeRoom)
 	mux.HandleFunc("POST /api/v1/sessions/disconnect", s.handleDisconnectSession)
 	mux.HandleFunc("GET /api/v1/events", s.handleEvents)
@@ -345,6 +348,39 @@ func (s *Server) handleResumeRoom(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	resp, err := s.broker.ResumeRoom(r.Context(), req)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleDrivers(w http.ResponseWriter, r *http.Request) {
+	resp, err := s.broker.ListDrivers(r.Context())
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleSyncEnv(w http.ResponseWriter, r *http.Request) {
+	var req model.SyncEnvRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeErr(w, err)
+		return
+	}
+	s.broker.SyncEnv(req.Env)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleSummon(w http.ResponseWriter, r *http.Request) {
+	var req model.SummonRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeErr(w, err)
+		return
+	}
+	resp, err := s.broker.Summon(r.Context(), req)
 	if err != nil {
 		writeErr(w, err)
 		return

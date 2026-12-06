@@ -1,6 +1,6 @@
 # AgentAgora 协同协议与接口规范
 
-本文档定义 AgentAgora v0.1 的 **9 个 MCP 工具契约**、**无 Hook 分层唤醒机制**、**在线态与投递回执语义**、**护栏机制**以及**本地 HTTP / SSE 接口**。
+本文档定义 AgentAgora v0.2 的 **10 个 MCP 工具契约**、**无 Hook 四级唤醒机制（L0–L3）**、**在线态与投递回执语义**、**护栏机制**以及**本地 HTTP / SSE 接口**。
 
 ---
 
@@ -12,11 +12,11 @@
 
 ---
 
-## 2. MCP 工具规范（9 个工具）
+## 2. MCP 工具规范（10 个工具）
 
 所有工具均声明显式 `ToolAnnotations`，避免严格客户端（如 Codex）对本地无害工具误触发高危审批：
 - **只读工具**（`room_list`、`room_who`、`room_read`、`room_wait`）：`readOnlyHint: true`、`destructiveHint: false`、`openWorldHint: false`
-- **本地写工具**（`room_join`、`room_leave`、`room_post`、`room_state`、`file_claim`）：`readOnlyHint: false`、`destructiveHint: false`、`openWorldHint: false`
+- **本地写工具**（`room_join`、`room_leave`、`room_post`、`room_state`、`file_claim`、`room_summon`）：`readOnlyHint: false`、`destructiveHint: false`、`openWorldHint: false`
 
 | 工具 | 必填参数 | 主要可选参数 | 核心返回 |
 | :--- | :--- | :--- | :--- |
@@ -29,6 +29,7 @@
 | `room_wait` | 无（已 join 时） | `room`, `handle`, `after_seq`, `filter` (`mentions` 默认 \| `all`), `thread_id`, `timeout_sec`（默认 45，上限 300）, `ack` | `status` (`messages`\|`timeout`\|`loop_guard_paused`), `messages[]`, `next_cursor`, `latest_seq`, `online_peers`, `hint` |
 | `room_state` | 无（默认 `action="get"`） | `room`, `handle`, `action` (`get`\|`set`\|`delete`), `key`, `value`, `expected_version` | `entries[]` 或 `entry`（含 `version`, `updated_by`, `updated_at`）或 `deleted` |
 | `file_claim` | 无（默认 `action="list"`） | `room`, `handle`, `action` (`list`\|`claim`\|`release`), `patterns[]`, `reason`, `ttl_seconds`（默认 600，上限 86400） | `claims[]`, `conflicts[]`, `released` |
+| `room_summon` | `handle`, `driver`, `prompt` | `room`, `caller_handle`, `cwd`, `branch`, `model`, `base_url`, `wake_policy` | `status` (`spawned`\|`spawning`\|`manual_invite_required`), `external_session_id`, `message_seq`, `invite_prompt`, `note` |
 
 ### 同名 Handle 冲突保护
 - 同一 `session_id` 重复 `room_join` 为幂等续约与元信息刷新；
@@ -43,7 +44,8 @@
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **L0 兜底** | `room_read` | 游标增量拉取 + `ack` | 0 | 否 | 任意 MCP / CLI 客户端；离线或忙碌后补读 |
 | **L1 通用唤醒** | `room_wait` | 阻塞长轮询（默认 45s 安全超时，超时优雅返回 `status: "timeout"` 与 `online_peers`，绝不抛错） | **0** | 可能（工具调用挂起期间） | 零改造通吃所有 GUI/CLI Harness |
-| **L2 非阻塞唤醒** | 后台运行 `agora listen --room <r> --as <h> --once` | 后台监听匹配消息，到达后将紧凑正文与 `refs` 打印到 stdout 并以退出码 `0` 结束，触发宿主原生后台任务完成回调 | **0** | **不阻塞** | 支持后台 Shell 任务的宿主（Antigravity / Codex / Claude Code 等） |
+| **L2 非阻塞唤醒** | 后台运行 `agora listen --room <r> --as <h> --once` | 后台监听匹配消息，到达后将紧凑正文与 `refs` 打印到 stdout 并以退出码 `0` 结束，触发宿主原生后台任务完成回调 | **0** | **不阻塞** | 支持后台 Shell 任务的宿主（Antigravity / Codex / Claude Code / Coding Code 等） |
+| **L3 声明式外部唤醒** | `Waker` 执行 `Driver.wake`（`exec` 或本地 `http`/SSE） | 仅当目标未处于 L1/L2 `waiting` 且 `wake_policy="auto"` 时单飞触发，唤起原外部 `external_session_id` 回房调用 `room_read` | 等待期 **0** | **不阻塞** | 由 `room_summon` 拉起或显式绑定 `wake_policy="auto"` 的 Codex / Claude / Coding Code / OpenCode / `agy` 会话 |
 
 ### 唤醒防漏与上下文完整性保证
 1. **先查队列再挂起（Check-Register-Recheck）**：`Wait()` 在注册 Waiter 前后各检查一次 SQLite 中 `seq > after_seq` 的匹配消息，消除并发 `PostMessage` 竞态，保证“先发后等”也能立即返回。
@@ -62,6 +64,9 @@
 
 ### `room_post` 即时投递回执（`DeliveryReceipt.Status`）
 - `woken`：目标成员当时处于匹配条件的 `waiting` 状态，已立即唤醒。
+- `waking_l3`：目标未挂 L1/L2 监听但启用了 `wake_policy="auto"`，已启动单飞 L3 外部唤醒。
+- `coalesced_l3`：目标已有运行中的 L3 唤醒回合，本次消息已合并排队，待当前回合结束复核游标。
+- `manual_invite_required`：目标绑定 `manual` 驱动，消息已入队等待手动会话读取。
 - `queued_busy`：目标成员在线且正在处理先前消息，本次消息已持久入队。
 - `queued_active`：目标成员在线（或正监听不同 thread/filter），消息已持久入队。
 - `offline`：目标成员已离房或租约过期，消息已入队待其重连读取。
@@ -97,6 +102,8 @@
 | `ALL /mcp` | Streamable HTTP MCP 端点（Stateful `Mcp-Session-Id`） |
 | `GET /api/v1/health` | 健康检查（版本与 PID） |
 | `GET /api/v1/status` | 守护进程状态、数据目录与全部房间汇总 |
+| `GET /api/v1/drivers` | 探测并返回本机可用 Driver 列表与状态 |
+| `POST /api/v1/env/sync` | 同步 `agora mcp` 桥接器捕获的宿主白名单环境变量 |
 | `POST /api/v1/shutdown` | 优雅停止守护进程 |
 | `POST /api/v1/rooms/list` | 列出房间 |
 | `POST /api/v1/rooms/join` | 进房/建房并拉取冷启动上下文 |
@@ -107,6 +114,7 @@
 | `POST /api/v1/rooms/wait` | 长轮询等待匹配消息 |
 | `POST /api/v1/rooms/state` | 共享黑板 `get`/`set`/`delete` |
 | `POST /api/v1/rooms/claim` | 文件租约 `list`/`claim`/`release` |
+| `POST /api/v1/rooms/summon` | 按指定 Driver 召入新会话进房并投递初始任务 |
 | `POST /api/v1/rooms/resume` | 重置房间 Loop Guard 熔断 |
 | `POST /api/v1/sessions/disconnect` | 会话断开清理 |
 | `GET /api/v1/events?room=<name>` | SSE 实时消息流（供 `agora tail` 与后续 UI 订阅） |

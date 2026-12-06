@@ -49,22 +49,26 @@ type RoomSummary struct {
 
 // Member represents a session's membership inside a room.
 type Member struct {
-	Room             string    `json:"room"`
-	Handle           string    `json:"handle"`
-	SessionID        string    `json:"session_id,omitempty"`
-	Harness          string    `json:"harness,omitempty"`
-	CWD              string    `json:"cwd,omitempty"`
-	Branch           string    `json:"branch,omitempty"`
-	Summary          string    `json:"summary,omitempty"`
-	Presence         Presence  `json:"presence"`
-	ReadSeq          int64     `json:"read_seq"`
-	AckedSeq         int64     `json:"acked_seq"`
-	LastDeliveredSeq int64     `json:"last_delivered_seq,omitempty"`
-	LastPostedSeq    int64     `json:"last_posted_seq,omitempty"`
-	JoinedAt         time.Time `json:"joined_at"`
-	LastSeenAt       time.Time `json:"last_seen_at"`
-	LeaseExpiresAt   time.Time `json:"lease_expires_at"`
-	Offline          bool      `json:"offline"`
+	Room              string            `json:"room"`
+	Handle            string            `json:"handle"`
+	SessionID         string            `json:"session_id,omitempty"`
+	Harness           string            `json:"harness,omitempty"`
+	Driver            string            `json:"driver,omitempty"`
+	ExternalSessionID string            `json:"external_session_id,omitempty"`
+	WakePolicy        string            `json:"wake_policy,omitempty"` // "manual" (default) or "auto"
+	DriverMeta        map[string]string `json:"driver_meta,omitempty"`
+	CWD               string            `json:"cwd,omitempty"`
+	Branch            string            `json:"branch,omitempty"`
+	Summary           string            `json:"summary,omitempty"`
+	Presence          Presence          `json:"presence"`
+	ReadSeq           int64             `json:"read_seq"`
+	AckedSeq          int64             `json:"acked_seq"`
+	LastDeliveredSeq  int64             `json:"last_delivered_seq,omitempty"`
+	LastPostedSeq     int64             `json:"last_posted_seq,omitempty"`
+	JoinedAt          time.Time         `json:"joined_at"`
+	LastSeenAt        time.Time         `json:"last_seen_at"`
+	LeaseExpiresAt    time.Time         `json:"lease_expires_at"`
+	Offline           bool              `json:"offline"`
 }
 
 // Ref is a lightweight pointer attached to a message so peers can read local files directly
@@ -130,17 +134,21 @@ type ListRoomsResponse struct {
 }
 
 type JoinRoomRequest struct {
-	Room          string `json:"room"`
-	Handle        string `json:"handle"`
-	SessionID     string `json:"session_id,omitempty"`
-	Harness       string `json:"harness,omitempty"`
-	Topic         string `json:"topic,omitempty"`
-	CWD           string `json:"cwd,omitempty"`
-	Branch        string `json:"branch,omitempty"`
-	Summary       string `json:"summary,omitempty"`
-	MaxHops       int    `json:"max_hops,omitempty"`
-	HistoryLimit  int    `json:"history_limit,omitempty"`
-	Force         bool   `json:"force,omitempty"`
+	Room              string            `json:"room"`
+	Handle            string            `json:"handle"`
+	SessionID         string            `json:"session_id,omitempty"`
+	Harness           string            `json:"harness,omitempty"`
+	Driver            string            `json:"driver,omitempty"`
+	ExternalSessionID string            `json:"external_session_id,omitempty"`
+	WakePolicy        string            `json:"wake_policy,omitempty"`
+	DriverMeta        map[string]string `json:"driver_meta,omitempty"`
+	Topic             string            `json:"topic,omitempty"`
+	CWD               string            `json:"cwd,omitempty"`
+	Branch            string            `json:"branch,omitempty"`
+	Summary           string            `json:"summary,omitempty"`
+	MaxHops           int               `json:"max_hops,omitempty"`
+	HistoryLimit      int               `json:"history_limit,omitempty"`
+	Force             bool              `json:"force,omitempty"`
 }
 
 type JoinRoomResponse struct {
@@ -286,6 +294,49 @@ type ResumeRoomResponse struct {
 
 type DisconnectSessionRequest struct {
 	SessionID string `json:"session_id"`
+}
+
+type DriverStatus struct {
+	Name           string `json:"name"`
+	Description    string `json:"description,omitempty"`
+	Mode           string `json:"mode"` // "exec", "http", "manual"
+	Available      bool   `json:"available"`
+	ResolvedTarget string `json:"resolved_target,omitempty"`
+	SupportsSpawn  bool   `json:"supports_spawn"`
+	SupportsWake   bool   `json:"supports_wake"`
+	Note           string `json:"note,omitempty"`
+}
+
+type ListDriversResponse struct {
+	Drivers []DriverStatus `json:"drivers"`
+}
+
+type SummonRequest struct {
+	Room         string `json:"room"`
+	Handle       string `json:"handle"`
+	CallerHandle string `json:"caller_handle,omitempty"`
+	Driver       string `json:"driver"`
+	Prompt       string `json:"prompt"`
+	CWD          string `json:"cwd,omitempty"`
+	Branch       string `json:"branch,omitempty"`
+	Model        string `json:"model,omitempty"`
+	BaseURL      string `json:"base_url,omitempty"`
+	WakePolicy   string `json:"wake_policy,omitempty"` // default "auto" when driver supports wake
+}
+
+type SummonResponse struct {
+	Status            string `json:"status"` // "spawned", "spawning", "manual_invite_required"
+	Room              string `json:"room"`
+	Handle            string `json:"handle"`
+	Driver            string `json:"driver"`
+	ExternalSessionID string `json:"external_session_id,omitempty"`
+	MessageSeq        int64  `json:"message_seq"`
+	InvitePrompt      string `json:"invite_prompt,omitempty"`
+	Note              string `json:"note,omitempty"`
+}
+
+type SyncEnvRequest struct {
+	Env map[string]string `json:"env"`
 }
 
 type StatusResponse struct {
