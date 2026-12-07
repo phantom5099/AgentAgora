@@ -362,9 +362,21 @@ func (c *Client) Tail(ctx context.Context, roomName string, onMsg func(room.Mess
 
 	scanner := bufio.NewScanner(resp.Body)
 	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+	curEvent := ""
 	for scanner.Scan() {
 		line := scanner.Text()
+		if line == "" {
+			curEvent = ""
+			continue
+		}
+		if strings.HasPrefix(line, "event:") {
+			curEvent = strings.TrimSpace(strings.TrimPrefix(line, "event:"))
+			continue
+		}
 		if !strings.HasPrefix(line, "data:") {
+			continue
+		}
+		if curEvent != "" && curEvent != "message" {
 			continue
 		}
 		payload := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
@@ -372,7 +384,7 @@ func (c *Client) Tail(ctx context.Context, roomName string, onMsg func(room.Mess
 			continue
 		}
 		var msg room.Message
-		if err := json.Unmarshal([]byte(payload), &msg); err == nil {
+		if err := json.Unmarshal([]byte(payload), &msg); err == nil && msg.Seq > 0 {
 			onMsg(msg)
 		}
 	}

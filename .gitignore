@@ -12,5 +12,9 @@ ambient_env.json
 driver-*.log
 *.tmp.*
 tmp/
-dist/
+/dist/
+web/node_modules/
+!web/dist/
+web/dist/*
+!web/dist/.keep
 docs-hide/

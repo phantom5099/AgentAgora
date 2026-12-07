@@ -42,13 +42,14 @@ type MemberBrief struct {
 
 // Summary is returned in room_list responses.
 type Summary struct {
-	Name           string        `json:"name"`
-	Topic          string        `json:"topic,omitempty"`
-	Seq            int64         `json:"seq"`
-	OnlineMembers  []MemberBrief `json:"online_members"`
-	Workspaces     []string      `json:"workspaces,omitempty"`
-	Closed         bool          `json:"closed"`
-	LastActivityAt time.Time     `json:"last_activity_at"`
+	Name            string        `json:"name"`
+	Topic           string        `json:"topic,omitempty"`
+	Seq             int64         `json:"seq"`
+	LoopGuardPaused bool          `json:"loop_guard_paused,omitempty"`
+	OnlineMembers   []MemberBrief `json:"online_members"`
+	Workspaces      []string      `json:"workspaces,omitempty"`
+	Closed          bool          `json:"closed"`
+	LastActivityAt  time.Time     `json:"last_activity_at"`
 }
 
 // Member represents a participant's state, cursors, and optional L3 driver binding in a room.
@@ -69,6 +70,8 @@ type Member struct {
 	LastPostedSeq     int64             `json:"last_posted_seq"`
 	LastSeenAt        time.Time         `json:"last_seen_at"`
 	LeaseExpiresAt    *time.Time        `json:"lease_expires_at,omitempty"`
+	LeftAt            *time.Time        `json:"left_at,omitempty"`
+	LeaveReason       string            `json:"leave_reason,omitempty"`
 }
 
 // Ref attaches a lightweight code/commit/URL pointer to a room message.
@@ -80,15 +83,27 @@ type Ref struct {
 
 // Message is a durable room event ordered by per-room monotonic Seq.
 type Message struct {
-	Seq           int64     `json:"seq"`
-	Room          string    `json:"room"`
-	SenderHandle  string    `json:"sender_handle"`
-	SenderHarness string    `json:"sender_harness,omitempty"`
-	Body          string    `json:"body"`
-	Mentions      []string  `json:"mentions,omitempty"`
-	Refs          []Ref     `json:"refs,omitempty"`
-	Wake          bool      `json:"wake"`
-	CreatedAt     time.Time `json:"created_at"`
+	Seq           int64             `json:"seq"`
+	Room          string            `json:"room"`
+	SenderHandle  string            `json:"sender_handle"`
+	SenderHarness string            `json:"sender_harness,omitempty"`
+	Body          string            `json:"body"`
+	Mentions      []string          `json:"mentions,omitempty"`
+	Refs          []Ref             `json:"refs,omitempty"`
+	Receipts      []DeliveryReceipt `json:"receipts,omitempty"`
+	Wake          bool              `json:"wake"`
+	CreatedAt     time.Time         `json:"created_at"`
+}
+
+// MemberEvent records a durable membership or room lifecycle transition on the room timeline.
+type MemberEvent struct {
+	ID        int64     `json:"id"`
+	Room      string    `json:"room"`
+	Handle    string    `json:"handle,omitempty"`
+	Harness   string    `json:"harness,omitempty"`
+	Kind      string    `json:"kind"`
+	AfterSeq  int64     `json:"after_seq"`
+	CreatedAt time.Time `json:"created_at"`
 }
 
 // DeliveryReceipt reports immediate per-target delivery or wake disposition for a posted message.
@@ -179,19 +194,28 @@ type WhoResponse struct {
 	Members       []Member `json:"members"`
 }
 
-// DetailRequest fetches a complete room snapshot (used by GET /api/v1/rooms/{room} and future Web UI).
+// DetailRequest fetches a complete room snapshot (used by GET /api/v1/rooms/{room} and Web UI).
 type DetailRequest struct {
 	Room         string `json:"room"`
+	BeforeSeq    *int64 `json:"before_seq,omitempty"`
 	HistoryLimit int    `json:"history_limit,omitempty"`
 }
 
 // DetailResponse bundles all room entities in a single read-only payload.
 type DetailResponse struct {
-	DaemonVersion  string       `json:"daemon_version,omitempty"`
-	Room           Room         `json:"room"`
-	Members        []Member     `json:"members"`
-	State          []StateEntry `json:"state"`
-	RecentMessages []Message    `json:"recent_messages"`
+	DaemonVersion  string        `json:"daemon_version,omitempty"`
+	Room           Room          `json:"room"`
+	Members        []Member      `json:"members"`
+	State          []StateEntry  `json:"state"`
+	RecentMessages []Message     `json:"recent_messages"`
+	Events         []MemberEvent `json:"events,omitempty"`
+	HasMoreHistory bool          `json:"has_more_history,omitempty"`
+}
+
+// FeedResponse returns recent cross-room messages from open rooms for global Firehose initial load.
+type FeedResponse struct {
+	DaemonVersion string    `json:"daemon_version,omitempty"`
+	Messages      []Message `json:"messages"`
 }
 
 type PostRequest struct {
@@ -294,6 +318,7 @@ type StageSummonParams struct {
 	DriverMeta        map[string]string
 	CWD               string
 	HandoffBody       string
+	ReceiptStatus     string
 }
 
 // WakeDispatchRequest carries the room member snapshot needed by an optional L3 wake dispatcher.
@@ -323,15 +348,18 @@ type Store interface {
 	ListMembers(ctx context.Context, roomName string) ([]Member, error)
 	TouchMember(ctx context.Context, roomName, handle string) error
 	LeaveMember(ctx context.Context, roomName, handle string) error
-	DisconnectSession(ctx context.Context, sessionID string) error
+	DisconnectSession(ctx context.Context, sessionID string) ([]string, error)
 	SetMemberDriverBinding(ctx context.Context, roomName, handle, drv, extSessionID, wakePolicy string, meta map[string]string) error
+	ListMemberEvents(ctx context.Context, roomName string, minSeq, maxSeq int64, limit int) ([]MemberEvent, error)
 
 	StageSummon(ctx context.Context, p StageSummonParams) (SummonStaging, Message, error)
 	RollbackSummon(ctx context.Context, st SummonStaging) error
 
 	PostMessage(ctx context.Context, req PostRequest) (Message, Room, bool, error)
+	UpdateMessageReceipts(ctx context.Context, roomName string, seq int64, receipts []DeliveryReceipt) error
 	ReadMessages(ctx context.Context, roomName string, afterSeq int64, limit int) ([]Message, int64, bool, error)
-	RecentMessages(ctx context.Context, roomName string, limit int) ([]Message, error)
+	RecentMessages(ctx context.Context, roomName string, beforeSeq int64, limit int) ([]Message, bool, error)
+	RecentGlobalMessages(ctx context.Context, limit int) ([]Message, error)
 	AdvanceCursor(ctx context.Context, roomName, handle string, seq int64, delivered bool) error
 
 	ListState(ctx context.Context, roomName string) ([]StateEntry, error)

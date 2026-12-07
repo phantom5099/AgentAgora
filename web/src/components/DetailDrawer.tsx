@@ -1,0 +1,484 @@
+import { useState } from 'preact/hooks';
+import type { ActiveWake, Member, Message, Room, StateEntry } from '../api/types';
+import {
+  formatFullDateTime,
+  formatHarnessLabel,
+  formatRelativeTime,
+  isPendingSummon,
+  leaveReasonLabel,
+  memberStatusView,
+  shortenPath,
+} from '../logic/format';
+import { renderMarkdown, tryPrettyJSON } from '../logic/markdown';
+import { buildTopology, type TopologyEdge } from '../logic/topology';
+import { CloseIcon } from './Icons';
+
+export type DetailTab = 'members' | 'blackboard';
+
+interface DetailDrawerProps {
+  room: Room;
+  members: Member[];
+  stateEntries: StateEntry[];
+  messages: Message[];
+  activeWakes: ActiveWake[];
+  activeTab: DetailTab;
+  edgeFilter: { from: string; to: string } | null;
+  onChangeTab: (tab: DetailTab) => void;
+  onSelectEdge: (edge: { from: string; to: string } | null) => void;
+  onArchiveRoom: () => Promise<void>;
+  onClose: () => void;
+}
+
+function nodeDotColor(status: string): string {
+  if (status === 'busy' || status === 'waking_l3') return 'var(--status-busy)';
+  if (status === 'waiting' || status === 'active') return 'var(--status-online)';
+  return 'transparent';
+}
+
+export function DetailDrawer({
+  room,
+  members,
+  stateEntries,
+  messages,
+  activeWakes,
+  activeTab,
+  edgeFilter,
+  onChangeTab,
+  onSelectEdge,
+  onArchiveRoom,
+  onClose,
+}: DetailDrawerProps) {
+  const [expandedMembers, setExpandedMembers] = useState<Set<string>>(new Set());
+  const [expandedKeys, setExpandedKeys] = useState<Set<string>>(() => {
+    const first = stateEntries[0]?.key;
+    return first ? new Set([first]) : new Set();
+  });
+  const [rawKeys, setRawKeys] = useState<Set<string>>(new Set());
+  const [copiedKey, setCopiedKey] = useState('');
+  const [confirmArchive, setConfirmArchive] = useState(false);
+  const [archiving, setArchiving] = useState(false);
+  const [archiveErr, setArchiveErr] = useState('');
+
+  const wakeByHandle = new Map(activeWakes.map((w) => [w.handle, w]));
+  const topo = buildTopology(members, messages, activeWakes);
+  const nodeMap = new Map(topo.nodes.map((n) => [n.handle, n]));
+
+  const toggleMember = (handle: string) => {
+    setExpandedMembers((prev) => {
+      const next = new Set(prev);
+      if (next.has(handle)) next.delete(handle);
+      else next.add(handle);
+      return next;
+    });
+  };
+
+  const toggleStateKey = (key: string) => {
+    setExpandedKeys((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  };
+
+  const copyValue = (key: string, text: string) => {
+    if (navigator.clipboard) {
+      void navigator.clipboard
+        .writeText(text)
+        .then(() => {
+          setCopiedKey(key);
+          setTimeout(() => setCopiedKey((cur) => (cur === key ? '' : cur)), 1500);
+        })
+        .catch(() => {
+          // Ignore clipboard permission errors in restricted contexts.
+        });
+    }
+  };
+
+  const doArchive = async () => {
+    if (archiving) return;
+    setArchiving(true);
+    setArchiveErr('');
+    try {
+      await onArchiveRoom();
+      setConfirmArchive(false);
+    } catch (err) {
+      setArchiveErr(err instanceof Error ? err.message : '归档失败');
+    } finally {
+      setArchiving(false);
+    }
+  };
+
+  const renderEdgePath = (edge: TopologyEdge) => {
+    const src = nodeMap.get(edge.from);
+    const dst = nodeMap.get(edge.to);
+    if (!src || !dst) return null;
+
+    const dx = dst.x - src.x;
+    const dy = dst.y - src.y;
+    const dist = Math.hypot(dx, dy) || 1;
+    // Scale endpoint inset proportionally so compact 6-node graphs never drop edges.
+    const padStart = Math.min(30, dist * 0.28);
+    const padEnd = Math.min(32, dist * 0.30);
+    if (dist <= padStart + padEnd + 4) return null;
+
+    const sx = src.x + (dx / dist) * padStart;
+    const sy = src.y + (dy / dist) * padStart;
+    const ex = dst.x - (dx / dist) * padEnd;
+    const ey = dst.y - (dy / dist) * padEnd;
+
+    // Slight perpendicular curve so bidirectional edges never overlap.
+    const curveOffset = 14;
+    const mx = (sx + ex) / 2 - (dy / dist) * curveOffset;
+    const my = (sy + ey) / 2 + (dx / dist) * curveOffset;
+
+    const isSelected =
+      edgeFilter !== null && edgeFilter.from === edge.from && edgeFilter.to === edge.to;
+
+    return (
+      <g
+        key={`${edge.from}->${edge.to}`}
+        class="topo-edge-hit"
+        onClick={() =>
+          onSelectEdge(isSelected ? null : { from: edge.from, to: edge.to })
+        }
+      >
+        <path
+          d={`M ${sx.toFixed(1)} ${sy.toFixed(1)} Q ${mx.toFixed(1)} ${my.toFixed(1)} ${ex.toFixed(1)} ${ey.toFixed(1)}`}
+          stroke={isSelected ? 'var(--accent)' : 'var(--topo-edge)'}
+          stroke-width={isSelected ? '1.8' : '1.3'}
+          fill="none"
+          marker-end={isSelected ? 'url(#arr-acc)' : 'url(#arr)'}
+        />
+        <text
+          x={mx.toFixed(1)}
+          y={(my - 3).toFixed(1)}
+          text-anchor="middle"
+          font-size="10"
+          fill={isSelected ? 'var(--accent)' : 'var(--text-muted)'}
+          font-family="var(--font-mono)"
+        >
+          {edge.count}
+        </text>
+      </g>
+    );
+  };
+
+  return (
+    <aside class="drawer">
+      <div class="drawer-head">
+        <div class="tab-list" role="tablist">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'members'}
+            class={`tab${activeTab === 'members' ? ' active' : ''}`}
+            onClick={() => onChangeTab('members')}
+          >
+            <span>成员</span>
+            <span class="tab-num">{members.length}</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'blackboard'}
+            class={`tab${activeTab === 'blackboard' ? ' active' : ''}`}
+            onClick={() => onChangeTab('blackboard')}
+          >
+            <span>黑板</span>
+            <span class="tab-num">{stateEntries.length}</span>
+          </button>
+        </div>
+        <button type="button" class="icon-btn" aria-label="关闭详情" onClick={onClose}>
+          <CloseIcon />
+        </button>
+      </div>
+
+      {activeTab === 'members' ? (
+        <>
+          <div class="drawer-body">
+            {topo.nodes.length >= 2 && topo.edges.length > 0 ? (
+              <div class="topo-card">
+                <div class="topo-head">
+                  <span>近期交流流向</span>
+                  <span>{edgeFilter ? '已筛选，再点取消' : '点击连线可筛选'}</span>
+                </div>
+                <svg
+                  class="topo-svg"
+                  viewBox={`0 0 288 ${topo.height}`}
+                  fill="none"
+                  role="img"
+                  aria-label="房间成员交流流向图"
+                >
+                  <defs>
+                    <marker
+                      id="arr"
+                      viewBox="0 0 8 8"
+                      refX="7"
+                      refY="4"
+                      markerWidth="5"
+                      markerHeight="5"
+                      orient="auto-start-reverse"
+                    >
+                      <path d="M 0 1 L 7 4 L 0 7 z" fill="var(--text-muted)" />
+                    </marker>
+                    <marker
+                      id="arr-acc"
+                      viewBox="0 0 8 8"
+                      refX="7"
+                      refY="4"
+                      markerWidth="5"
+                      markerHeight="5"
+                      orient="auto-start-reverse"
+                    >
+                      <path d="M 0 1 L 7 4 L 0 7 z" fill="var(--accent)" />
+                    </marker>
+                  </defs>
+
+                  {topo.edges.map(renderEdgePath)}
+
+                  {topo.nodes.map((node) => {
+                    const label = node.handle.length > 9 ? `${node.handle.slice(0, 8)}…` : node.handle;
+                    const w = Math.max(58, label.length * 7 + 26);
+                    const dotColor = nodeDotColor(node.status);
+                    const isPending = node.status === 'pending';
+                    return (
+                      <g key={node.handle}>
+                        <rect
+                          x={node.x - w / 2}
+                          y={node.y - 13}
+                          width={w}
+                          height={26}
+                          rx={13}
+                          fill={isPending ? 'var(--bg-card)' : 'var(--topo-node-bg)'}
+                          stroke="var(--topo-node-border)"
+                          stroke-dasharray={isPending ? '3 2' : undefined}
+                        />
+                        {dotColor !== 'transparent' ? (
+                          <circle cx={node.x - w / 2 + 12} cy={node.y} r="3" fill={dotColor} />
+                        ) : null}
+                        <text
+                          x={dotColor !== 'transparent' ? node.x + 5 : node.x}
+                          y={node.y + 4}
+                          text-anchor="middle"
+                          font-size="11.5"
+                          font-weight="500"
+                          fill={isPending || node.status === 'offline' ? 'var(--text-muted)' : 'var(--text-primary)'}
+                        >
+                          {label}
+                        </text>
+                      </g>
+                    );
+                  })}
+                </svg>
+              </div>
+            ) : null}
+
+            {members.length === 0 ? (
+              <div class="empty-rooms">暂无成员记录</div>
+            ) : (
+              <div class="card-list">
+                {members.map((m) => {
+                  const st = memberStatusView(m, wakeByHandle.get(m.handle));
+                  const harnessLabel = formatHarnessLabel(m.handle, m.harness);
+                  const isOpen = expandedMembers.has(m.handle);
+
+                  return (
+                    <div class="member-item" key={m.handle}>
+                      <button
+                        type="button"
+                        class="member-row"
+                        onClick={() => toggleMember(m.handle)}
+                      >
+                        <div class="member-left">
+                          <span class={`dot ${st.dotClass}`} />
+                          <span class="member-handle">{m.handle}</span>
+                          {harnessLabel ? (
+                            <span class="member-harness">{harnessLabel}</span>
+                          ) : null}
+                        </div>
+                        <span
+                          class={`member-state${st.muted ? ' muted' : ''}`}
+                          title={
+                            m.left_at
+                              ? `${leaveReasonLabel(m.leave_reason)}：${formatFullDateTime(m.left_at)}`
+                              : undefined
+                          }
+                        >
+                          {st.label}
+                          {st.exitTime ? ` · ${st.exitTime}` : ''} {isOpen ? '▾' : '▸'}
+                        </span>
+                      </button>
+
+                      {isOpen ? (
+                        <div class="member-detail">
+                          {m.summary ? <div>说明：{m.summary}</div> : null}
+                          {m.presence === 'offline' && !isPendingSummon(m) && m.left_at ? (
+                            <div>
+                              离开时间：<code>{formatFullDateTime(m.left_at)}</code>
+                              {'（'}
+                              {leaveReasonLabel(m.leave_reason)}
+                              {'）'}
+                            </div>
+                          ) : null}
+                          {m.last_seen_at ? (
+                            <div>
+                              最后活跃：<code>{formatFullDateTime(m.last_seen_at)}</code>
+                            </div>
+                          ) : null}
+                          {m.driver ? (
+                            <div>
+                              驱动：
+                              <code>
+                                {m.driver} · {m.wake_policy === 'auto' ? '自动唤醒 (L3)' : '手动 (L1/L2)'}
+                              </code>
+                            </div>
+                          ) : null}
+                          <div>
+                            阅读进度：
+                            <code>
+                              已读 #{m.read_seq} / {room.seq}
+                              {m.last_posted_seq > 0 ? ` · 最近发言 #${m.last_posted_seq}` : ''}
+                            </code>
+                          </div>
+                          {m.cwd ? (
+                            <div title={m.cwd}>
+                              工作目录：<code>{shortenPath(m.cwd)}</code>
+                            </div>
+                          ) : null}
+                          {m.external_session_id ? (
+                            <div>
+                              外部会话：<code>{m.external_session_id}</code>
+                            </div>
+                          ) : null}
+                        </div>
+                      ) : null}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
+            {archiveErr ? <div class="inline-error">{archiveErr}</div> : null}
+          </div>
+
+          <div class="drawer-footer">
+            <span>
+              连续唤醒 {room.consecutive_wakes} / {room.max_hops} 轮
+            </span>
+            {!room.closed ? (
+              confirmArchive ? (
+                <div style="display:flex;gap:6px">
+                  <button
+                    type="button"
+                    class="archive-btn"
+                    onClick={() => setConfirmArchive(false)}
+                  >
+                    取消
+                  </button>
+                  <button
+                    type="button"
+                    class="archive-btn danger"
+                    disabled={archiving}
+                    onClick={() => void doArchive()}
+                  >
+                    {archiving ? '归档中…' : '确认归档'}
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  class="archive-btn"
+                  onClick={() => setConfirmArchive(true)}
+                >
+                  归档此房间
+                </button>
+              )
+            ) : (
+              <span>已归档</span>
+            )}
+          </div>
+        </>
+      ) : (
+        <div class="drawer-body">
+          {stateEntries.length === 0 ? (
+            <div class="empty-rooms">共享黑板暂无条目</div>
+          ) : (
+            stateEntries.map((entry) => {
+              const isOpen = expandedKeys.has(entry.key);
+              const prettyJson = tryPrettyJSON(entry.value);
+              const showRaw = rawKeys.has(entry.key);
+              const firstLine = entry.value.split(/\r?\n/).find((l) => l.trim()) ?? '';
+
+              return (
+                <div class="acc-item" key={entry.key}>
+                  <button
+                    type="button"
+                    class="acc-head"
+                    onClick={() => toggleStateKey(entry.key)}
+                  >
+                    <div class="acc-head-left">
+                      <span class="acc-key">{entry.key}</span>
+                      <span class="acc-ver">v{entry.version}</span>
+                    </div>
+                    <span class="acc-meta">
+                      {!isOpen && entry.updated_by ? `@${entry.updated_by} · ` : ''}
+                      {isOpen ? '▾' : '▸'}
+                    </span>
+                  </button>
+
+                  {!isOpen && firstLine ? <div class="acc-preview">{firstLine}</div> : null}
+
+                  {isOpen ? (
+                    <div class="acc-content">
+                      <div class="acc-toolbar">
+                        <span>
+                          {entry.updated_by ? `由 @${entry.updated_by} 更新` : '已更新'}
+                          {entry.updated_at ? ` · ${formatRelativeTime(entry.updated_at)}` : ''}
+                        </span>
+                        <div class="acc-actions">
+                          <button
+                            type="button"
+                            class="link-btn"
+                            onClick={() =>
+                              setRawKeys((prev) => {
+                                const next = new Set(prev);
+                                if (next.has(entry.key)) next.delete(entry.key);
+                                else next.add(entry.key);
+                                return next;
+                              })
+                            }
+                          >
+                            {showRaw ? (prettyJson ? 'JSON' : 'Markdown') : '原文'}
+                          </button>
+                          <span>·</span>
+                          <button
+                            type="button"
+                            class="link-btn"
+                            onClick={() => copyValue(entry.key, entry.value)}
+                          >
+                            {copiedKey === entry.key ? '已复制' : '复制'}
+                          </button>
+                        </div>
+                      </div>
+
+                      {showRaw ? (
+                        <pre class="json-block">{entry.value}</pre>
+                      ) : prettyJson ? (
+                        <pre class="json-block">{prettyJson}</pre>
+                      ) : (
+                        <div class="msg-body" style="font-size:13px">
+                          {renderMarkdown(entry.value)}
+                        </div>
+                      )}
+                    </div>
+                  ) : null}
+                </div>
+              );
+            })
+          )}
+        </div>
+      )}
+    </aside>
+  );
+}

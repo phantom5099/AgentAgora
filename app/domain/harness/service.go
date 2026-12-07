@@ -69,6 +69,7 @@ type StageInput struct {
 	DriverMeta        map[string]string
 	CWD               string
 	HandoffBody       string
+	ReceiptStatus     string
 }
 
 // RoomPort is the narrow consumer-owned interface through which harness coordinates with room state.
@@ -134,6 +135,21 @@ func (s *Service) Close() {
 }
 
 func (s *Service) Registry() *Registry { return s.registry }
+
+// SetOnWakeChange wires a callback notified whenever an L3 wake flight starts or finishes.
+func (s *Service) SetOnWakeChange(fn func(room string)) {
+	if s.waker != nil {
+		s.waker.SetOnChange(fn)
+	}
+}
+
+// ActiveWakes returns a live in-memory snapshot of active L3 wakes for UI inspection.
+func (s *Service) ActiveWakes(room string) []ActiveWake {
+	if s.waker == nil {
+		return []ActiveWake{}
+	}
+	return s.waker.ActiveWakes(room)
+}
 
 // ListDrivers probes all registered drivers.
 func (s *Service) ListDrivers(ctx context.Context) (ListDriversResponse, error) {
@@ -253,6 +269,10 @@ func (s *Service) Summon(ctx context.Context, req SummonRequest) (SummonResponse
 
 	// Phase B: Stage pending offline member + handoff message.
 	handoffBody := fmt.Sprintf("@%s %s", handle, taskPrompt)
+	receiptStatus := "summoned"
+	if prep.Spec.Mode == ModeManual {
+		receiptStatus = "manual_invite_required"
+	}
 	stageToken, msgSeq, err := s.room.StageSummon(ctx, StageInput{
 		Room:              rn,
 		Handle:            handle,
@@ -263,6 +283,7 @@ func (s *Service) Summon(ctx context.Context, req SummonRequest) (SummonResponse
 		DriverMeta:        meta,
 		CWD:               req.CWD,
 		HandoffBody:       handoffBody,
+		ReceiptStatus:     receiptStatus,
 	})
 	if err != nil {
 		return SummonResponse{}, err

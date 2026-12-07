@@ -116,6 +116,8 @@ func TestHTTPSpawnDrainSSEAndEvaluateWakeReceipts(t *testing.T) {
 	defer srv.Close()
 
 	dir := t.TempDir()
+	t.Setenv("USERPROFILE", dir)
+	t.Setenv("HOME", dir)
 	driversJSON := `{"drivers":{"codingcode":{"default_base_url":"` + srv.URL + `","port_range":1}}}`
 	if err := os.WriteFile(filepath.Join(dir, "drivers.json"), []byte(driversJSON), 0o644); err != nil {
 		t.Fatalf("write drivers.json: %v", err)
@@ -231,6 +233,12 @@ func TestWakerSingleFlightCoalescing(t *testing.T) {
 		}, nil
 	})
 	w.Cooldown = 10 * time.Millisecond
+	var changeCalls atomic.Int32
+	w.SetOnChange(func(rn string) {
+		if rn == "r" {
+			changeCalls.Add(1)
+		}
+	})
 	defer w.Close()
 
 	if s1 := w.Trigger("r", "bot", "alice", 1); s1 != "waking_l3" {
@@ -243,6 +251,14 @@ func TestWakerSingleFlightCoalescing(t *testing.T) {
 		t.Fatalf("expected coalesced_l3, got %s", s3)
 	}
 
+	active := w.ActiveWakes("r")
+	if len(active) != 1 || active[0].Handle != "bot" || active[0].TargetSeq != 3 || !active[0].Coalesced {
+		t.Fatalf("unexpected ActiveWakes snapshot while running: %+v", active)
+	}
+	if other := w.ActiveWakes("other"); len(other) != 0 {
+		t.Fatalf("expected 0 ActiveWakes for other room, got %+v", other)
+	}
+
 	// Simulate target reading up to seq 3 during the first wake turn so coalesced follow-up is skipped cleanly.
 	time.Sleep(25 * time.Millisecond)
 	seqRead.Store(3)
@@ -251,6 +267,12 @@ func TestWakerSingleFlightCoalescing(t *testing.T) {
 
 	if got := exec.calls.Load(); got != 1 {
 		t.Fatalf("expected exactly 1 wake call when coalesced messages were read during turn, got %d", got)
+	}
+	if postActive := w.ActiveWakes("r"); len(postActive) != 0 {
+		t.Fatalf("expected ActiveWakes cleared after flight completes, got %+v", postActive)
+	}
+	if changeCalls.Load() < 2 {
+		t.Fatalf("expected onChange notifications on start and completion, got %d", changeCalls.Load())
 	}
 }
 

@@ -22,11 +22,24 @@ type Waiter struct {
 	Ch     chan struct{}
 }
 
-// TailSub receives real-time published messages for CLI tail or SSE room streams.
+// SyncNotice signals a non-message room mutation so UI subscribers can debounce-refresh snapshots.
+type SyncNotice struct {
+	Room   string `json:"room"`
+	Reason string `json:"reason"`
+}
+
+// StreamEvent carries either a live published Message or a lightweight SyncNotice over SubscribeTail.
+type StreamEvent struct {
+	Room    string
+	Message *Message
+	Sync    *SyncNotice
+}
+
+// TailSub receives real-time room stream events for CLI tail or SSE streams.
 type TailSub struct {
 	ID   uint64
 	Room string
-	Ch   chan Message
+	Ch   chan StreamEvent
 }
 
 // Service coordinates durable room storage with live waiters, presence, and SSE tail streams.
@@ -97,6 +110,11 @@ func (s *Service) enrichMembers(members []Member) []Member {
 	out := make([]Member, len(members))
 	for i, m := range members {
 		m.Presence = s.ComputePresence(m, now)
+		if m.Presence == PresenceOffline && m.LeftAt == nil && m.LeaseExpiresAt != nil && !m.LeaseExpiresAt.After(now) {
+			exp := *m.LeaseExpiresAt
+			m.LeftAt = &exp
+			m.LeaveReason = "expired"
+		}
 		out[i] = m
 	}
 	return out
@@ -169,13 +187,14 @@ func (s *Service) List(ctx context.Context, req ListRequest) (ListResponse, erro
 		}
 
 		summaries = append(summaries, Summary{
-			Name:           r.Name,
-			Topic:          r.Topic,
-			Seq:            r.Seq,
-			OnlineMembers:  online,
-			Workspaces:     workspaces,
-			Closed:         r.Closed,
-			LastActivityAt: r.UpdatedAt,
+			Name:            r.Name,
+			Topic:           r.Topic,
+			Seq:             r.Seq,
+			LoopGuardPaused: r.IsLoopGuardPaused(),
+			OnlineMembers:   online,
+			Workspaces:      workspaces,
+			Closed:          r.Closed,
+			LastActivityAt:  r.UpdatedAt,
 		})
 	}
 	return ListResponse{DaemonVersion: paths.Version, Rooms: summaries}, nil
@@ -213,13 +232,14 @@ func (s *Service) Join(ctx context.Context, req JoinRequest) (JoinResponse, erro
 	if histLimit <= 0 {
 		histLimit = 15
 	}
-	recent, err := s.store.RecentMessages(ctx, rm.Name, histLimit)
+	recent, _, err := s.store.RecentMessages(ctx, rm.Name, 0, histLimit)
 	if err != nil {
 		return JoinResponse{}, err
 	}
 	if recent == nil {
 		recent = []Message{}
 	}
+	s.NotifySync(rm.Name, "member")
 
 	return JoinResponse{
 		DaemonVersion:  paths.Version,
@@ -244,6 +264,7 @@ func (s *Service) Leave(ctx context.Context, req LeaveRequest) (LeaveResponse, e
 	if err := s.store.LeaveMember(ctx, rn, h); err != nil {
 		return LeaveResponse{}, err
 	}
+	s.NotifySync(rn, "member")
 	return LeaveResponse{Room: rn, Handle: h}, nil
 }
 
@@ -258,6 +279,7 @@ func (s *Service) Close(ctx context.Context, req CloseRequest) (CloseResponse, e
 		return CloseResponse{}, err
 	}
 	s.notifyAllRoomWaiters(rn)
+	s.NotifySync(rn, "room")
 	return CloseResponse{
 		DaemonVersion: paths.Version,
 		Room:          rm,
@@ -266,7 +288,14 @@ func (s *Service) Close(ctx context.Context, req CloseRequest) (CloseResponse, e
 
 // DisconnectSession marks all memberships bound to a closed MCP session offline.
 func (s *Service) DisconnectSession(ctx context.Context, sessionID string) error {
-	return s.store.DisconnectSession(ctx, sessionID)
+	rooms, err := s.store.DisconnectSession(ctx, sessionID)
+	if err != nil {
+		return err
+	}
+	for _, rn := range rooms {
+		s.NotifySync(rn, "member")
+	}
+	return nil
 }
 
 // Who returns live room membership and presence state.
@@ -324,12 +353,35 @@ func (s *Service) Detail(ctx context.Context, req DetailRequest) (DetailResponse
 	if limit <= 0 {
 		limit = 50
 	}
-	recent, err := s.store.RecentMessages(ctx, rn, limit)
+	var beforeSeq int64
+	if req.BeforeSeq != nil {
+		if *req.BeforeSeq <= 0 {
+			return DetailResponse{}, fmt.Errorf("%w: before_seq must be positive", ErrInvalidArgument)
+		}
+		beforeSeq = *req.BeforeSeq
+	}
+	recent, hasMore, err := s.store.RecentMessages(ctx, rn, beforeSeq, limit)
 	if err != nil {
 		return DetailResponse{}, err
 	}
 	if recent == nil {
 		recent = []Message{}
+	}
+	var events []MemberEvent
+	if beforeSeq == 0 || len(recent) > 0 {
+		var evMinSeq, evMaxSeq int64
+		if beforeSeq > 0 {
+			evMaxSeq = beforeSeq
+			if hasMore {
+				evMinSeq = recent[0].Seq
+			}
+		} else if hasMore && len(recent) > 0 {
+			evMinSeq = recent[0].Seq
+		}
+		events, err = s.store.ListMemberEvents(ctx, rn, evMinSeq, evMaxSeq, 200)
+		if err != nil {
+			return DetailResponse{}, err
+		}
 	}
 	return DetailResponse{
 		DaemonVersion:  paths.Version,
@@ -337,6 +389,23 @@ func (s *Service) Detail(ctx context.Context, req DetailRequest) (DetailResponse
 		Members:        members,
 		State:          entries,
 		RecentMessages: recent,
+		Events:         events,
+		HasMoreHistory: hasMore,
+	}, nil
+}
+
+// RecentFeed returns recent cross-room messages across open rooms for global Firehose initial views.
+func (s *Service) RecentFeed(ctx context.Context, limit int) (FeedResponse, error) {
+	msgs, err := s.store.RecentGlobalMessages(ctx, limit)
+	if err != nil {
+		return FeedResponse{}, err
+	}
+	if msgs == nil {
+		msgs = []Message{}
+	}
+	return FeedResponse{
+		DaemonVersion: paths.Version,
+		Messages:      msgs,
 	}, nil
 }
 
@@ -346,10 +415,10 @@ func (s *Service) Post(ctx context.Context, req PostRequest) (PostResponse, erro
 	if err != nil {
 		return PostResponse{}, err
 	}
-	s.broadcastTail(msg)
 
 	rawMembers, err := s.store.ListMembers(ctx, rm.Name)
 	if err != nil {
+		s.broadcastTail(msg)
 		return PostResponse{}, err
 	}
 	now := time.Now().UTC()
@@ -367,12 +436,24 @@ func (s *Service) Post(ctx context.Context, req PostRequest) (PostResponse, erro
 	case suppressed:
 		warning = fmt.Sprintf("Loop guard paused wakes in room %q after %d consecutive waking messages (max_hops=%d). Run `agora resume %s` or start a new user-directed message with reset_loop_guard=true.",
 			rm.Name, rm.ConsecutiveWakes, rm.MaxHops, rm.Name)
-		for _, target := range resolveTargets(msg, rawMembers) {
+		targets := resolveTargets(msg, rawMembers)
+		targetSet := make(map[string]struct{}, len(targets))
+		for _, target := range targets {
+			targetSet[target] = struct{}{}
 			receipts = append(receipts, DeliveryReceipt{
 				Handle: target,
 				Status: "suppressed_loop_guard",
 				Note:   "message persisted, but wake suppressed by loop guard",
 			})
+		}
+		for _, h := range s.allFilterWaiterHandles(rm.Name, msg.SenderHandle) {
+			if _, listed := targetSet[h]; !listed {
+				receipts = append(receipts, DeliveryReceipt{
+					Handle: h,
+					Status: "suppressed_loop_guard",
+					Note:   "message persisted, but wake suppressed by loop guard (filter=all)",
+				})
+			}
 		}
 
 	case !msg.Wake:
@@ -403,7 +484,9 @@ func (s *Service) Post(ctx context.Context, req PostRequest) (PostResponse, erro
 			break
 		}
 
+		targetSet := make(map[string]struct{}, len(targets))
 		for _, h := range targets {
+			targetSet[h] = struct{}{}
 			if _, ok := wokenSet[h]; ok {
 				receipts = append(receipts, DeliveryReceipt{Handle: h, Status: "woken"})
 				continue
@@ -456,11 +539,41 @@ func (s *Service) Post(ctx context.Context, req PostRequest) (PostResponse, erro
 				})
 			}
 		}
+
+		// Record any non-mentioned filter=all waiters that this message also woke.
+		extraWoken := make([]string, 0)
+		for h := range wokenSet {
+			if _, listed := targetSet[h]; !listed {
+				extraWoken = append(extraWoken, h)
+			}
+		}
+		slices.Sort(extraWoken)
+		for _, h := range extraWoken {
+			receipts = append(receipts, DeliveryReceipt{
+				Handle: h,
+				Status: "woken",
+				Note:   "subscribed with filter=all",
+			})
+		}
 	}
 
 	if receipts == nil {
 		receipts = []DeliveryReceipt{}
 	}
+	if len(receipts) > 0 {
+		saveCtx, cancelSave := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+		defer cancelSave()
+		if saveErr := s.store.UpdateMessageReceipts(saveCtx, rm.Name, msg.Seq, receipts); saveErr != nil {
+			s.broadcastTail(msg)
+			return PostResponse{}, saveErr
+		}
+		msg.Receipts = receipts
+	}
+	s.broadcastTail(msg)
+	if suppressed || req.ResetLoopGuard {
+		s.NotifySync(rm.Name, "room")
+	}
+
 	return PostResponse{
 		Message:          msg,
 		Receipts:         receipts,
@@ -513,6 +626,7 @@ func (s *Service) Read(ctx context.Context, req ReadRequest) (ReadResponse, erro
 			if err := s.store.AdvanceCursor(ctx, rn, handle, nextCursor, false); err != nil {
 				return ReadResponse{}, err
 			}
+			s.NotifySync(rn, "member")
 		} else {
 			if err := s.store.TouchMember(ctx, rn, handle); err != nil {
 				return ReadResponse{}, err
@@ -619,6 +733,7 @@ func (s *Service) Wait(ctx context.Context, req WaitRequest) (WaitResponse, erro
 		if err := s.store.AdvanceCursor(ctx, rn, handle, nextCursor, true); err != nil {
 			return nil, err
 		}
+		s.NotifySync(rn, "member")
 		return &WaitResponse{
 			Status:     "messages",
 			Room:       rn,
@@ -642,16 +757,21 @@ func (s *Service) Wait(ctx context.Context, req WaitRequest) (WaitResponse, erro
 		Ch:     make(chan struct{}, 1),
 	}
 	s.addWaiter(w)
+	s.NotifySync(rn, "waiter")
 	roomClosed := false
 	defer func() {
 		s.removeWaiter(w)
-		if !roomClosed {
+		if !roomClosed && ctx.Err() == nil {
 			cleanCtx, cancelClean := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 			defer cancelClean()
 			if rNow, err := s.store.GetRoom(cleanCtx, rn); err == nil && !rNow.Closed {
-				_ = s.store.TouchMember(cleanCtx, rn, handle)
+				// Only refresh lease if member has not explicitly left or disconnected while waiting.
+				if mNow, merr := s.store.GetMember(cleanCtx, rn, handle); merr == nil && mNow.LeaseExpiresAt != nil {
+					_ = s.store.TouchMember(cleanCtx, rn, handle)
+				}
 			}
 		}
+		s.NotifySync(rn, "waiter")
 	}()
 
 	// Re-check queued messages and room-close state after waiter registration to close TOCTOU windows.
@@ -753,11 +873,15 @@ func (s *Service) State(ctx context.Context, req StateRequest) (StateResponse, e
 		if err != nil {
 			return StateResponse{}, err
 		}
+		s.NotifySync(rn, "state")
 		return StateResponse{Room: rn, Entry: &entry}, nil
 	case "delete":
 		deleted, err := s.store.DeleteState(ctx, rn, req.Key)
 		if err != nil {
 			return StateResponse{}, err
+		}
+		if deleted {
+			s.NotifySync(rn, "state")
 		}
 		return StateResponse{Room: rn, Deleted: deleted}, nil
 	default:
@@ -771,6 +895,7 @@ func (s *Service) Resume(ctx context.Context, req ResumeRequest) (ResumeResponse
 	if err != nil {
 		return ResumeResponse{}, err
 	}
+	s.NotifySync(rm.Name, "room")
 	return ResumeResponse{Room: rm}, nil
 }
 
@@ -812,17 +937,26 @@ func (s *Service) StageSummon(ctx context.Context, p StageSummonParams) (SummonS
 		return SummonStaging{}, Message{}, err
 	}
 	s.broadcastTail(msg)
+	s.NotifySync(st.Room, "member")
 	return st, msg, nil
 }
 
 // RollbackSummon cleans up pre-registration and orphan handoff message if synchronous startup fails before handshake.
 func (s *Service) RollbackSummon(ctx context.Context, st SummonStaging) error {
-	return s.store.RollbackSummon(ctx, st)
+	if err := s.store.RollbackSummon(ctx, st); err != nil {
+		return err
+	}
+	s.NotifySync(st.Room, "room")
+	return nil
 }
 
 // BindMemberDriver updates driver/session binding metadata on an existing member.
 func (s *Service) BindMemberDriver(ctx context.Context, roomName, handle, drv, extSessionID, wakePolicy string, meta map[string]string) error {
-	return s.store.SetMemberDriverBinding(ctx, roomName, handle, drv, extSessionID, wakePolicy, meta)
+	if err := s.store.SetMemberDriverBinding(ctx, roomName, handle, drv, extSessionID, wakePolicy, meta); err != nil {
+		return err
+	}
+	s.NotifySync(roomName, "member")
+	return nil
 }
 
 // GetRoomAndMember fetches live room and member state for pre-wake verification.
@@ -838,12 +972,12 @@ func (s *Service) GetRoomAndMember(ctx context.Context, roomName, handle string)
 	return rm, mem, nil
 }
 
-// SubscribeTail registers a live message subscriber for CLI tail or SSE streaming.
+// SubscribeTail registers a live message/sync subscriber for CLI tail or SSE streaming.
 func (s *Service) SubscribeTail(roomName string) (*TailSub, func()) {
 	sub := &TailSub{
 		ID:   s.nextID.Add(1),
 		Room: roomName,
-		Ch:   make(chan Message, 64),
+		Ch:   make(chan StreamEvent, 64),
 	}
 	s.mu.Lock()
 	s.tailSubs[sub.ID] = sub
@@ -856,13 +990,28 @@ func (s *Service) SubscribeTail(roomName string) (*TailSub, func()) {
 	return sub, cancel
 }
 
+// NotifySync broadcasts a lightweight state-change notice to matching SSE subscribers.
+func (s *Service) NotifySync(roomName, reason string) {
+	rn := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(roomName), "#"))
+	if rn == "" {
+		return
+	}
+	notice := SyncNotice{Room: rn, Reason: reason}
+	s.broadcastEvent(StreamEvent{Room: rn, Sync: &notice})
+}
+
 func (s *Service) broadcastTail(msg Message) {
+	cp := msg
+	s.broadcastEvent(StreamEvent{Room: msg.Room, Message: &cp})
+}
+
+func (s *Service) broadcastEvent(ev StreamEvent) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	for _, sub := range s.tailSubs {
-		if sub.Room == "" || sub.Room == msg.Room {
+		if sub.Room == "" || sub.Room == ev.Room {
 			select {
-			case sub.Ch <- msg:
+			case sub.Ch <- ev:
 			default:
 			}
 		}
@@ -918,6 +1067,23 @@ func (s *Service) wakeMatchingWaiters(msg Message) map[string]struct{} {
 		}
 	}
 	return woken
+}
+
+func (s *Service) allFilterWaiterHandles(roomName, excludeSender string) []string {
+	s.mu.RLock()
+	seen := make(map[string]struct{})
+	for _, w := range s.waiters[roomName] {
+		if w.Filter == "all" && w.Handle != excludeSender {
+			seen[w.Handle] = struct{}{}
+		}
+	}
+	s.mu.RUnlock()
+	out := make([]string, 0, len(seen))
+	for h := range seen {
+		out = append(out, h)
+	}
+	slices.Sort(out)
+	return out
 }
 
 func (s *Service) notifyAllRoomWaiters(roomName string) {
