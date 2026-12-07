@@ -1,12 +1,15 @@
 package httpapi_test
 
 import (
+	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -181,5 +184,200 @@ func TestHTTPErrorStatusTaxonomyAndGracefulShutdownCancelsWait(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatalf("ListenAndServe hung waiting for active Wait request on shutdown")
+	}
+}
+
+func TestWebUIEndpointsPaginationSSESyncAndCSRF(t *testing.T) {
+	ts, _ := newTestHTTPServer(t)
+	cli := httpapi.NewClient(ts.URL)
+	ctx := t.Context()
+
+	// 1. Unbuilt UIFS fallback serves 200 on "/" and 404 on unknown static paths.
+	rootResp, err := http.Get(ts.URL + "/")
+	if err != nil {
+		t.Fatalf("GET /: %v", err)
+	}
+	_ = rootResp.Body.Close()
+	if rootResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 OK on unbuilt /, got %d", rootResp.StatusCode)
+	}
+	notFoundResp, err := http.Get(ts.URL + "/nonexistent.js")
+	if err != nil {
+		t.Fatalf("GET /nonexistent.js: %v", err)
+	}
+	_ = notFoundResp.Body.Close()
+	if notFoundResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 on /nonexistent.js, got %d", notFoundResp.StatusCode)
+	}
+
+	// 2. Cross-Origin Protection blocks browser cross-site POST (403) while allowing CLI / same-origin POST.
+	csrfReq, err := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+"/api/v1/rooms/post",
+		strings.NewReader(`{"room":"csrf-room","handle":"evil","body":"boom"}`))
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
+	csrfReq.Header.Set("Content-Type", "application/json")
+	csrfReq.Header.Set("Sec-Fetch-Site", "cross-site")
+	csrfReq.Header.Set("Origin", "https://evil.example")
+	csrfResp, err := http.DefaultClient.Do(csrfReq)
+	if err != nil {
+		t.Fatalf("cross-site POST: %v", err)
+	}
+	_ = csrfResp.Body.Close()
+	if csrfResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 Forbidden on cross-site POST, got %d", csrfResp.StatusCode)
+	}
+
+	// 3. SSE streams both `event: sync` and default message frames, while Client.Tail filters out sync events.
+	sseCtx, cancelSSE := context.WithCancel(ctx)
+	defer cancelSSE()
+
+	rawReq, _ := http.NewRequestWithContext(sseCtx, http.MethodGet, ts.URL+"/api/v1/events", nil)
+	rawSSE, err := http.DefaultClient.Do(rawReq)
+	if err != nil {
+		t.Fatalf("open SSE: %v", err)
+	}
+	defer func() { _ = rawSSE.Body.Close() }()
+
+	sawSyncCh := make(chan string, 4)
+	go func() {
+		sc := bufio.NewScanner(rawSSE.Body)
+		evType := ""
+		for sc.Scan() {
+			line := sc.Text()
+			if line == "" {
+				evType = ""
+				continue
+			}
+			if after, ok := strings.CutPrefix(line, "event:"); ok {
+				evType = strings.TrimSpace(after)
+			} else if after, ok := strings.CutPrefix(line, "data:"); ok && evType == "sync" {
+				select {
+				case sawSyncCh <- strings.TrimSpace(after):
+				default:
+				}
+			}
+		}
+	}()
+
+	var (
+		tailMu   sync.Mutex
+		tailMsgs []room.Message
+	)
+	go func() {
+		_ = cli.Tail(sseCtx, "", func(m room.Message) {
+			tailMu.Lock()
+			tailMsgs = append(tailMsgs, m)
+			tailMu.Unlock()
+		})
+	}()
+	time.Sleep(30 * time.Millisecond)
+
+	// Join with MaxHops=2, update state (triggers event: sync), and post 4 waking messages (trips LoopGuardPaused).
+	if _, err := cli.Join(ctx, room.JoinRequest{Room: "pag-room", Handle: "a", MaxHops: 2}); err != nil {
+		t.Fatalf("Join: %v", err)
+	}
+	if _, err := cli.State(ctx, room.StateRequest{Room: "pag-room", Handle: "a", Action: "set", Key: "plan", Value: "v1"}); err != nil {
+		t.Fatalf("State set: %v", err)
+	}
+	for _, body := range []string{"m1", "m2", "m3", "m4"} {
+		if _, err := cli.Post(ctx, room.PostRequest{Room: "pag-room", Handle: "a", Body: "@b " + body}); err != nil {
+			t.Fatalf("Post %s: %v", body, err)
+		}
+	}
+
+	select {
+	case syncPayload := <-sawSyncCh:
+		if !strings.Contains(syncPayload, `"room":"pag-room"`) {
+			t.Fatalf("unexpected sync payload: %s", syncPayload)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("expected event: sync on SSE stream")
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		tailMu.Lock()
+		n := len(tailMsgs)
+		tailMu.Unlock()
+		if n >= 4 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	cancelSSE()
+
+	tailMu.Lock()
+	gotTail := append([]room.Message(nil), tailMsgs...)
+	tailMu.Unlock()
+	if len(gotTail) != 4 || gotTail[0].Seq != 1 || gotTail[3].Seq != 4 {
+		t.Fatalf("expected Client.Tail to receive exactly 4 messages (ignoring sync frames), got %+v", gotTail)
+	}
+	if len(gotTail[0].Receipts) != 1 || gotTail[0].Receipts[0].Handle != "b" || gotTail[0].Receipts[0].Status != "not_in_room" {
+		t.Fatalf("expected SSE message #1 to include persisted receipt, got %+v", gotTail[0].Receipts)
+	}
+	if len(gotTail[3].Receipts) != 1 || gotTail[3].Receipts[0].Status != "suppressed_loop_guard" {
+		t.Fatalf("expected SSE message #4 to include suppressed_loop_guard receipt, got %+v", gotTail[3].Receipts)
+	}
+
+	// Leave after seq 4 so GET detail returns paginated exit events cleanly.
+	if _, err := cli.Leave(ctx, room.LeaveRequest{Room: "pag-room", Handle: "a"}); err != nil {
+		t.Fatalf("Leave: %v", err)
+	}
+
+	// 4. Verify Summary.LoopGuardPaused, GET /api/v1/rooms/{room}?limit=2&before_seq=..., active_wakes, events, and /api/v1/messages.
+	roomsResp, err := http.Get(ts.URL + "/api/v1/rooms")
+	if err != nil {
+		t.Fatalf("GET /api/v1/rooms: %v", err)
+	}
+	var listOut room.ListResponse
+	_ = json.NewDecoder(roomsResp.Body).Decode(&listOut)
+	_ = roomsResp.Body.Close()
+	if len(listOut.Rooms) != 1 || !listOut.Rooms[0].LoopGuardPaused {
+		t.Fatalf("expected loop_guard_paused=true in room summary, got %+v", listOut.Rooms)
+	}
+
+	page1Resp, err := http.Get(ts.URL + "/api/v1/rooms/pag-room?limit=2")
+	if err != nil {
+		t.Fatalf("GET detail page 1: %v", err)
+	}
+	var view1 httpapi.RoomDetailView
+	_ = json.NewDecoder(page1Resp.Body).Decode(&view1)
+	_ = page1Resp.Body.Close()
+	if !view1.HasMoreHistory || len(view1.RecentMessages) != 2 || view1.RecentMessages[0].Seq != 3 || view1.RecentMessages[1].Seq != 4 || view1.ActiveWakes == nil {
+		t.Fatalf("unexpected page 1 detail view: %+v", view1)
+	}
+	if len(view1.Events) != 1 || view1.Events[0].Handle != "a" || view1.Events[0].Kind != "left" || view1.Events[0].AfterSeq != 4 {
+		t.Fatalf("expected leave event in page 1 detail view, got %+v", view1.Events)
+	}
+
+	page2Resp, err := http.Get(ts.URL + "/api/v1/rooms/pag-room?limit=2&before_seq=3")
+	if err != nil {
+		t.Fatalf("GET detail page 2: %v", err)
+	}
+	var view2 httpapi.RoomDetailView
+	_ = json.NewDecoder(page2Resp.Body).Decode(&view2)
+	_ = page2Resp.Body.Close()
+	if view2.HasMoreHistory || len(view2.RecentMessages) != 2 || view2.RecentMessages[0].Seq != 1 || view2.RecentMessages[1].Seq != 2 {
+		t.Fatalf("unexpected page 2 detail view: %+v", view2)
+	}
+	if len(view2.Events) != 0 {
+		t.Fatalf("expected page 2 (before_seq=3) to exclude seq=4 leave event, got %+v", view2.Events)
+	}
+
+	feedResp, err := http.Get(ts.URL + "/api/v1/messages?limit=3")
+	if err != nil {
+		t.Fatalf("GET /api/v1/messages: %v", err)
+	}
+	var feed room.FeedResponse
+	_ = json.NewDecoder(feedResp.Body).Decode(&feed)
+	_ = feedResp.Body.Close()
+	if len(feed.Messages) != 3 || feed.Messages[0].Seq != 2 || feed.Messages[2].Seq != 4 || len(feed.Messages[2].Receipts) != 1 {
+		t.Fatalf("unexpected global recent feed: %+v", feed)
+	}
+
+	zeroSeq := int64(0)
+	if _, err := cli.Detail(ctx, room.DetailRequest{Room: "pag-room", BeforeSeq: &zeroSeq}); err == nil {
+		t.Fatalf("expected error for non-positive before_seq in POST /api/v1/rooms/detail")
 	}
 }

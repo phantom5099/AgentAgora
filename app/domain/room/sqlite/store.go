@@ -104,6 +104,8 @@ CREATE TABLE IF NOT EXISTS members (
 	last_posted_seq INTEGER NOT NULL DEFAULT 0,
 	last_seen_at TEXT NOT NULL,
 	lease_expires_at TEXT NOT NULL,
+	left_at TEXT NOT NULL DEFAULT '',
+	leave_reason TEXT NOT NULL DEFAULT '',
 	PRIMARY KEY (room, handle),
 	FOREIGN KEY (room) REFERENCES rooms(name) ON DELETE CASCADE
 );
@@ -118,11 +120,25 @@ CREATE TABLE IF NOT EXISTS messages (
 	body TEXT NOT NULL,
 	mentions_json TEXT NOT NULL DEFAULT '[]',
 	refs_json TEXT NOT NULL DEFAULT '[]',
+	receipts_json TEXT NOT NULL DEFAULT '[]',
 	wake INTEGER NOT NULL DEFAULT 1,
 	created_at TEXT NOT NULL,
 	PRIMARY KEY (room, seq),
 	FOREIGN KEY (room) REFERENCES rooms(name) ON DELETE CASCADE
 );
+
+CREATE TABLE IF NOT EXISTS member_events (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	room TEXT NOT NULL,
+	handle TEXT NOT NULL DEFAULT '',
+	harness TEXT NOT NULL DEFAULT '',
+	kind TEXT NOT NULL,
+	after_seq INTEGER NOT NULL DEFAULT 0,
+	created_at TEXT NOT NULL,
+	FOREIGN KEY (room) REFERENCES rooms(name) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_member_events_room ON member_events(room, id);
 
 CREATE TABLE IF NOT EXISTS room_state (
 	room TEXT NOT NULL,
@@ -137,6 +153,58 @@ CREATE TABLE IF NOT EXISTS room_state (
 `
 	if _, err := s.db.Exec(schema); err != nil {
 		return fmt.Errorf("migrate schema: %w", err)
+	}
+	// Backfill newly introduced columns on pre-existing local SQLite databases.
+	migrations := []struct {
+		table, column, def string
+	}{
+		{"members", "left_at", "TEXT NOT NULL DEFAULT ''"},
+		{"members", "leave_reason", "TEXT NOT NULL DEFAULT ''"},
+		{"messages", "receipts_json", "TEXT NOT NULL DEFAULT '[]'"},
+	}
+	for _, m := range migrations {
+		if err := s.ensureColumn(m.table, m.column, m.def); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Store) ensureColumn(table, column, definition string) error {
+	rows, err := s.db.Query(fmt.Sprintf("PRAGMA table_info(%s)", table))
+	if err != nil {
+		return fmt.Errorf("inspect table %s: %w", table, err)
+	}
+	found := false
+	for rows.Next() {
+		var (
+			cid       int
+			name      string
+			colType   string
+			notNull   int
+			dfltValue sql.NullString
+			pk        int
+		)
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &dfltValue, &pk); err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("scan table_info(%s): %w", table, err)
+		}
+		if name == column {
+			found = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return fmt.Errorf("iterate table_info(%s): %w", table, err)
+	}
+	if err := rows.Close(); err != nil {
+		return fmt.Errorf("close table_info(%s): %w", table, err)
+	}
+	if found {
+		return nil
+	}
+	if _, err := s.db.Exec(fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s %s", table, column, definition)); err != nil {
+		return fmt.Errorf("add column %s.%s: %w", table, column, err)
 	}
 	return nil
 }
@@ -263,34 +331,91 @@ func (s *Store) ListRooms(ctx context.Context) ([]room.Room, error) {
 	return rooms, rows.Err()
 }
 
-// CloseRoom marks a room closed and clears all active member leases in the room.
+// CloseRoom marks a room closed, clears all active member leases, and records a close event.
 func (s *Store) CloseRoom(ctx context.Context, roomName string) (room.Room, error) {
 	rn, err := room.NormalizeRoom(roomName)
 	if err != nil {
 		return room.Room{}, err
 	}
-	if _, err := s.GetRoom(ctx, rn); err != nil {
-		return room.Room{}, err
-	}
-
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return room.Room{}, err
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	now := fmtTime(time.Now().UTC())
+	var (
+		curSeq        int64
+		alreadyClosed int
+	)
+	if err := tx.QueryRowContext(ctx, `SELECT seq, closed FROM rooms WHERE name = ?`, rn).Scan(&curSeq, &alreadyClosed); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return room.Room{}, room.ErrRoomNotFound
+		}
+		return room.Room{}, err
+	}
+
+	type leasedMember struct {
+		handle   string
+		leaseExp string
+	}
+	rows, err := tx.QueryContext(ctx, `
+		SELECT handle, lease_expires_at FROM members WHERE room = ? AND lease_expires_at != ''
+	`, rn)
+	if err != nil {
+		return room.Room{}, err
+	}
+	var leased []leasedMember
+	for rows.Next() {
+		var lm leasedMember
+		if err := rows.Scan(&lm.handle, &lm.leaseExp); err != nil {
+			_ = rows.Close()
+			return room.Room{}, err
+		}
+		leased = append(leased, lm)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return room.Room{}, err
+	}
+	if err := rows.Close(); err != nil {
+		return room.Room{}, err
+	}
+
+	now := time.Now().UTC()
+	nowStr := fmtTime(now)
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE rooms
 		SET closed = 1, consecutive_wakes = 0, updated_at = ?
 		WHERE name = ?
-	`, now, rn); err != nil {
+	`, nowStr, rn); err != nil {
 		return room.Room{}, err
 	}
-	if _, err := tx.ExecContext(ctx, `
-		UPDATE members SET lease_expires_at = '', last_seen_at = ? WHERE room = ?
-	`, now, rn); err != nil {
-		return room.Room{}, err
+	for _, lm := range leased {
+		exp := parseTime(lm.leaseExp)
+		if !exp.IsZero() && !exp.After(now) {
+			// Preserve the actual earlier lease expiry time instead of rewriting history to close time.
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE members SET lease_expires_at = '', left_at = ?, leave_reason = 'expired'
+				WHERE room = ? AND handle = ?
+			`, lm.leaseExp, rn, lm.handle); err != nil {
+				return room.Room{}, err
+			}
+			continue
+		}
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE members SET lease_expires_at = '', last_seen_at = ?, left_at = ?, leave_reason = 'room_closed'
+			WHERE room = ? AND handle = ?
+		`, nowStr, nowStr, rn, lm.handle); err != nil {
+			return room.Room{}, err
+		}
+	}
+	if alreadyClosed == 0 {
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO member_events (room, handle, harness, kind, after_seq, created_at)
+			VALUES (?, '', '', 'room_closed', ?, ?)
+		`, rn, curSeq, nowStr); err != nil {
+			return room.Room{}, err
+		}
 	}
 
 	if err := tx.Commit(); err != nil {

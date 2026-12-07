@@ -161,6 +161,7 @@ func (s *Server) routes() http.Handler {
 	// Read-only REST GET endpoints (ready for browser/Web UI Room Inspector)
 	mux.HandleFunc("GET /api/v1/rooms", s.handleGetRooms)
 	mux.HandleFunc("GET /api/v1/rooms/{room}", s.handleGetRoomDetail)
+	mux.HandleFunc("GET /api/v1/messages", s.handleGetRecentMessages)
 	mux.HandleFunc("GET /api/v1/events", s.handleEvents)
 
 	// RPC-style JSON endpoints consumed by CLI and MCP loopback Client
@@ -179,8 +180,13 @@ func (s *Server) routes() http.Handler {
 
 	if s.opts.UIFS != nil {
 		mux.Handle("/", http.FileServerFS(s.opts.UIFS))
+	} else {
+		mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+			_, _ = io.WriteString(w, "AgentAgora 守护进程运行中（Web 前端尚未构建至 web/dist）。\n")
+		})
 	}
-	return mux
+	return http.NewCrossOriginProtection().Handler(mux)
 }
 
 type apiError struct {
@@ -338,17 +344,56 @@ func (s *Server) handleGetRooms(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, resp)
 }
 
+// RoomDetailView enriches room.DetailResponse with live in-memory L3 wake status at the HTTP edge.
+type RoomDetailView struct {
+	room.DetailResponse
+	ActiveWakes []harness.ActiveWake `json:"active_wakes"`
+}
+
 func (s *Server) handleGetRoomDetail(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	limit := 50
+	if raw := strings.TrimSpace(q.Get("limit")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+			limit = n
+		}
+	}
+	var beforePtr *int64
+	if rawBefore := strings.TrimSpace(q.Get("before_seq")); rawBefore != "" {
+		n, err := strconv.ParseInt(rawBefore, 10, 64)
+		if err != nil || n <= 0 {
+			writeErr(w, fmt.Errorf("%w: invalid before_seq %q", room.ErrInvalidArgument, rawBefore))
+			return
+		}
+		beforePtr = &n
+	}
+	resp, err := s.rooms.Detail(r.Context(), room.DetailRequest{
+		Room:         r.PathValue("room"),
+		BeforeSeq:    beforePtr,
+		HistoryLimit: limit,
+	})
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	activeWakes := []harness.ActiveWake{}
+	if s.harnesses != nil {
+		activeWakes = s.harnesses.ActiveWakes(resp.Room.Name)
+	}
+	writeJSON(w, http.StatusOK, RoomDetailView{
+		DetailResponse: resp,
+		ActiveWakes:    activeWakes,
+	})
+}
+
+func (s *Server) handleGetRecentMessages(w http.ResponseWriter, r *http.Request) {
 	limit := 50
 	if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
 		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
 			limit = n
 		}
 	}
-	resp, err := s.rooms.Detail(r.Context(), room.DetailRequest{
-		Room:         r.PathValue("room"),
-		HistoryLimit: limit,
-	})
+	resp, err := s.rooms.RecentFeed(r.Context(), limit)
 	if err != nil {
 		writeErr(w, err)
 		return
@@ -385,13 +430,22 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 
 	for {
 		select {
-		case msg := <-sub.Ch:
-			raw, err := json.Marshal(msg)
-			if err != nil {
-				continue
+		case ev := <-sub.Ch:
+			if ev.Message != nil {
+				raw, err := json.Marshal(ev.Message)
+				if err != nil {
+					continue
+				}
+				_, _ = fmt.Fprintf(w, "data: %s\n\n", raw)
+				flusher.Flush()
+			} else if ev.Sync != nil {
+				raw, err := json.Marshal(ev.Sync)
+				if err != nil {
+					continue
+				}
+				_, _ = fmt.Fprintf(w, "event: sync\ndata: %s\n\n", raw)
+				flusher.Flush()
 			}
-			_, _ = fmt.Fprintf(w, "data: %s\n\n", raw)
-			flusher.Flush()
 		case <-keepalive.C:
 			_, _ = fmt.Fprint(w, ": ping\n\n")
 			flusher.Flush()

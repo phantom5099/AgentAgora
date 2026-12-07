@@ -17,6 +17,7 @@ import (
 	"github.com/phantom5099/AgentAgora/app/edge/httpapi"
 	"github.com/phantom5099/AgentAgora/app/edge/mcp"
 	"github.com/phantom5099/AgentAgora/app/platform/paths"
+	"github.com/phantom5099/AgentAgora/web"
 )
 
 func main() {
@@ -86,6 +87,7 @@ func (b *roomHarnessBridge) StageSummon(ctx context.Context, in harness.StageInp
 		DriverMeta:        in.DriverMeta,
 		CWD:               in.CWD,
 		HandoffBody:       in.HandoffBody,
+		ReceiptStatus:     in.ReceiptStatus,
 	})
 	return st, msg.Seq, err
 }
@@ -175,6 +177,9 @@ func runServe(ctx context.Context, args []string) error {
 	bridge := &roomHarnessBridge{rooms: roomSvc}
 	harnessSvc := harness.NewService(ctx, harness.NewRegistry(dataDir), bridge)
 	defer harnessSvc.Close()
+	harnessSvc.SetOnWakeChange(func(rn string) {
+		roomSvc.NotifySync(rn, "waker")
+	})
 	bridge.harnesses = harnessSvc
 	roomSvc.SetWakeDispatcher(bridge)
 
@@ -184,6 +189,7 @@ func runServe(ctx context.Context, args []string) error {
 		Host:       *hostFlag,
 		Port:       *portFlag,
 		MCPHandler: mcpInst.HTTPHandler(),
+		UIFS:       web.DistFS(),
 	})
 	return srv.ListenAndServe(ctx)
 }

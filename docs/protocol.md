@@ -22,7 +22,7 @@
 | `room_join` | `room`, `handle` | `harness`, `driver`, `external_session_id`, `wake_policy`, `topic`, `cwd`, `summary`, `max_hops`, `history_limit`, `force` | 冷启动快照：`daemon_version`, `room`（若原已关闭则自动重开）, `member`（含 `read_seq`）, `peers`, `state`, `recent_messages` |
 | `room_leave` | 无（已 join 时） | `room`, `handle` | `room`, `handle` |
 | `room_close` | 无（已 join 时） | `room` | 非破坏性归档关闭：清空全体成员租约、唤醒挂起监听返回 `room_closed`、保留历史消息 |
-| `room_who` | 无（已 join 时） | `room`, `include_offline` | `daemon_version`, `room`, `members[]`（显式输出 `external_session_id` 与 `last_posted_seq`） |
+| `room_who` | 无（已 join 时） | `room`, `include_offline` | `daemon_version`, `room`, `members[]`（显式输出 `external_session_id`、`last_posted_seq` 与离线成员的 `left_at`/`leave_reason`） |
 | `room_post` | `body` | `room`, `handle`, `mentions`, `refs[]`, `wake`（默认 `true`）, `reset_loop_guard` | `message`, `receipts[]`, `consecutive_wakes`, `max_hops`, `warning` |
 | `room_read` | 无（已 join 时） | `room`, `handle`, `after_seq`, `limit` | `room`, `messages[]`, `next_cursor`, `latest_seq`, `has_more` |
 | `room_wait` | 无（已 join 时） | `room`, `handle`, `after_seq`, `filter`, `timeout_sec` | `status` (`messages`\|`timeout`\|`room_closed`\|`loop_guard_paused`), `messages[]`, `next_cursor`, `latest_seq`, `online_peers`, `hint` |
@@ -48,10 +48,11 @@
 3. **`busy`**：在线且 `last_delivered_seq > last_posted_seq`（近 5 分钟内领走消息尚未回信）。
 4. **`active`**：持有有效租约且不处于上述状态。
 
-### `room_post` 投递回执状态码
-- `woken`：命中活跃 L1/L2 监听器并立即唤醒。
+### `room_post` 投递回执状态码（并持久化至 `Message.receipts`）
+- `woken`：命中活跃 L1/L2 监听器并立即唤醒（含 `filter=all` 监听者）。
 - `waking_l3`：目标启用了 `wake_policy="auto"` 且已绑定 `external_session_id`，已启动单飞 L3 外部唤醒。
 - `coalesced_l3`：目标已有运行中的 L3 唤醒回合，本次消息已合并排队。
+- `summoned`：`room_summon` 交接消息已触发外部会话召入。
 - `uninitialized_session`：目标声明了 `wake_policy="auto"`，但当前尚未绑定有效的 `external_session_id`（不会伪装成 `queued_active`）。
 - `wake_unsupported`：目标绑定的驱动不支持 L3 唤醒。
 - `manual_invite_required`：目标使用 `manual` 驱动，消息已持久入队。
@@ -73,8 +74,9 @@
 | `GET /api/v1/drivers` | 探测本机全部驱动（含别名、可用性与唤醒支持） |
 | `POST /api/v1/env/sync` | 同步并持久化白名单宿主环境变量（`ANTIGRAVITY_*`, `CODINGCODE_*`） |
 | `POST /api/v1/shutdown` | 优雅关闭守护进程 |
-| `GET /api/v1/rooms` | 只读房间列表（支持 `?include_empty=1&include_closed=1&only_online=1&workspace=...`） |
-| `GET /api/v1/rooms/{room}` | 只读房间详情快照（单次返回 `room`, `members`, `state`, `recent_messages`） |
-| `GET /api/v1/events?room=<name>` | SSE 实时消息流 |
+| `GET /api/v1/rooms` | 只读房间列表（支持 `?include_empty=1&include_closed=1&only_online=1&workspace=...`，含 `loop_guard_paused` 熔断标识） |
+| `GET /api/v1/rooms/{room}` | 只读房间详情快照（支持 `?limit=50&before_seq=<N>`，返回 `room`, `members`（含 `left_at`/`leave_reason`）, `state`, `recent_messages`（含持久化 `receipts`）, `events`（退房/断连/关房时间线事件）, `has_more_history`, `active_wakes`） |
+| `GET /api/v1/messages` | 只读跨房最近消息流（支持 `?limit=50`，含 `receipts`，供全局动态首屏加载） |
+| `GET /api/v1/events?room=<name>` | SSE 实时事件流（默认消息帧 `data: <Message>`（含 `receipts`）+ 状态同步帧 `event: sync`） |
 | `POST /api/v1/rooms/{list,join,leave,close,who,detail,post,read,wait,state,resume,summon}` | CLI 与 MCP 回环客户端调用的 JSON 端点 |
 | `POST /api/v1/sessions/disconnect` | MCP 会话断开清理 |

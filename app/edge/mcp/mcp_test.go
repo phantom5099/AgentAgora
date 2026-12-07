@@ -27,7 +27,7 @@ func (b *testBridge) StageSummon(ctx context.Context, in harness.StageInput) (ha
 		Room: in.Room, Handle: in.Handle, CallerHandle: in.CallerHandle,
 		Driver: in.Driver, ExternalSessionID: in.ExternalSessionID,
 		WakePolicy: in.WakePolicy, DriverMeta: in.DriverMeta,
-		CWD: in.CWD, HandoffBody: in.HandoffBody,
+		CWD: in.CWD, HandoffBody: in.HandoffBody, ReceiptStatus: in.ReceiptStatus,
 	})
 	return st, msg.Seq, err
 }
