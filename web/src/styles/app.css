@@ -223,6 +223,7 @@ a:hover {
   flex-direction: column;
   gap: 2px;
   width: 100%;
+  flex-shrink: 0;
   text-align: left;
   padding: 8px 10px;
   border-radius: 7px;
@@ -310,6 +311,7 @@ a:hover {
   align-items: center;
   justify-content: space-between;
   width: 100%;
+  flex-shrink: 0;
   padding: 8px 10px;
   margin-top: 8px;
   border-radius: 7px;
@@ -578,6 +580,7 @@ a:hover {
 .stream-inner {
   width: 100%;
   max-width: 780px;
+  flex-shrink: 0;
   display: flex;
   flex-direction: column;
   gap: 22px;
@@ -1203,6 +1206,7 @@ a:hover {
 /* ── Right On-Demand Drawers (Detail / Drivers) ── */
 .drawer {
   width: 356px;
+  min-height: 0;
   flex-shrink: 0;
   background: var(--bg-sidebar);
   border-left: 1px solid var(--border-hairline);
@@ -1288,6 +1292,7 @@ a:hover {
 
 /* Topology Card */
 .topo-card {
+  flex-shrink: 0;
   background: var(--bg-card);
   border-radius: 9px;
   box-shadow: var(--shadow-card);
@@ -1315,6 +1320,7 @@ a:hover {
 
 /* Member Accordion List */
 .card-list {
+  flex-shrink: 0;
   background: var(--bg-card);
   border-radius: 9px;
   box-shadow: var(--shadow-card);
@@ -1390,6 +1396,7 @@ a:hover {
 
 /* Blackboard Accordion Cards */
 .acc-item {
+  flex-shrink: 0;
   background: var(--bg-card);
   border-radius: 9px;
   box-shadow: var(--shadow-card);
@@ -1484,6 +1491,7 @@ a:hover {
 }
 
 .json-block {
+  flex-shrink: 0;
   background: var(--bg-subtle);
   border-radius: 7px;
   padding: 10px 12px;
@@ -1534,6 +1542,7 @@ a:hover {
   padding: 18px 36px 28px;
   display: flex;
   justify-content: center;
+  align-items: flex-start;
 }
 
 .feed-inner {
@@ -1611,6 +1620,7 @@ a:hover {
 }
 
 .drv-row {
+  flex-shrink: 0;
   border-radius: 8px;
   display: flex;
   flex-direction: column;
