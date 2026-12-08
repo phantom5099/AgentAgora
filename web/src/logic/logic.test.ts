@@ -573,4 +573,19 @@ describe('wake receipt projection and room exit timeline interleaving', () => {
     expect(isPendingSummon(exitedUnposted)).toBe(false);
     expect(memberStatusView(exitedUnposted).kind).toBe('offline');
   });
+
+  it('applies optional messageFilter inside buildRoomTimeline in chronological order without unrelated events', () => {
+    const msgs = [
+      makeMessage(3, { sender_handle: 'alice', mentions: ['bob'] }),
+      makeMessage(1, { sender_handle: 'alice', mentions: ['bob'] }),
+      makeMessage(2, { sender_handle: 'carol', mentions: ['alice'] }),
+    ];
+    const events: MemberEvent[] = [
+      { id: 1, room: 'dev', handle: 'carol', kind: 'left', after_seq: 2, created_at: '2026-12-07T00:05:00Z' },
+    ];
+    const items = buildRoomTimeline(msgs, events, [], false, (m) =>
+      messageMatchesEdge(m, { from: 'alice', to: 'bob' }),
+    );
+    expect(items.map((it) => it.key)).toEqual(['msg-1', 'msg-3']);
+  });
 });

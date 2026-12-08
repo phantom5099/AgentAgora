@@ -222,11 +222,13 @@ export function MessageStream({
     }
   };
 
-  const timelineItems: TimelineItem[] = edgeFilter
-    ? messages
-        .filter((m) => messageMatchesEdge(m, edgeFilter))
-        .map((m) => ({ kind: 'message' as const, key: `msg-${m.seq}`, message: m }))
-    : buildRoomTimeline(messages, events, members, hasMoreHistory);
+  const timelineItems: TimelineItem[] = buildRoomTimeline(
+    messages,
+    events,
+    members,
+    hasMoreHistory,
+    edgeFilter ? (m) => messageMatchesEdge(m, edgeFilter) : undefined,
+  );
 
   const avatarMembers = members
     .filter((m) => m.presence !== 'offline')

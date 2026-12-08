@@ -22,6 +22,8 @@ const FORBIDDEN_DIRS = new Set([
 
 // Shared stateless UI primitive modules inside components/ that sibling views may import.
 const SHARED_COMPONENT_LEAVES = new Set(['Icons', 'MessageParts']);
+// Public narrow exit gate for src/api/: outside callers must go through api/client or api/types (never api/parse).
+const ALLOWED_API_EXPORTS = new Set(['api/client', 'api/types']);
 
 function walkSourceFiles(dir: string): string[] {
   const out: string[] = [];
@@ -100,6 +102,12 @@ describe('TypeScript frontend architecture & anti-patch AST guard', () => {
 
         if (targetLayer === 'main' && fromLayer !== 'main') {
           violations.push(`${rel}:${line}: ${fromLayer}/ must not import main (${spec})`);
+        }
+        const targetNoExt = targetRel.replace(/\.(tsx|ts)$/, '');
+        if (targetLayer === 'api' && fromLayer !== 'api' && !ALLOWED_API_EXPORTS.has(targetNoExt)) {
+          violations.push(
+            `${rel}:${line}: ${fromLayer}/ must only import api/client or api/types (${spec})`,
+          );
         }
         if (fromLayer === 'api' && (targetLayer === 'logic' || targetLayer === 'components')) {
           violations.push(`${rel}:${line}: api/ must not import ${targetLayer}/ (${spec})`);

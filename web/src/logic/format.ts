@@ -520,8 +520,14 @@ export function buildRoomTimeline(
   events: readonly MemberEvent[],
   members: readonly Member[],
   hasMoreHistory: boolean,
+  messageFilter?: (msg: Message) => boolean,
 ): TimelineItem[] {
   const sortedMsgs = [...messages].sort((a, b) => a.seq - b.seq);
+  if (messageFilter) {
+    return sortedMsgs
+      .filter(messageFilter)
+      .map((message): TimelineItem => ({ kind: 'message', key: `msg-${message.seq}`, message }));
+  }
   const oldestMsg = sortedMsgs[0];
   const minSeq = oldestMsg?.seq ?? 0;
   const minMsgMs = oldestMsg ? Date.parse(oldestMsg.created_at) || 0 : 0;

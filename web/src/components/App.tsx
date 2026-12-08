@@ -487,6 +487,7 @@ export function App() {
     } finally {
       mutationAbortsRef.current.delete(ac);
     }
+    if (ac.signal.aborted) return;
     await refreshAfterMutation(targetRoom);
   };
 

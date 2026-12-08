@@ -317,9 +317,13 @@ export function parseMessageFrame(raw: unknown): Message | null {
       if (parsed) refs.push(parsed);
     }
   }
+  const rawReceipts = raw['receipts'];
+  if (rawReceipts !== undefined && rawReceipts !== null && !Array.isArray(rawReceipts)) {
+    return null;
+  }
   const receipts: DeliveryReceipt[] = [];
-  if (Array.isArray(raw['receipts'])) {
-    for (const item of raw['receipts']) {
+  if (Array.isArray(rawReceipts)) {
+    for (const item of rawReceipts) {
       const parsed = parseReceipt(item);
       if (parsed) receipts.push(parsed);
     }
@@ -439,44 +443,37 @@ export function parseListRoomsResponse(raw: unknown): ListRoomsResponse {
   };
 }
 
+function parseOptionalArray<T>(
+  raw: unknown,
+  label: string,
+  parseItem: (item: unknown) => T | null,
+): T[] {
+  if (raw === undefined || raw === null) return [];
+  if (!Array.isArray(raw)) fail(label);
+  const out: T[] = [];
+  for (const item of raw) {
+    const parsed = parseItem(item);
+    if (parsed !== null) out.push(parsed);
+  }
+  return out;
+}
+
 export function parseRoomDetailResponse(raw: unknown): RoomDetailResponse {
   if (!isRecord(raw)) fail('room detail');
   const room = parseRoom(raw['room']);
-  const members: Member[] = [];
-  if (Array.isArray(raw['members'])) {
-    for (const item of raw['members']) {
-      const parsed = parseMember(item);
-      if (parsed) members.push(parsed);
-    }
-  }
-  const state: StateEntry[] = [];
-  if (Array.isArray(raw['state'])) {
-    for (const item of raw['state']) {
-      const parsed = parseStateEntry(item);
-      if (parsed) state.push(parsed);
-    }
-  }
-  const recentMessages: Message[] = [];
-  if (Array.isArray(raw['recent_messages'])) {
-    for (const item of raw['recent_messages']) {
-      const parsed = parseMessageFrame(item);
-      if (parsed) recentMessages.push(parsed);
-    }
-  }
-  const events: MemberEvent[] = [];
-  if (Array.isArray(raw['events'])) {
-    for (const item of raw['events']) {
-      const parsed = parseMemberEvent(item);
-      if (parsed) events.push(parsed);
-    }
-  }
-  const activeWakes: ActiveWake[] = [];
-  if (Array.isArray(raw['active_wakes'])) {
-    for (const item of raw['active_wakes']) {
-      const parsed = parseActiveWake(item);
-      if (parsed) activeWakes.push(parsed);
-    }
-  }
+  const members = parseOptionalArray(raw['members'], 'room detail members', parseMember);
+  const state = parseOptionalArray(raw['state'], 'room detail state', parseStateEntry);
+  const recentMessages = parseOptionalArray(
+    raw['recent_messages'],
+    'room detail recent_messages',
+    parseMessageFrame,
+  );
+  const events = parseOptionalArray(raw['events'], 'room detail events', parseMemberEvent);
+  const activeWakes = parseOptionalArray(
+    raw['active_wakes'],
+    'room detail active_wakes',
+    parseActiveWake,
+  );
   const daemonVersion = asString(raw['daemon_version']);
   return {
     ...(daemonVersion !== undefined ? { daemon_version: daemonVersion } : {}),
@@ -534,13 +531,7 @@ export function parsePostMessageResponse(raw: unknown): PostMessageResponse {
   if (!message || wakes === undefined || maxHops === undefined) {
     fail('post message fields');
   }
-  const receipts: DeliveryReceipt[] = [];
-  if (Array.isArray(raw['receipts'])) {
-    for (const item of raw['receipts']) {
-      const parsed = parseReceipt(item);
-      if (parsed) receipts.push(parsed);
-    }
-  }
+  const receipts = parseOptionalArray(raw['receipts'], 'post message receipts', parseReceipt);
   const warning = asString(raw['warning']);
   return {
     message,

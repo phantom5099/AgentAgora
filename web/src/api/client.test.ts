@@ -4,6 +4,7 @@ import {
   parseListDriversResponse,
   parseListRoomsResponse,
   parseMessageFrame,
+  parsePostMessageResponse,
   parseRecentMessagesResponse,
   parseRoomDetailResponse,
   parseSyncEventFrame,
@@ -79,11 +80,54 @@ describe('API boundary parsers (Parse, dont validate)', () => {
 
   it('rejects malformed HTTP room detail and list envelopes at the boundary', () => {
     expect(() => parseRoomDetailResponse({ room: { name: 'dev' } })).toThrow();
+    expect(() =>
+      parseRoomDetailResponse({
+        room: {
+          name: 'dev',
+          seq: 1,
+          max_hops: 20,
+          consecutive_wakes: 0,
+          closed: false,
+          updated_at: '2026-12-07T00:00:00Z',
+        },
+        members: 'bad',
+      }),
+    ).toThrow();
     expect(() => parseListRoomsResponse({ ok: true })).toThrow();
     expect(() => parseListRoomsResponse({ rooms: 'bad' })).toThrow();
     expect(() => parseRecentMessagesResponse({ ok: true })).toThrow();
     expect(() => parseListDriversResponse({ drivers: {} })).toThrow();
     expect(parseListRoomsResponse({ rooms: null }).rooms).toEqual([]);
+
+    // Non-throwing SSE frame parser must drop malformed receipts cleanly without throwing.
+    expect(
+      parseMessageFrame({
+        seq: 5,
+        room: 'dev',
+        sender_handle: 'alice',
+        body: 'hi',
+        wake: false,
+        created_at: '2026-12-07T00:00:00Z',
+        receipts: 'bad',
+      }),
+    ).toBeNull();
+
+    // HTTP POST response parser must still reject malformed top-level receipts strictly.
+    expect(() =>
+      parsePostMessageResponse({
+        message: {
+          seq: 5,
+          room: 'dev',
+          sender_handle: 'alice',
+          body: 'hi',
+          wake: false,
+          created_at: '2026-12-07T00:00:00Z',
+        },
+        receipts: 'bad',
+        consecutive_wakes: 0,
+        max_hops: 20,
+      }),
+    ).toThrow();
   });
 });
 
