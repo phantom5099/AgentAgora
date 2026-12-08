@@ -29,8 +29,10 @@ const maxClientResponseBytes = 16 << 20
 
 // RemoteError 保留本地守护进程返回的 HTTP 状态码与结构化错误文案。
 type RemoteError struct {
-	StatusCode int    // 守护进程返回的 HTTP 状态码
-	Message    string // 服务端解析出的错误消息正文
+	// StatusCode 为守护进程返回的 HTTP 状态码。
+	StatusCode int
+	// Message 为服务端解析出的错误消息正文。
+	Message string
 }
 
 // Error 实现 error 接口，返回守护进程的结构化错误描述。
@@ -38,12 +40,18 @@ func (e *RemoteError) Error() string { return e.Message }
 
 // Client 负责与本地回环 AgentAgora 守护进程通信，并支持在守护重启后按需自动重连自愈。
 type Client struct {
-	mu           sync.RWMutex                              // 保护 baseURL 与 autoHeal 回调的并发读写
-	baseURL      string                                    // 当前连接的守护进程回环基础地址（无末尾斜杠）
-	autoHeal     func(ctx context.Context) (string, error) // 拨号失败时触发的守护进程重发现/自启恢复钩子
-	httpClient   *http.Client                              // 常规短时 JSON API 请求客户端（15s 超时）
-	summonClient *http.Client                              // 跨宿主召入长时请求客户端（60s 超时）
-	waitClient   *http.Client                              // 长轮询 room_wait 与 SSE 尾随流专用客户端（无客户端超时，由 ctx 控制）
+	// mu 保护 baseURL 与 autoHeal 回调的并发读写。
+	mu sync.RWMutex
+	// baseURL 为当前连接的守护进程回环基础地址（无末尾斜杠）。
+	baseURL string
+	// autoHeal 为拨号失败时触发的守护进程重发现/自启恢复钩子。
+	autoHeal func(ctx context.Context) (string, error)
+	// httpClient 为常规短时 JSON API 请求客户端（15s 超时）。
+	httpClient *http.Client
+	// summonClient 为跨宿主召入长时请求客户端（60s 超时）。
+	summonClient *http.Client
+	// waitClient 为长轮询 room_wait 与 SSE 尾随流专用客户端（无客户端超时，由 ctx 控制）。
+	waitClient *http.Client
 }
 
 // NewClient 构造指向指定 baseURL 的本地回环 HTTP 客户端。

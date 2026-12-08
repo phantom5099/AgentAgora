@@ -316,14 +316,14 @@ func TestChineseDocCommentCoverage(t *testing.T) {
 						if !ok {
 							continue
 						}
-						specHasDoc := hasChineseDoc(vs.Doc) || hasChineseDoc(vs.Comment)
+						if vs.Comment != nil {
+							pos := fset.Position(vs.Comment.Pos())
+							violations = append(violations, rel+":"+strconv.Itoa(pos.Line)+": 常量/变量 "+valueSpecLabel(vs)+" 禁止使用行尾注释，请移至声明正上方")
+						}
+						specHasDoc := hasChineseDoc(vs.Doc)
 						if !specHasDoc && !blockHasDoc {
 							pos := fset.Position(vs.Pos())
-							names := make([]string, 0, len(vs.Names))
-							for _, n := range vs.Names {
-								names = append(names, n.Name)
-							}
-							violations = append(violations, rel+":"+strconv.Itoa(pos.Line)+": 常量/变量 "+strings.Join(names, ",")+" 缺少中文注释")
+							violations = append(violations, rel+":"+strconv.Itoa(pos.Line)+": 常量/变量 "+valueSpecLabel(vs)+" 缺少独立前置中文注释（禁止行尾注释）")
 						}
 					}
 				}
@@ -344,9 +344,13 @@ func checkTypeExprDocs(fset *token.FileSet, rel, typeName string, expr ast.Expr,
 		}
 		for _, field := range t.Fields.List {
 			label := fieldLabel(field)
-			if !hasChineseDoc(field.Doc) && !hasChineseDoc(field.Comment) {
+			if field.Comment != nil {
+				pos := fset.Position(field.Comment.Pos())
+				*violations = append(*violations, rel+":"+strconv.Itoa(pos.Line)+": 结构体 "+typeName+" 字段 "+label+" 禁止使用行尾注释，请移至字段正上方")
+			}
+			if !hasChineseDoc(field.Doc) {
 				pos := fset.Position(field.Pos())
-				*violations = append(*violations, rel+":"+strconv.Itoa(pos.Line)+": 结构体 "+typeName+" 字段 "+label+" 缺少中文注释")
+				*violations = append(*violations, rel+":"+strconv.Itoa(pos.Line)+": 结构体 "+typeName+" 字段 "+label+" 缺少独立前置中文注释（禁止行尾注释）")
 			}
 			checkTypeExprDocs(fset, rel, typeName+"."+label, field.Type, violations)
 		}
@@ -355,9 +359,13 @@ func checkTypeExprDocs(fset *token.FileSet, rel, typeName string, expr ast.Expr,
 			return
 		}
 		for _, method := range t.Methods.List {
-			if !hasChineseDoc(method.Doc) && !hasChineseDoc(method.Comment) {
+			if method.Comment != nil {
+				pos := fset.Position(method.Comment.Pos())
+				*violations = append(*violations, rel+":"+strconv.Itoa(pos.Line)+": 接口 "+typeName+" 成员 "+fieldLabel(method)+" 禁止使用行尾注释，请移至成员正上方")
+			}
+			if !hasChineseDoc(method.Doc) {
 				pos := fset.Position(method.Pos())
-				*violations = append(*violations, rel+":"+strconv.Itoa(pos.Line)+": 接口 "+typeName+" 成员 "+fieldLabel(method)+" 缺少中文注释")
+				*violations = append(*violations, rel+":"+strconv.Itoa(pos.Line)+": 接口 "+typeName+" 成员 "+fieldLabel(method)+" 缺少独立前置中文注释（禁止行尾注释）")
 			}
 		}
 	case *ast.StarExpr:
@@ -367,6 +375,14 @@ func checkTypeExprDocs(fset *token.FileSet, rel, typeName string, expr ast.Expr,
 	case *ast.MapType:
 		checkTypeExprDocs(fset, rel, typeName, t.Value, violations)
 	}
+}
+
+func valueSpecLabel(vs *ast.ValueSpec) string {
+	names := make([]string, 0, len(vs.Names))
+	for _, n := range vs.Names {
+		names = append(names, n.Name)
+	}
+	return strings.Join(names, ",")
 }
 
 func fieldLabel(f *ast.Field) string {

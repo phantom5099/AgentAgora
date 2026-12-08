@@ -29,11 +29,16 @@ const (
 
 // DaemonInfo 记录本地运行中的守护进程连接与身份元数据（持久化于 daemon.json）。
 type DaemonInfo struct {
-	PID       int       `json:"pid"`        // 守护进程操作系统 PID
-	Host      string    `json:"host"`       // 实际绑定的监听主机地址
-	Port      int       `json:"port"`       // 实际绑定的监听 TCP 端口
-	StartedAt time.Time `json:"started_at"` // 守护进程启动时间戳
-	Version   string    `json:"version"`    // 守护进程运行版本号
+	// PID 为守护进程操作系统 PID。
+	PID int `json:"pid"`
+	// Host 为实际绑定的监听主机地址。
+	Host string `json:"host"`
+	// Port 为实际绑定的监听 TCP 端口。
+	Port int `json:"port"`
+	// StartedAt 为守护进程启动时间戳。
+	StartedAt time.Time `json:"started_at"`
+	// Version 为守护进程运行版本号。
+	Version string `json:"version"`
 }
 
 // BaseURL 返回守护进程的本地回环 HTTP 基础地址，缺省字段回落至默认主机与端口。

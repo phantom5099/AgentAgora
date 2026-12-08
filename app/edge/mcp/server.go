@@ -56,20 +56,29 @@ type SummonBackend interface {
 
 // sessionMem 记录单个 MCP 会话的默认房间与已加入句柄集合，用于安全省略重复参数。
 type sessionMem struct {
-	defaultRoom      string                         // 最近一次入房的默认房间名（受 Instance.mu 保护）
-	handlesByRoom    map[string]map[string]struct{} // 按规范化房间名索引的已加入句柄集合（受 Instance.mu 保护）
-	lastSeenUnixNano atomic.Int64                   // 最近一次活跃访问的 Unix 纳秒时间戳，用于空闲淘汰
+	// defaultRoom 为最近一次入房的默认房间名（受 Instance.mu 保护）。
+	defaultRoom string
+	// handlesByRoom 为按规范化房间名索引的已加入句柄集合（受 Instance.mu 保护）。
+	handlesByRoom map[string]map[string]struct{}
+	// lastSeenUnixNano 为最近一次活跃访问的 Unix 纳秒时间戳，用于空闲淘汰。
+	lastSeenUnixNano atomic.Int64
 }
 
 // Instance 封装 *sdkmcp.Server，并线程安全地维护各 MCP 会话的房间与句柄默认态。
 type Instance struct {
-	Server            *sdkmcp.Server // 底层官方 Go MCP SDK 服务端实例
-	rooms             RoomBackend    // 房间核心能力后端
-	summons           SummonBackend  // 可选跨宿主召入能力后端（为 nil 时不注册 room_summon）
-	fallbackSessionID string         // stdio 模式等无原生会话 ID 传输使用的进程级兜底会话标识
+	// Server 为底层官方 Go MCP SDK 服务端实例。
+	Server *sdkmcp.Server
+	// rooms 为房间核心能力后端。
+	rooms RoomBackend
+	// summons 为可选跨宿主召入能力后端（为 nil 时不注册 room_summon）。
+	summons SummonBackend
+	// fallbackSessionID 为 stdio 模式等无原生会话 ID 传输使用的进程级兜底会话标识。
+	fallbackSessionID string
 
-	mu       sync.RWMutex           // 保护 sessions 映射及各 sessionMem 内默认房间与句柄集合
-	sessions map[string]*sessionMem // 按 MCP 会话 ID 索引的会话上下文缓存
+	// mu 保护 sessions 映射及各 sessionMem 内默认房间与句柄集合。
+	mu sync.RWMutex
+	// sessions 为按 MCP 会话 ID 索引的会话上下文缓存。
+	sessions map[string]*sessionMem
 }
 
 // serverInstructions 为接入 MCP 客户端提供推荐协作流程说明（保持英文提示词与协议约定一致）。

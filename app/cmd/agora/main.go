@@ -49,7 +49,8 @@ func main() {
 
 // daemonAdapter 将回环 HTTP 客户端适配为 CLI 层消费的 cli.Daemon 接口。
 type daemonAdapter struct {
-	*httpapi.Client // 底层回环 HTTP 守护客户端
+	// Client 为底层回环 HTTP 守护客户端。
+	*httpapi.Client
 }
 
 // Status 获取守护进程运行状态，并将 HTTP 响应字段映射为 CLI 状态视图。
@@ -71,8 +72,10 @@ func (a *daemonAdapter) Status(ctx context.Context) (cli.DaemonStatus, error) {
 
 // roomHarnessBridge 在组合根桥接 room.Service 与 harness.Service，避免领域层发生横向依赖。
 type roomHarnessBridge struct {
-	rooms     *room.Service    // 房间与消息核心领域服务
-	harnesses *harness.Service // 驱动注册、召入与 L3 唤醒领域服务
+	// rooms 为房间与消息核心领域服务。
+	rooms *room.Service
+	// harnesses 为驱动注册、召入与 L3 唤醒领域服务。
+	harnesses *harness.Service
 }
 
 // CheckSummonTarget 代理预检目标房间的 Loop Guard 熔断状态与活跃句柄占用冲突。

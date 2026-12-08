@@ -28,37 +28,56 @@ const maxRequestBodyBytes = 4 << 20
 
 // StatusResponse 汇报本地守护进程运行健康状态与活跃房间统计。
 type StatusResponse struct {
-	Version     string         `json:"version"`      // 守护进程版本号
-	PID         int            `json:"pid"`          // 守护进程操作系统 PID
-	StartedAt   time.Time      `json:"started_at"`   // 守护进程启动时间
-	DataDir     string         `json:"data_dir"`     // 当前使用的数据目录路径
-	RoomCount   int            `json:"room_count"`   // 开放房间总数
-	OnlineCount int            `json:"online_count"` // 跨房间在线成员总数
-	Rooms       []room.Summary `json:"rooms"`        // 各开放房间摘要列表
+	// Version 为守护进程版本号。
+	Version string `json:"version"`
+	// PID 为守护进程操作系统 PID。
+	PID int `json:"pid"`
+	// StartedAt 为守护进程启动时间。
+	StartedAt time.Time `json:"started_at"`
+	// DataDir 为当前使用的数据目录路径。
+	DataDir string `json:"data_dir"`
+	// RoomCount 为开放房间总数。
+	RoomCount int `json:"room_count"`
+	// OnlineCount 为跨房间在线成员总数。
+	OnlineCount int `json:"online_count"`
+	// Rooms 为各开放房间摘要列表。
+	Rooms []room.Summary `json:"rooms"`
 }
 
 // DisconnectSessionRequest 请求将指定已断开 MCP 会话关联的全部成员标记为离线。
 type DisconnectSessionRequest struct {
-	SessionID string `json:"session_id"` // 待注销的 MCP 会话标识符
+	// SessionID 为待注销的 MCP 会话标识符。
+	SessionID string `json:"session_id"`
 }
 
 // Options 配置本地 HTTP 服务的绑定参数及可选挂载点（Streamable HTTP MCP 与内嵌 Web 控制台）。
 type Options struct {
-	DataDir    string       // 本地数据目录，非空时启动写入并退出清理 daemon.json
-	Host       string       // 绑定主机地址，留空回落至 127.0.0.1
-	Port       int          // 监听 TCP 端口，0 表示由内核分配临时端口，负数回落至默认端口
-	MCPHandler http.Handler // 可选的 Streamable HTTP MCP 处理器（挂载于 /mcp）
-	UIFS       fs.FS        // 可选的内嵌前端静态资源文件系统（挂载于 /）
+	// DataDir 为本地数据目录，非空时启动写入并退出清理 daemon.json。
+	DataDir string
+	// Host 为绑定主机地址，留空回落至 127.0.0.1。
+	Host string
+	// Port 为监听 TCP 端口，0 表示由内核分配临时端口，负数回落至默认端口。
+	Port int
+	// MCPHandler 为可选的 Streamable HTTP MCP 处理器（挂载于 /mcp）。
+	MCPHandler http.Handler
+	// UIFS 为可选的内嵌前端静态资源文件系统（挂载于 /）。
+	UIFS fs.FS
 }
 
 // Server 承载本地回环 HTTP/JSON 路由、SSE 房间事件推送以及可选的 MCP 与 Web UI 挂载点。
 type Server struct {
-	rooms        *room.Service    // 房间核心领域服务
-	harnesses    *harness.Service // 驱动与唤醒领域服务（允许为空以支持纯房间测试）
-	opts         Options          // 服务端启动与挂载配置
-	httpSrv      *http.Server     // 底层标准库 HTTP 服务实例
-	shutdown     chan struct{}    // 内部优雅停机通知通道，关闭后唤醒主循环与在途 SSE
-	shutdownOnce sync.Once        // 保证 shutdown 通道仅关闭一次
+	// rooms 为房间核心领域服务。
+	rooms *room.Service
+	// harnesses 为驱动与唤醒领域服务（允许为空以支持纯房间测试）。
+	harnesses *harness.Service
+	// opts 为服务端启动与挂载配置。
+	opts Options
+	// httpSrv 为底层标准库 HTTP 服务实例。
+	httpSrv *http.Server
+	// shutdown 为内部优雅停机通知通道，关闭后唤醒主循环与在途 SSE。
+	shutdown chan struct{}
+	// shutdownOnce 保证 shutdown 通道仅关闭一次。
+	shutdownOnce sync.Once
 }
 
 // NewServer 构造并初始化本地回环 HTTP 服务端实例（含请求头超时与空闲连接超时防护）。
@@ -199,7 +218,8 @@ func (s *Server) routes() http.Handler {
 
 // apiError 定义 HTTP 异常响应的统一 JSON 载荷格式。
 type apiError struct {
-	Error string `json:"error"` // 面向调用方的可读错误描述
+	// Error 为面向调用方的可读错误描述。
+	Error string `json:"error"`
 }
 
 // handlePost 将标准业务函数包装为统一的 JSON POST HTTP 处理器，避免手写编解码样板。
@@ -368,8 +388,10 @@ func (s *Server) handleGetRooms(w http.ResponseWriter, r *http.Request) {
 
 // RoomDetailView 在 HTTP 边缘层将房间详情快照与内存中的活跃 L3 唤醒状态聚合输出。
 type RoomDetailView struct {
-	room.DetailResponse                      // 内嵌房间元信息、成员、黑板与分页消息响应
-	ActiveWakes         []harness.ActiveWake `json:"active_wakes"` // 当前房间正在进行中的 L3 唤醒状态列表
+	// DetailResponse 内嵌房间元信息、成员、黑板与分页消息响应。
+	room.DetailResponse
+	// ActiveWakes 为当前房间正在进行中的 L3 唤醒状态列表。
+	ActiveWakes []harness.ActiveWake `json:"active_wakes"`
 }
 
 // parsePositiveIntQuery 解析 URL 中的正整数查询参数；参数缺失时返回默认值，非法值标定为入参错误。
