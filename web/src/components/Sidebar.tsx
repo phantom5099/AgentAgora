@@ -4,24 +4,28 @@ import { filterRooms, roomSubtitle } from '../logic/format';
 import type { AppView } from '../logic/routing';
 import { ActivityIcon, BrandIcon, CpuIcon, MoonIcon, SearchIcon, SunIcon } from './Icons';
 
+export type RoomsLoadState =
+  | { readonly kind: 'loading' }
+  | { readonly kind: 'ready'; readonly rooms: readonly RoomSummary[] }
+  | { readonly kind: 'failed'; readonly error: string; readonly rooms: readonly RoomSummary[] };
+
 interface SidebarProps {
-  rooms: RoomSummary[];
-  roomsLoaded: boolean;
-  view: AppView;
-  selectedRoom: string;
-  unreadRooms: Set<string>;
-  driversOpen: boolean;
-  daemonVersion: string;
-  theme: 'light' | 'dark';
-  onSelectFirehose: () => void;
-  onSelectRoom: (roomName: string) => void;
-  onToggleDrivers: () => void;
-  onToggleTheme: () => void;
+  readonly roomsState: RoomsLoadState;
+  readonly view: AppView;
+  readonly selectedRoom: string;
+  readonly unreadRooms: ReadonlySet<string>;
+  readonly driversOpen: boolean;
+  readonly daemonVersion: string;
+  readonly theme: 'light' | 'dark';
+  readonly onSelectFirehose: () => void;
+  readonly onSelectRoom: (roomName: string) => void;
+  readonly onRetryRooms: () => void;
+  readonly onToggleDrivers: () => void;
+  readonly onToggleTheme: () => void;
 }
 
 export function Sidebar({
-  rooms,
-  roomsLoaded,
+  roomsState,
   view,
   selectedRoom,
   unreadRooms,
@@ -30,6 +34,7 @@ export function Sidebar({
   theme,
   onSelectFirehose,
   onSelectRoom,
+  onRetryRooms,
   onToggleDrivers,
   onToggleTheme,
 }: SidebarProps) {
@@ -37,6 +42,7 @@ export function Sidebar({
   const [query, setQuery] = useState('');
   const [archivedOpen, setArchivedOpen] = useState(false);
 
+  const rooms = roomsState.kind === 'loading' ? [] : roomsState.rooms;
   const filtered = filterRooms(rooms, query);
   const openRooms = filtered.filter((r) => !r.closed);
   const archivedRooms = filtered.filter((r) => r.closed);
@@ -45,7 +51,7 @@ export function Sidebar({
     const isActive = view === 'room' && selectedRoom === r.name;
     const isUnread = !isActive && unreadRooms.has(r.name);
     const sub = roomSubtitle(r);
-    const onlineCount = r.online_members?.length ?? 0;
+    const onlineCount = r.online_members.length;
 
     return (
       <button
@@ -117,7 +123,7 @@ export function Sidebar({
             value={query}
             placeholder="搜索房间、主题或工作区…"
             autoFocus
-            onInput={(e) => setQuery((e.target as HTMLInputElement).value)}
+            onInput={(e) => setQuery(e.currentTarget.value)}
           />
           {query ? (
             <button
@@ -133,8 +139,24 @@ export function Sidebar({
       ) : null}
 
       <div class="room-list">
-        {!roomsLoaded ? null : openRooms.length === 0 && archivedRooms.length === 0 ? (
-          <div class="empty-rooms">{query ? '无匹配房间' : '暂无协作房间'}</div>
+        {roomsState.kind === 'failed' ? (
+          <div class="inline-error" style="margin:6px 8px">
+            <div>加载房间失败：{roomsState.error}</div>
+            <button
+              type="button"
+              class="link-btn"
+              style="margin-top:4px"
+              onClick={onRetryRooms}
+            >
+              重试
+            </button>
+          </div>
+        ) : null}
+
+        {roomsState.kind === 'loading' ? null : openRooms.length === 0 && archivedRooms.length === 0 ? (
+          roomsState.kind === 'failed' ? null : (
+            <div class="empty-rooms">{query ? '无匹配房间' : '暂无协作房间'}</div>
+          )
         ) : (
           <>
             {openRooms.map(renderRoomRow)}

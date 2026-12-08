@@ -22,9 +22,9 @@ export interface TopologyGraph {
 }
 
 export function buildTopology(
-  members: Member[],
-  messages: Message[],
-  activeWakes: ActiveWake[] = [],
+  members: readonly Member[],
+  messages: readonly Message[],
+  activeWakes: readonly ActiveWake[] = [],
 ): TopologyGraph {
   const wakeByHandle = new Map(activeWakes.map((w) => [w.handle, w]));
   const memberByHandle = new Map(members.map((m) => [m.handle, m]));
@@ -52,7 +52,7 @@ export function buildTopology(
 
   const edgeMap = new Map<string, TopologyEdge>();
   for (const msg of messages) {
-    if (!msg.mentions || msg.mentions.length === 0) continue;
+    if (msg.mentions.length === 0) continue;
     const from = msg.sender_handle;
     if (from === 'summon') continue;
     addHandle(from);
@@ -132,6 +132,6 @@ export function buildTopology(
 
 export function messageMatchesEdge(msg: Message, edge: { from: string; to: string }): boolean {
   if (msg.sender_handle !== edge.from) return false;
-  if (!msg.mentions || msg.mentions.length === 0) return false;
+  if (msg.mentions.length === 0) return false;
   return msg.mentions.includes(edge.to) || msg.mentions.includes('all');
 }

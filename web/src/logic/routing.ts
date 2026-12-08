@@ -1,18 +1,24 @@
 export type AppView = 'room' | 'firehose';
 
-export interface RouteState {
-  view: AppView;
-  room: string;
+export type RouteState =
+  | { readonly view: 'room'; readonly room: string }
+  | { readonly view: 'firehose'; readonly room: string };
+
+const ROOM_SLUG_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+
+function parseRoomSlug(raw: string | null | undefined): string {
+  const normalized = (raw ?? '').trim().replace(/^#/, '').toLowerCase();
+  return ROOM_SLUG_RE.test(normalized) ? normalized : '';
 }
 
 export function parseRoute(search: string): RouteState {
   const params = new URLSearchParams(search);
   const rawView = params.get('view');
-  const rawRoom = (params.get('room') ?? '').trim().replace(/^#/, '').toLowerCase();
+  const room = parseRoomSlug(params.get('room'));
   if (rawView === 'firehose') {
-    return { view: 'firehose', room: rawRoom };
+    return { view: 'firehose', room };
   }
-  return { view: 'room', room: rawRoom };
+  return { view: 'room', room };
 }
 
 export function buildRouteQuery(route: RouteState): string {
