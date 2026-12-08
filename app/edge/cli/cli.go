@@ -13,6 +13,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/phantom5099/AgentAgora/app/domain/harness"
 	"github.com/phantom5099/AgentAgora/app/domain/room"
@@ -59,13 +60,17 @@ type Hooks struct {
 
 // Run dispatches CLI arguments to the matching subcommand.
 func Run(args []string, hooks Hooks) error {
-	if len(args) == 0 {
-		PrintUsage()
-		return errors.New("missing command")
-	}
-
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
+	return RunContext(ctx, args, hooks)
+}
+
+// RunContext dispatches CLI arguments under caller-managed context cancellation.
+func RunContext(ctx context.Context, args []string, hooks Hooks) error {
+	if len(args) == 0 {
+		printUsage()
+		return errors.New("missing command")
+	}
 
 	cmd, rest := args[0], args[1:]
 	switch cmd {
@@ -105,16 +110,15 @@ func Run(args []string, hooks Hooks) error {
 		fmt.Printf("agora %s\n", paths.Version)
 		return nil
 	case "help", "--help", "-h":
-		PrintUsage()
+		printUsage()
 		return nil
 	default:
-		PrintUsage()
+		printUsage()
 		return fmt.Errorf("unknown command %q", cmd)
 	}
 }
 
-// PrintUsage writes concise CLI help text to stdout.
-func PrintUsage() {
+func printUsage() {
 	fmt.Printf(`AgentAgora (%s) — Local cross-harness collaboration room
 
 Usage:
@@ -160,10 +164,7 @@ func bindCommon(fs *flag.FlagSet, withJSON bool) *commonOpts {
 }
 
 func (c *commonOpts) resolveDataDir() (string, error) {
-	if strings.TrimSpace(c.dataDir) != "" {
-		return c.dataDir, nil
-	}
-	return paths.DataDir()
+	return paths.ResolveDataDir(c.dataDir)
 }
 
 func (c *commonOpts) connect(ctx context.Context, hooks Hooks) (Daemon, string, error) {
@@ -245,7 +246,9 @@ func cmdListen(ctx context.Context, args []string, hooks Hooks) error {
 		case "messages":
 			if len(resp.Messages) > 0 {
 				if cm.jsonOut {
-					_ = encodeJSON(resp)
+					if err := encodeJSON(resp); err != nil {
+						return err
+					}
 				} else {
 					printListenBatch(resp)
 				}
@@ -263,7 +266,9 @@ func cmdListen(ctx context.Context, args []string, hooks Hooks) error {
 			return nil
 		case "loop_guard_paused":
 			if cm.jsonOut {
-				_ = encodeJSON(resp)
+				if err := encodeJSON(resp); err != nil {
+					return err
+				}
 			} else {
 				fmt.Printf("[#%s] loop guard paused — run `agora resume %s` to continue wakes\n", resp.Room, resp.Room)
 			}
@@ -286,7 +291,7 @@ func printListenBatch(resp room.WaitResponse) {
 		body := m.Body
 		truncated := false
 		if len(body) > maxBodyChars {
-			body = body[:maxBodyChars] + "... [truncated; call room_read for full text]"
+			body = truncateUTF8Prefix(body, maxBodyChars) + "... [truncated; call room_read for full text]"
 			truncated = true
 		}
 		harnessTag := ""
@@ -612,7 +617,20 @@ func cmdDetail(ctx context.Context, args []string, hooks Hooks) error {
 	if err != nil {
 		return err
 	}
-	return encodeJSON(resp)
+	if cm.jsonOut {
+		return encodeJSON(resp)
+	}
+	fmt.Printf("Room #%s (seq=%d, wakes=%d/%d, paused=%v, closed=%v)\n",
+		resp.Room.Name, resp.Room.Seq, resp.Room.ConsecutiveWakes, resp.Room.MaxHops, resp.Room.IsLoopGuardPaused(), resp.Room.Closed)
+	if resp.Room.Topic != "" {
+		fmt.Printf("Topic: %s\n", resp.Room.Topic)
+	}
+	fmt.Printf("Members (%d) | State keys (%d) | Recent messages (%d)\n",
+		len(resp.Members), len(resp.State), len(resp.RecentMessages))
+	for _, m := range resp.RecentMessages {
+		printMessageLine(m)
+	}
+	return nil
 }
 
 func cmdPost(ctx context.Context, args []string, hooks Hooks) error {
@@ -832,6 +850,12 @@ func cmdStatus(ctx context.Context, args []string, hooks Hooks) error {
 	}
 	d, derr := hooks.Discover(ctx, dir, cm.url)
 	if derr != nil {
+		if cerr := ctx.Err(); cerr != nil {
+			return cerr
+		}
+		if cm.url != "" {
+			return derr
+		}
 		if cm.jsonOut {
 			return encodeJSON(map[string]any{
 				"running": false,
@@ -869,6 +893,12 @@ func cmdStop(ctx context.Context, args []string, hooks Hooks) error {
 	}
 	d, derr := hooks.Discover(ctx, dir, cm.url)
 	if derr != nil {
+		if cerr := ctx.Err(); cerr != nil {
+			return cerr
+		}
+		if cm.url != "" {
+			return derr
+		}
 		if cm.jsonOut {
 			return encodeJSON(map[string]any{"stopping": false, "already_stopped": true})
 		}
@@ -883,4 +913,15 @@ func cmdStop(ctx context.Context, args []string, hooks Hooks) error {
 	}
 	fmt.Println("AgentAgora daemon stopping.")
 	return nil
+}
+
+func truncateUTF8Prefix(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	end := maxBytes
+	for end > 0 && !utf8.RuneStart(s[end]) {
+		end--
+	}
+	return s[:end]
 }

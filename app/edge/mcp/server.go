@@ -91,8 +91,6 @@ func New(rooms RoomBackend, summons SummonBackend) *Instance {
 	return inst
 }
 
-func (i *Instance) SessionID() string { return i.fallbackSessionID }
-
 // Close marks the stdio fallback MCP session offline on exit.
 func (i *Instance) Close(ctx context.Context) error {
 	return i.rooms.DisconnectSession(ctx, i.fallbackSessionID)
@@ -236,8 +234,8 @@ func (i *Instance) resolveRoomAndHandle(sessID, roomIn, handleIn string, require
 	}
 	var knownHandles []string
 	if roomRaw != "" && sm != nil {
-		if norm, err := room.NormalizeRoom(roomRaw); err == nil {
-			for h := range sm.handlesByRoom[norm] {
+		if norm, err := room.ParseRoomName(roomRaw); err == nil {
+			for h := range sm.handlesByRoom[norm.String()] {
 				knownHandles = append(knownHandles, h)
 			}
 			slices.Sort(knownHandles)
@@ -248,7 +246,7 @@ func (i *Instance) resolveRoomAndHandle(sessID, roomIn, handleIn string, require
 	if roomRaw == "" {
 		return "", "", fmt.Errorf("%w: room is required (call room_join first or pass room explicitly)", room.ErrInvalidArgument)
 	}
-	normRoom, err := room.NormalizeRoom(roomRaw)
+	normRoom, err := room.ParseRoomName(roomRaw)
 	if err != nil {
 		return "", "", err
 	}
@@ -269,12 +267,13 @@ func (i *Instance) resolveRoomAndHandle(sessID, roomIn, handleIn string, require
 		}
 	}
 	if handle != "" {
-		handle, err = room.NormalizeHandle(handle)
-		if err != nil {
-			return "", "", err
+		parsedHandle, herr := room.ParseHandle(handle)
+		if herr != nil {
+			return "", "", herr
 		}
+		handle = parsedHandle.String()
 	}
-	return normRoom, handle, nil
+	return normRoom.String(), handle, nil
 }
 
 func boolPtr(v bool) *bool { return &v }

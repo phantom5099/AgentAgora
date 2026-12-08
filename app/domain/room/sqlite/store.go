@@ -21,7 +21,7 @@ type Store struct {
 }
 
 // Open opens (and migrates) the SQLite database at dbPath, or ":memory:" for isolated tests.
-func Open(dbPath string) (*Store, error) {
+func Open(ctx context.Context, dbPath string) (*Store, error) {
 	var dsn string
 	if dbPath == ":memory:" {
 		dsn = "file::memory:?cache=shared"
@@ -41,7 +41,7 @@ func Open(dbPath string) (*Store, error) {
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
 
-	if err := db.Ping(); err != nil {
+	if err := db.PingContext(ctx); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("ping sqlite: %w", err)
 	}
@@ -55,14 +55,14 @@ func Open(dbPath string) (*Store, error) {
 		pragmas = append(pragmas, "PRAGMA journal_mode = WAL")
 	}
 	for _, p := range pragmas {
-		if _, err := db.Exec(p); err != nil {
+		if _, err := db.ExecContext(ctx, p); err != nil {
 			_ = db.Close()
 			return nil, fmt.Errorf("exec %s: %w", p, err)
 		}
 	}
 
 	s := &Store{db: db}
-	if err := s.migrate(); err != nil {
+	if err := s.migrate(ctx); err != nil {
 		_ = db.Close()
 		return nil, err
 	}
@@ -76,7 +76,7 @@ func (s *Store) Close() error {
 	return s.db.Close()
 }
 
-func (s *Store) migrate() error {
+func (s *Store) migrate(ctx context.Context) error {
 	const schema = `
 CREATE TABLE IF NOT EXISTS rooms (
 	name TEXT PRIMARY KEY,
@@ -151,7 +151,7 @@ CREATE TABLE IF NOT EXISTS room_state (
 	FOREIGN KEY (room) REFERENCES rooms(name) ON DELETE CASCADE
 );
 `
-	if _, err := s.db.Exec(schema); err != nil {
+	if _, err := s.db.ExecContext(ctx, schema); err != nil {
 		return fmt.Errorf("migrate schema: %w", err)
 	}
 	// Backfill newly introduced columns on pre-existing local SQLite databases.
@@ -163,15 +163,15 @@ CREATE TABLE IF NOT EXISTS room_state (
 		{"messages", "receipts_json", "TEXT NOT NULL DEFAULT '[]'"},
 	}
 	for _, m := range migrations {
-		if err := s.ensureColumn(m.table, m.column, m.def); err != nil {
+		if err := s.ensureColumn(ctx, m.table, m.column, m.def); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (s *Store) ensureColumn(table, column, definition string) error {
-	rows, err := s.db.Query(fmt.Sprintf("PRAGMA table_info(%s)", table))
+func (s *Store) ensureColumn(ctx context.Context, table, column, definition string) error {
+	rows, err := s.db.QueryContext(ctx, fmt.Sprintf("PRAGMA table_info(%s)", table))
 	if err != nil {
 		return fmt.Errorf("inspect table %s: %w", table, err)
 	}
@@ -203,7 +203,7 @@ func (s *Store) ensureColumn(table, column, definition string) error {
 	if found {
 		return nil
 	}
-	if _, err := s.db.Exec(fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s %s", table, column, definition)); err != nil {
+	if _, err := s.db.ExecContext(ctx, fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s %s", table, column, definition)); err != nil {
 		return fmt.Errorf("add column %s.%s: %w", table, column, err)
 	}
 	return nil
@@ -262,26 +262,24 @@ func scanRoom(sc rowScanner) (room.Room, error) {
 }
 
 // EnsureRoom creates a room if missing, and optionally reopens a previously closed room.
-func (s *Store) EnsureRoom(ctx context.Context, roomName, topic string, maxHops int, reopen bool) (room.Room, error) {
-	name, err := room.NormalizeRoom(roomName)
-	if err != nil {
-		return room.Room{}, err
-	}
+func (s *Store) EnsureRoom(ctx context.Context, rn room.RoomName, topic string, maxHops int, reopen bool) (room.Room, error) {
+	name := rn.String()
 	if maxHops <= 0 {
 		maxHops = room.DefaultMaxHops
 	}
+	trimmedTopic := strings.TrimSpace(topic)
 	now := fmtTime(time.Now().UTC())
-	_, err = s.db.ExecContext(ctx, `
+	_, err := s.db.ExecContext(ctx, `
 		INSERT INTO rooms (name, topic, seq, max_hops, consecutive_wakes, closed, updated_at)
 		VALUES (?, ?, 0, ?, 0, 0, ?)
 		ON CONFLICT(name) DO NOTHING
-	`, name, strings.TrimSpace(topic), maxHops, now)
+	`, name, trimmedTopic, maxHops, now)
 	if err != nil {
 		return room.Room{}, err
 	}
-	if strings.TrimSpace(topic) != "" {
+	if trimmedTopic != "" {
 		if _, err := s.db.ExecContext(ctx, `UPDATE rooms SET topic = ?, updated_at = ? WHERE name = ? AND topic = ''`,
-			strings.TrimSpace(topic), now, name); err != nil {
+			trimmedTopic, now, name); err != nil {
 			return room.Room{}, err
 		}
 	}
@@ -291,18 +289,14 @@ func (s *Store) EnsureRoom(ctx context.Context, roomName, topic string, maxHops 
 			return room.Room{}, err
 		}
 	}
-	return s.GetRoom(ctx, name)
+	return s.GetRoom(ctx, rn)
 }
 
-func (s *Store) GetRoom(ctx context.Context, roomName string) (room.Room, error) {
-	name, err := room.NormalizeRoom(roomName)
-	if err != nil {
-		return room.Room{}, err
-	}
+func (s *Store) GetRoom(ctx context.Context, rn room.RoomName) (room.Room, error) {
 	row := s.db.QueryRowContext(ctx, `
 		SELECT name, topic, seq, max_hops, consecutive_wakes, closed, updated_at
 		FROM rooms WHERE name = ?
-	`, name)
+	`, rn.String())
 	r, err := scanRoom(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return room.Room{}, room.ErrRoomNotFound
@@ -332,11 +326,8 @@ func (s *Store) ListRooms(ctx context.Context) ([]room.Room, error) {
 }
 
 // CloseRoom marks a room closed, clears all active member leases, and records a close event.
-func (s *Store) CloseRoom(ctx context.Context, roomName string) (room.Room, error) {
-	rn, err := room.NormalizeRoom(roomName)
-	if err != nil {
-		return room.Room{}, err
-	}
+func (s *Store) CloseRoom(ctx context.Context, rn room.RoomName) (room.Room, error) {
+	name := rn.String()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return room.Room{}, err
@@ -347,7 +338,7 @@ func (s *Store) CloseRoom(ctx context.Context, roomName string) (room.Room, erro
 		curSeq        int64
 		alreadyClosed int
 	)
-	if err := tx.QueryRowContext(ctx, `SELECT seq, closed FROM rooms WHERE name = ?`, rn).Scan(&curSeq, &alreadyClosed); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT seq, closed FROM rooms WHERE name = ?`, name).Scan(&curSeq, &alreadyClosed); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return room.Room{}, room.ErrRoomNotFound
 		}
@@ -360,7 +351,7 @@ func (s *Store) CloseRoom(ctx context.Context, roomName string) (room.Room, erro
 	}
 	rows, err := tx.QueryContext(ctx, `
 		SELECT handle, lease_expires_at FROM members WHERE room = ? AND lease_expires_at != ''
-	`, rn)
+	`, name)
 	if err != nil {
 		return room.Room{}, err
 	}
@@ -387,7 +378,7 @@ func (s *Store) CloseRoom(ctx context.Context, roomName string) (room.Room, erro
 		UPDATE rooms
 		SET closed = 1, consecutive_wakes = 0, updated_at = ?
 		WHERE name = ?
-	`, nowStr, rn); err != nil {
+	`, nowStr, name); err != nil {
 		return room.Room{}, err
 	}
 	for _, lm := range leased {
@@ -397,7 +388,7 @@ func (s *Store) CloseRoom(ctx context.Context, roomName string) (room.Room, erro
 			if _, err := tx.ExecContext(ctx, `
 				UPDATE members SET lease_expires_at = '', left_at = ?, leave_reason = 'expired'
 				WHERE room = ? AND handle = ?
-			`, lm.leaseExp, rn, lm.handle); err != nil {
+			`, lm.leaseExp, name, lm.handle); err != nil {
 				return room.Room{}, err
 			}
 			continue
@@ -405,7 +396,7 @@ func (s *Store) CloseRoom(ctx context.Context, roomName string) (room.Room, erro
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE members SET lease_expires_at = '', last_seen_at = ?, left_at = ?, leave_reason = 'room_closed'
 			WHERE room = ? AND handle = ?
-		`, nowStr, nowStr, rn, lm.handle); err != nil {
+		`, nowStr, nowStr, name, lm.handle); err != nil {
 			return room.Room{}, err
 		}
 	}
@@ -413,7 +404,7 @@ func (s *Store) CloseRoom(ctx context.Context, roomName string) (room.Room, erro
 		if _, err := tx.ExecContext(ctx, `
 			INSERT INTO member_events (room, handle, harness, kind, after_seq, created_at)
 			VALUES (?, '', '', 'room_closed', ?, ?)
-		`, rn, curSeq, nowStr); err != nil {
+		`, name, curSeq, nowStr); err != nil {
 			return room.Room{}, err
 		}
 	}
@@ -424,11 +415,7 @@ func (s *Store) CloseRoom(ctx context.Context, roomName string) (room.Room, erro
 	return s.GetRoom(ctx, rn)
 }
 
-func (s *Store) ResumeRoom(ctx context.Context, roomName string, maxHops int) (room.Room, error) {
-	rn, err := room.NormalizeRoom(roomName)
-	if err != nil {
-		return room.Room{}, err
-	}
+func (s *Store) ResumeRoom(ctx context.Context, rn room.RoomName, maxHops int) (room.Room, error) {
 	rm, err := s.GetRoom(ctx, rn)
 	if err != nil {
 		return room.Room{}, err
@@ -439,7 +426,7 @@ func (s *Store) ResumeRoom(ctx context.Context, roomName string, maxHops int) (r
 	_, err = s.db.ExecContext(ctx, `
 		UPDATE rooms SET consecutive_wakes = 0, max_hops = ?, updated_at = ?
 		WHERE name = ?
-	`, rm.MaxHops, fmtTime(time.Now().UTC()), rn)
+	`, rm.MaxHops, fmtTime(time.Now().UTC()), rn.String())
 	if err != nil {
 		return room.Room{}, err
 	}

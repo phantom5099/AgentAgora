@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -17,6 +18,7 @@ import (
 )
 
 type fakeRoomPort struct {
+	mu            sync.Mutex
 	stagedCount   int
 	rollbackCount int
 	boundSID      string
@@ -28,21 +30,26 @@ func (f *fakeRoomPort) CheckSummonTarget(_ context.Context, r, h string) (string
 	return strings.ToLower(r), strings.ToLower(h), nil
 }
 
-func (f *fakeRoomPort) StageSummon(_ context.Context, in harness.StageInput) (harness.StageToken, int64, error) {
+func (f *fakeRoomPort) StageSummon(_ context.Context, in harness.StageInput) (harness.RollbackFunc, int64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.stagedCount++
 	f.boundDriver = in.Driver
 	if in.ExternalSessionID != "" {
 		f.boundSID = in.ExternalSessionID
 	}
-	return f.stagedCount, int64(f.stagedCount), nil
-}
-
-func (f *fakeRoomPort) RollbackSummon(_ context.Context, _ harness.StageToken) error {
-	f.rollbackCount++
-	return nil
+	seq := int64(f.stagedCount)
+	return func(context.Context) error {
+		f.mu.Lock()
+		f.rollbackCount++
+		f.mu.Unlock()
+		return nil
+	}, seq, nil
 }
 
 func (f *fakeRoomPort) BindMemberDriver(_ context.Context, _, _, drv, sid, _ string, _ map[string]string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.boundDriver = drv
 	if sid != "" {
 		f.boundSID = sid
@@ -51,7 +58,15 @@ func (f *fakeRoomPort) BindMemberDriver(_ context.Context, _, _, drv, sid, _ str
 }
 
 func (f *fakeRoomPort) InspectWakeTarget(_ context.Context, _, _ string) (harness.TargetCheckSnapshot, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	return f.snap, nil
+}
+
+func (f *fakeRoomPort) counts() (staged, rollbacks int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.stagedCount, f.rollbackCount
 }
 
 func TestAliasResolutionAndZeroDBWritesOnPreflightFailure(t *testing.T) {
@@ -89,6 +104,21 @@ func TestAliasResolutionAndZeroDBWritesOnPreflightFailure(t *testing.T) {
 	}
 	if port.stagedCount != 0 {
 		t.Fatalf("expected 0 staged records on Phase A env failure, got %d", port.stagedCount)
+	}
+
+	// 3. Invalid wake_policy fails fast with ErrInvalidArgument BEFORE PrepareSpawn (even when driver env is missing) with 0 DB writes.
+	_, err = svc.Summon(context.Background(), harness.SummonRequest{
+		Room:       "test",
+		Handle:     "gemini",
+		Driver:     "gemini",
+		Prompt:     "round 1",
+		WakePolicy: "autoo",
+	})
+	if !errors.Is(err, harness.ErrInvalidArgument) || errors.Is(err, harness.ErrDriverUnavailable) {
+		t.Fatalf("expected ErrInvalidArgument before PrepareSpawn on invalid wake_policy, got %v", err)
+	}
+	if port.stagedCount != 0 {
+		t.Fatalf("expected 0 staged records on invalid wake_policy, got %d", port.stagedCount)
 	}
 }
 
@@ -137,8 +167,9 @@ func TestHTTPSpawnDrainSSEAndEvaluateWakeReceipts(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Summon codingcode: %v", err)
 	}
-	if resp.ExternalSessionID != "sess_cc_99" || port.stagedCount != 1 || port.rollbackCount != 0 {
-		t.Fatalf("unexpected summon outcome: %+v port=%+v", resp, port)
+	staged, rollbacks := port.counts()
+	if resp.ExternalSessionID != "sess_cc_99" || staged != 1 || rollbacks != 0 {
+		t.Fatalf("unexpected summon outcome: %+v staged=%d rollbacks=%d", resp, staged, rollbacks)
 	}
 	if !sseCompleted.Load() {
 		time.Sleep(80 * time.Millisecond)
@@ -241,14 +272,14 @@ func TestWakerSingleFlightCoalescing(t *testing.T) {
 	})
 	defer w.Close()
 
-	if s1 := w.Trigger("r", "bot", "alice", 1); s1 != "waking_l3" {
-		t.Fatalf("expected waking_l3, got %s", s1)
+	if s1, ok := w.Trigger("r", "bot", "alice", 1); !ok || s1 != "waking_l3" {
+		t.Fatalf("expected waking_l3, got ok=%v %s", ok, s1)
 	}
-	if s2 := w.Trigger("r", "bot", "alice", 2); s2 != "coalesced_l3" {
-		t.Fatalf("expected coalesced_l3, got %s", s2)
+	if s2, ok := w.Trigger("r", "bot", "alice", 2); !ok || s2 != "coalesced_l3" {
+		t.Fatalf("expected coalesced_l3, got ok=%v %s", ok, s2)
 	}
-	if s3 := w.Trigger("r", "bot", "alice", 3); s3 != "coalesced_l3" {
-		t.Fatalf("expected coalesced_l3, got %s", s3)
+	if s3, ok := w.Trigger("r", "bot", "alice", 3); !ok || s3 != "coalesced_l3" {
+		t.Fatalf("expected coalesced_l3, got ok=%v %s", ok, s3)
 	}
 
 	active := w.ActiveWakes("r")
@@ -412,8 +443,8 @@ func TestPhaseARegexPipeDrainAndSpawnTurnTimeout(t *testing.T) {
 	}); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("expected context.DeadlineExceeded on Phase C timeout, got %v", err)
 	}
-	if cancelPort.stagedCount != 1 || cancelPort.rollbackCount != 1 {
-		t.Fatalf("expected stagedCount=1 and rollbackCount=1, got %+v", cancelPort)
+	if staged, rollbacks := cancelPort.counts(); staged != 1 || rollbacks != 1 {
+		t.Fatalf("expected stagedCount=1 and rollbackCount=1, got staged=%d rollbacks=%d", staged, rollbacks)
 	}
 	select {
 	case <-slowCanceled:
@@ -437,5 +468,43 @@ func TestPhaseARegexPipeDrainAndSpawnTurnTimeout(t *testing.T) {
 	case <-streamCanceled:
 	case <-time.After(2 * time.Second):
 		t.Fatalf("expected hung SSE stream canceled by SpawnTurnTimeout")
+	}
+}
+
+func TestRedactedSecretInvalidDriverModeAndCancelProbeAll(t *testing.T) {
+	sec := harness.NewRedactedSecret("super-secret-csrf-token")
+	if sec.String() != "[REDACTED]" || sec.GoString() != "[REDACTED]" {
+		t.Fatalf("expected [REDACTED] formatting, got %q / %q", sec.String(), sec.GoString())
+	}
+	rawJSON, err := json.Marshal(sec)
+	if err != nil || string(rawJSON) != `"[REDACTED]"` {
+		t.Fatalf("expected redacted JSON, got %s err=%v", string(rawJSON), err)
+	}
+	if sec.Reveal() != "super-secret-csrf-token" {
+		t.Fatalf("expected Reveal() to return raw secret")
+	}
+
+	dir := t.TempDir()
+	badCfg := `{"drivers":{"broken":{"mode":"bogus_mode"}}}`
+	if err := os.WriteFile(filepath.Join(dir, "drivers.json"), []byte(badCfg), 0o644); err != nil {
+		t.Fatalf("write drivers.json: %v", err)
+	}
+	reg := harness.NewRegistry(dir)
+	if _, err := reg.ProbeAll(t.Context()); !errors.Is(err, harness.ErrDriverConfig) {
+		t.Fatalf("expected ErrDriverConfig for invalid driver mode, got %v", err)
+	}
+
+	// Canceled context must abort ProbeAll immediately rather than reporting fake driver availability.
+	canceledCtx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := harness.NewRegistry(t.TempDir()).ProbeAll(canceledCtx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled from ProbeAll, got %v", err)
+	}
+
+	// Closed waker must return ok=false rather than fake coalesced_l3.
+	w := harness.NewWaker(t.Context(), &countingExec{}, nil)
+	w.Close()
+	if st, ok := w.Trigger("r", "bot", "alice", 1); ok || st != "" {
+		t.Fatalf("expected closed waker Trigger to return ok=false, got ok=%v status=%q", ok, st)
 	}
 }

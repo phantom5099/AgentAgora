@@ -73,6 +73,7 @@ type Waker struct {
 	inspect    WakeInspector
 	cancel     context.CancelFunc
 	dispatchCh chan struct{}
+	wg         sync.WaitGroup
 
 	Cooldown   time.Duration
 	RunTimeout time.Duration
@@ -96,15 +97,21 @@ func NewWaker(parentCtx context.Context, exec WakeExecutor, inspect WakeInspecto
 		RunTimeout: 10 * time.Minute,
 		flights:    make(map[string]*memberFlight),
 	}
-	go w.dispatchLoop(bgCtx)
+	w.wg.Add(1)
+	go func() {
+		defer w.wg.Done()
+		w.dispatchLoop(bgCtx)
+	}()
 	return w
 }
 
+// Close cancels the waker lifecycle and waits for dispatch and in-flight worker goroutines to exit.
 func (w *Waker) Close() {
 	w.mu.Lock()
 	w.closed = true
 	w.mu.Unlock()
 	w.cancel()
+	w.wg.Wait()
 }
 
 // SetOnChange registers a non-blocking observer notified outside w.mu whenever a wake flight starts or finishes.
@@ -152,13 +159,14 @@ func (w *Waker) notifyChange(room string) {
 	}
 }
 
-// Trigger schedules or coalesces an L3 wake, returning "waking_l3" or "coalesced_l3".
-func (w *Waker) Trigger(room, handle, sender string, seq int64) string {
+// Trigger schedules or coalesces an L3 wake, returning ("waking_l3"|"coalesced_l3", true),
+// or ("", false) when the waker is already shut down.
+func (w *Waker) Trigger(room, handle, sender string, seq int64) (string, bool) {
 	key := room + "/" + handle
 	w.mu.Lock()
 	if w.closed {
 		w.mu.Unlock()
-		return "coalesced_l3"
+		return "", false
 	}
 	if len(w.flights) > 256 {
 		cutoff := time.Now().Add(-2*w.Cooldown - time.Minute)
@@ -196,7 +204,7 @@ func (w *Waker) Trigger(room, handle, sender string, seq int64) string {
 		if !wasDirty || seqChanged {
 			w.notifyChange(room)
 		}
-		return "coalesced_l3"
+		return "coalesced_l3", true
 	}
 	fl.running = true
 	fl.dirty = false
@@ -208,7 +216,7 @@ func (w *Waker) Trigger(room, handle, sender string, seq int64) string {
 	default:
 	}
 	w.notifyChange(room)
-	return "waking_l3"
+	return "waking_l3", true
 }
 
 func (w *Waker) dispatchLoop(bgCtx context.Context) {
@@ -233,7 +241,11 @@ func (w *Waker) dispatchLoop(bgCtx context.Context) {
 					w.finishFlight(it.key)
 					continue
 				}
-				go w.runLoop(bgCtx, it.room, it.handle, it.key)
+				w.wg.Add(1)
+				go func(pw pendingWake) {
+					defer w.wg.Done()
+					w.runLoop(bgCtx, pw.room, pw.handle, pw.key)
+				}(it)
 			}
 		}
 	}

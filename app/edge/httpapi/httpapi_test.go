@@ -22,7 +22,7 @@ import (
 
 func newTestHTTPServer(t *testing.T) (*httptest.Server, *room.Service) {
 	t.Helper()
-	st, err := sqlite.Open(":memory:")
+	st, err := sqlite.Open(t.Context(), ":memory:")
 	if err != nil {
 		t.Fatalf("sqlite.Open: %v", err)
 	}
@@ -90,10 +90,9 @@ type noopHarnessPort struct{}
 func (noopHarnessPort) CheckSummonTarget(_ context.Context, r, h string) (string, string, error) {
 	return r, h, nil
 }
-func (noopHarnessPort) StageSummon(_ context.Context, _ harness.StageInput) (harness.StageToken, int64, error) {
-	return 1, 1, nil
+func (noopHarnessPort) StageSummon(_ context.Context, _ harness.StageInput) (harness.RollbackFunc, int64, error) {
+	return func(context.Context) error { return nil }, 1, nil
 }
-func (noopHarnessPort) RollbackSummon(_ context.Context, _ harness.StageToken) error { return nil }
 func (noopHarnessPort) BindMemberDriver(_ context.Context, _, _, _, _, _ string, _ map[string]string) error {
 	return nil
 }
@@ -106,7 +105,7 @@ func TestHTTPErrorStatusTaxonomyAndGracefulShutdownCancelsWait(t *testing.T) {
 	t.Setenv("ANTIGRAVITY_CSRF_TOKEN", "")
 	dir := t.TempDir()
 
-	st, err := sqlite.Open(":memory:")
+	st, err := sqlite.Open(t.Context(), ":memory:")
 	if err != nil {
 		t.Fatalf("sqlite.Open: %v", err)
 	}
@@ -171,9 +170,16 @@ func TestHTTPErrorStatusTaxonomyAndGracefulShutdownCancelsWait(t *testing.T) {
 	time.Sleep(40 * time.Millisecond)
 
 	stopAt := time.Now()
-	if err := cli.Stop(t.Context()); err != nil {
-		t.Fatalf("Stop: %v", err)
+	// Fire two concurrent shutdown requests to prove handleShutdown is idempotent under -race.
+	var stopWG sync.WaitGroup
+	stopWG.Add(2)
+	for range 2 {
+		go func() {
+			defer stopWG.Done()
+			_ = cli.Stop(t.Context())
+		}()
 	}
+	stopWG.Wait()
 	select {
 	case serr := <-serveDone:
 		if serr != nil {
@@ -379,5 +385,21 @@ func TestWebUIEndpointsPaginationSSESyncAndCSRF(t *testing.T) {
 	zeroSeq := int64(0)
 	if _, err := cli.Detail(ctx, room.DetailRequest{Room: "pag-room", BeforeSeq: &zeroSeq}); err == nil {
 		t.Fatalf("expected error for non-positive before_seq in POST /api/v1/rooms/detail")
+	}
+
+	// Invalid limit query param must return 400 Bad Request rather than silently defaulting.
+	for _, badURL := range []string{
+		ts.URL + "/api/v1/rooms/pag-room?limit=abc",
+		ts.URL + "/api/v1/rooms/pag-room?limit=-1",
+		ts.URL + "/api/v1/messages?limit=0",
+	} {
+		badResp, err := http.Get(badURL)
+		if err != nil {
+			t.Fatalf("GET %s: %v", badURL, err)
+		}
+		_ = badResp.Body.Close()
+		if badResp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("expected 400 for %s, got %d", badURL, badResp.StatusCode)
+		}
 	}
 }

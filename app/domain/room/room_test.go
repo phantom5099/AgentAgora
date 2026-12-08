@@ -16,7 +16,7 @@ import (
 
 func newTestService(t *testing.T) *room.Service {
 	t.Helper()
-	st, err := sqlite.Open(":memory:")
+	st, err := sqlite.Open(t.Context(), ":memory:")
 	if err != nil {
 		t.Fatalf("sqlite.Open: %v", err)
 	}
@@ -279,7 +279,11 @@ func TestPersistedWakeReceiptsAndMemberExitEvents(t *testing.T) {
 		}
 	}
 
-	sub, cancelSub := svc.SubscribeTail("obs")
+	obsRoom, err := room.ParseRoomName("obs")
+	if err != nil {
+		t.Fatalf("ParseRoomName: %v", err)
+	}
+	sub, cancelSub := svc.SubscribeTail(obsRoom)
 	defer cancelSub()
 
 	// Both @bob (mentions) and @watcher (filter=all) block on Wait; @alice only mentions @bob.
@@ -319,8 +323,9 @@ func TestPersistedWakeReceiptsAndMemberExitEvents(t *testing.T) {
 	for sseMsg == nil {
 		select {
 		case ev := <-sub.Ch:
-			if ev.Message != nil && ev.Message.Seq == 1 {
-				sseMsg = ev.Message
+			if me, ok := ev.(room.MessageEvent); ok && me.Message.Seq == 1 {
+				cp := me.Message
+				sseMsg = &cp
 			}
 		case <-deadline:
 			t.Fatalf("timed out waiting for SSE message with receipts")
@@ -502,7 +507,7 @@ CREATE TABLE room_state (
 		t.Fatalf("close legacy db: %v", err)
 	}
 
-	st, err := sqlite.Open(dbPath)
+	st, err := sqlite.Open(t.Context(), dbPath)
 	if err != nil {
 		t.Fatalf("sqlite.Open on legacy db: %v", err)
 	}
@@ -597,5 +602,30 @@ func TestWaitExitDoesNotReviveLeftOrDisconnectedMemberAndSuppressedFilterAll(t *
 		if m.Handle == "bob" && (m.Presence != room.PresenceOffline || m.LeaveReason != "left" || m.LeftAt == nil) {
 			t.Fatalf("Wait defer revived left bob: %+v", m)
 		}
+	}
+}
+
+func TestStrictWakePolicyAndMissingBlackboardKey(t *testing.T) {
+	svc := newTestService(t)
+	ctx := t.Context()
+
+	if _, err := svc.Join(ctx, room.JoinRequest{Room: "strict", Handle: "alice", WakePolicy: "autoo"}); !errors.Is(err, room.ErrInvalidArgument) {
+		t.Fatalf("expected ErrInvalidArgument for typo wake_policy, got %v", err)
+	}
+	if _, err := svc.Join(ctx, room.JoinRequest{Room: "strict", Handle: "alice", WakePolicy: "auto"}); err != nil {
+		t.Fatalf("Join with valid wake_policy=auto: %v", err)
+	}
+
+	// Missing state key returns Entry=nil without error while store uses ErrStateNotFound (zero nil,nil).
+	missing, err := svc.State(ctx, room.StateRequest{Room: "strict", Action: "get", Key: "nonexistent"})
+	if err != nil || missing.Entry != nil {
+		t.Fatalf("expected missing key Entry=nil err=nil, got err=%v resp=%+v", err, missing)
+	}
+
+	// Invalid caller handle on StageSummon must return ErrInvalidArgument instead of silently falling back to "summon".
+	if _, _, err := svc.StageSummon(ctx, room.StageSummonParams{
+		Room: "strict", Handle: "peer", CallerHandle: "bad caller!", Driver: "codex", HandoffBody: "@peer hi",
+	}); !errors.Is(err, room.ErrInvalidArgument) {
+		t.Fatalf("expected ErrInvalidArgument for invalid CallerHandle, got %v", err)
 	}
 }

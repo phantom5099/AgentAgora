@@ -131,9 +131,8 @@ func (i *Instance) registerRoomTools() {
 			return nil, room.LeaveResponse{}, err
 		}
 		resp, err := i.rooms.Leave(ctx, room.LeaveRequest{
-			Room:      rn,
-			Handle:    handle,
-			SessionID: sessID,
+			Room:   rn,
+			Handle: handle,
 		})
 		if err == nil {
 			i.forgetJoin(sessID, rn, handle)

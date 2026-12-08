@@ -32,6 +32,9 @@ var forbiddenPkgNames = map[string]bool{
 	"shared":       true,
 	"util":         true,
 	"utils":        true,
+	"helper":       true,
+	"helpers":      true,
+	"misc":         true,
 	"model":        true,
 	"models":       true,
 	"orchestrator": true,
@@ -145,6 +148,13 @@ func checkImport(fromRelDir string, isTestFile bool, imp string) string {
 		}
 	}
 
+	// Embedded Web UI assets may only be wired at composition root app/cmd/* (or tests).
+	if isInternal && hasPathPrefix(targetRel, "web") {
+		if !isTestFile && !hasPathPrefix(fromRelDir, "app/cmd") {
+			return "only app/cmd/* (or tests) may import embedded frontend package web"
+		}
+	}
+
 	switch {
 	case hasPathPrefix(fromRelDir, "app/platform"):
 		if isInternal && !hasPathPrefix(targetRel, "app/platform") {
@@ -216,6 +226,9 @@ func TestCheckImportBoundaryCases(t *testing.T) {
 		{"edge importing sqlite forbidden", "app/edge/httpapi", false, modulePrefix + "/app/domain/room/sqlite", false},
 		{"platform importing domain forbidden", "app/platform/paths", false, modulePrefix + "/app/domain/room", false},
 		{"domain importing mcp sdk forbidden", "app/domain/harness", false, "github.com/modelcontextprotocol/go-sdk/mcp", false},
+		{"cmd wires web embed", "app/cmd/agora", false, modulePrefix + "/web", true},
+		{"edge importing web embed forbidden", "app/edge/httpapi", false, modulePrefix + "/web", false},
+		{"domain importing web embed forbidden", "app/domain/room", false, modulePrefix + "/web", false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

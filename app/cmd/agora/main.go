@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"log"
 	"os"
-	"strings"
 	"time"
 
 	"github.com/phantom5099/AgentAgora/app/domain/harness"
@@ -76,7 +75,7 @@ func (b *roomHarnessBridge) CheckSummonTarget(ctx context.Context, roomName, han
 	return b.rooms.CheckSummonTarget(ctx, roomName, handle)
 }
 
-func (b *roomHarnessBridge) StageSummon(ctx context.Context, in harness.StageInput) (harness.StageToken, int64, error) {
+func (b *roomHarnessBridge) StageSummon(ctx context.Context, in harness.StageInput) (harness.RollbackFunc, int64, error) {
 	st, msg, err := b.rooms.StageSummon(ctx, room.StageSummonParams{
 		Room:              in.Room,
 		Handle:            in.Handle,
@@ -89,15 +88,12 @@ func (b *roomHarnessBridge) StageSummon(ctx context.Context, in harness.StageInp
 		HandoffBody:       in.HandoffBody,
 		ReceiptStatus:     in.ReceiptStatus,
 	})
-	return st, msg.Seq, err
-}
-
-func (b *roomHarnessBridge) RollbackSummon(ctx context.Context, token harness.StageToken) error {
-	st, ok := token.(room.SummonStaging)
-	if !ok {
-		return nil
+	if err != nil {
+		return nil, 0, err
 	}
-	return b.rooms.RollbackSummon(ctx, st)
+	return func(rbCtx context.Context) error {
+		return b.rooms.RollbackSummon(rbCtx, st)
+	}, msg.Seq, nil
 }
 
 func (b *roomHarnessBridge) BindMemberDriver(ctx context.Context, roomName, handle, drv, extSessionID, wakePolicy string, meta map[string]string) error {
@@ -110,7 +106,7 @@ func (b *roomHarnessBridge) InspectWakeTarget(ctx context.Context, roomName, han
 		return harness.TargetCheckSnapshot{}, err
 	}
 	return harness.TargetCheckSnapshot{
-		Waiting:           b.rooms.IsWaiting(roomName, handle),
+		Waiting:           b.rooms.IsWaitingRaw(roomName, handle),
 		LoopGuardPaused:   rm.IsLoopGuardPaused(),
 		Closed:            rm.Closed,
 		Driver:            mem.Driver,
@@ -143,13 +139,6 @@ func (b *roomHarnessBridge) DispatchWake(req room.WakeDispatchRequest) (room.Del
 	}, true
 }
 
-func resolveDir(flagVal string) (string, error) {
-	if strings.TrimSpace(flagVal) != "" {
-		return flagVal, nil
-	}
-	return paths.DataDir()
-}
-
 func runServe(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	hostFlag := fs.String("host", paths.DefaultHost, "Bind address (loopback recommended)")
@@ -159,7 +148,7 @@ func runServe(ctx context.Context, args []string) error {
 		return err
 	}
 
-	dataDir, err := resolveDir(*dataDirFlag)
+	dataDir, err := paths.ResolveDataDir(*dataDirFlag)
 	if err != nil {
 		return err
 	}
@@ -167,7 +156,7 @@ func runServe(ctx context.Context, args []string) error {
 		return err
 	}
 
-	st, err := sqlite.Open(paths.DBFile(dataDir))
+	st, err := sqlite.Open(ctx, paths.DBFile(dataDir))
 	if err != nil {
 		return err
 	}
@@ -206,7 +195,7 @@ func runMCP(ctx context.Context, args []string) error {
 	// Stdio JSON-RPC framing requires zero stray output on stdout.
 	log.SetOutput(os.Stderr)
 
-	dataDir, err := resolveDir(*dataDirFlag)
+	dataDir, err := paths.ResolveDataDir(*dataDirFlag)
 	if err != nil {
 		return err
 	}

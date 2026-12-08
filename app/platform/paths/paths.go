@@ -55,6 +55,14 @@ func DataDir() (string, error) {
 	return filepath.Join(home, ".agentagora"), nil
 }
 
+// ResolveDataDir returns override when non-empty, otherwise falls back to DataDir.
+func ResolveDataDir(override string) (string, error) {
+	if trimmed := strings.TrimSpace(override); trimmed != "" {
+		return trimmed, nil
+	}
+	return DataDir()
+}
+
 // EnsureDir creates dir and its parents if needed.
 func EnsureDir(dir string) error {
 	return os.MkdirAll(dir, 0o755)
@@ -92,7 +100,10 @@ func WriteJSONAtomic(targetPath string, v any, perm os.FileMode) error {
 		_ = tmpFile.Close()
 		return err
 	}
-	_ = tmpFile.Chmod(perm)
+	if err := tmpFile.Chmod(perm); err != nil {
+		_ = tmpFile.Close()
+		return err
+	}
 	if err := tmpFile.Close(); err != nil {
 		return err
 	}

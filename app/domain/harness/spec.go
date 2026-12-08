@@ -11,11 +11,49 @@ import (
 	"strings"
 )
 
+// DriverMode enumerates the declarative execution modes supported by harness drivers.
+type DriverMode string
+
 const (
-	ModeExec   = "exec"
-	ModeHTTP   = "http"
-	ModeManual = "manual"
+	ModeExec   DriverMode = "exec"
+	ModeHTTP   DriverMode = "http"
+	ModeManual DriverMode = "manual"
 )
+
+func validateDriverMode(m DriverMode) error {
+	switch m {
+	case ModeExec, ModeHTTP, ModeManual:
+		return nil
+	default:
+		return fmt.Errorf("%w: unsupported driver mode %q (expected exec, http, or manual)", ErrDriverConfig, m)
+	}
+}
+
+func validateActionMode(m DriverMode) error {
+	if m == "" {
+		return nil
+	}
+	return validateDriverMode(m)
+}
+
+// RedactedSecret wraps sensitive credentials (such as CSRF tokens) so accidental
+// formatting or JSON marshaling always emits "[REDACTED]" instead of leaking secrets.
+type RedactedSecret struct {
+	val string
+}
+
+// NewRedactedSecret seals raw into a redacted credential value.
+func NewRedactedSecret(raw string) RedactedSecret { return RedactedSecret{val: raw} }
+
+// Reveal returns the underlying secret value only at explicit I/O boundaries.
+func (s RedactedSecret) Reveal() string { return s.val }
+
+func (RedactedSecret) String() string   { return "[REDACTED]" }
+func (RedactedSecret) GoString() string { return "[REDACTED]" }
+
+func (RedactedSecret) MarshalJSON() ([]byte, error) {
+	return []byte(`"[REDACTED]"`), nil
+}
 
 // PreflightSpec fetches dynamic defaults or pre-creates a session prior to spawn or wake.
 type PreflightSpec struct {
@@ -37,7 +75,7 @@ type AutoStartSpec struct {
 
 // ActionSpec declaratively describes how to spawn a new session or wake an existing session.
 type ActionSpec struct {
-	Mode          string          `json:"mode,omitempty"` // optional override of DriverSpec.Mode
+	Mode          DriverMode      `json:"mode,omitempty"` // optional override of DriverSpec.Mode
 	BinCandidates []string        `json:"bin_candidates,omitempty"`
 	Preflight     []PreflightSpec `json:"preflight,omitempty"`
 
@@ -64,7 +102,7 @@ type DriverSpec struct {
 	Name           string         `json:"name"`
 	Aliases        []string       `json:"aliases,omitempty"`
 	Description    string         `json:"description,omitempty"`
-	Mode           string         `json:"mode"`
+	Mode           DriverMode     `json:"mode"`
 	BinCandidates  []string       `json:"bin_candidates,omitempty"`
 	PortFile       string         `json:"port_file,omitempty"`
 	DefaultBaseURL string         `json:"default_base_url,omitempty"`
@@ -82,8 +120,7 @@ type driversFile struct {
 	Drivers map[string]DriverSpec `json:"drivers"`
 }
 
-// BuiltinSpecs returns the built-in declarative harness specifications.
-func BuiltinSpecs() map[string]DriverSpec {
+func builtinSpecs() map[string]DriverSpec {
 	return map[string]DriverSpec{
 		"codex": {
 			Name:        "codex",
@@ -231,9 +268,8 @@ func BuiltinSpecs() map[string]DriverSpec {
 	}
 }
 
-// LoadSpecs merges built-in driver specs with optional field-level overrides from driversPath.
-func LoadSpecs(driversPath string) (map[string]DriverSpec, error) {
-	merged := BuiltinSpecs()
+func loadSpecs(driversPath string) (map[string]DriverSpec, error) {
+	merged := builtinSpecs()
 	if driversPath == "" {
 		return merged, nil
 	}
@@ -250,16 +286,43 @@ func LoadSpecs(driversPath string) (map[string]DriverSpec, error) {
 	}
 	for rawKey, ov := range df.Drivers {
 		key := strings.ToLower(strings.TrimSpace(rawKey))
+		var spec DriverSpec
 		if base, exists := merged[key]; exists {
-			merged[key] = mergeSpec(base, ov)
+			spec = mergeSpec(base, ov)
 		} else {
 			if ov.Name == "" {
 				ov.Name = key
 			}
-			merged[key] = ov
+			spec = ov
 		}
+		if err := validateDriverSpec(key, spec); err != nil {
+			return nil, err
+		}
+		merged[key] = spec
 	}
 	return merged, nil
+}
+
+func validateDriverSpec(key string, sp DriverSpec) error {
+	if err := validateDriverMode(sp.Mode); err != nil {
+		return fmt.Errorf("driver %q: %w", key, err)
+	}
+	if sp.Spawn != nil {
+		if err := validateActionMode(sp.Spawn.Mode); err != nil {
+			return fmt.Errorf("driver %q spawn: %w", key, err)
+		}
+	}
+	if sp.Wake != nil {
+		if err := validateActionMode(sp.Wake.Mode); err != nil {
+			return fmt.Errorf("driver %q wake: %w", key, err)
+		}
+		if sp.Wake.Fallback != nil {
+			if err := validateActionMode(sp.Wake.Fallback.Mode); err != nil {
+				return fmt.Errorf("driver %q wake.fallback: %w", key, err)
+			}
+		}
+	}
+	return nil
 }
 
 func mergeSpec(base, ov DriverSpec) DriverSpec {
@@ -311,7 +374,7 @@ func mergeSpec(base, ov DriverSpec) DriverSpec {
 	return base
 }
 
-func SortedNames(m map[string]DriverSpec) []string {
+func sortedNames(m map[string]DriverSpec) []string {
 	keys := slices.Collect(maps.Keys(m))
 	slices.Sort(keys)
 	return keys

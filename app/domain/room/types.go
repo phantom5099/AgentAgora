@@ -164,9 +164,8 @@ type JoinResponse struct {
 }
 
 type LeaveRequest struct {
-	Room      string `json:"room"`
-	Handle    string `json:"handle"`
-	SessionID string `json:"session_id,omitempty"`
+	Room   string `json:"room"`
+	Handle string `json:"handle"`
 }
 
 type LeaveResponse struct {
@@ -298,14 +297,32 @@ type ResumeResponse struct {
 }
 
 // SummonStaging captures pre-registration state so synchronous spawn failures can roll back cleanly.
+// Unexported fields prevent constructing contradictory states (such as created=false with prevMember=nil).
 type SummonStaging struct {
-	Room          string
-	Handle        string
-	MessageSeq    int64
-	CreatedMember bool
-	PrevMember    *Member
-	PrevCaller    *Member
+	room       RoomName
+	handle     Handle
+	messageSeq int64
+	prevMember *Member
+	prevCaller *Member
 }
+
+// NewSummonStaging constructs a valid SummonStaging snapshot (prevMember == nil means member was newly created).
+func NewSummonStaging(rn RoomName, h Handle, messageSeq int64, prevMember, prevCaller *Member) SummonStaging {
+	return SummonStaging{
+		room:       rn,
+		handle:     h,
+		messageSeq: messageSeq,
+		prevMember: prevMember,
+		prevCaller: prevCaller,
+	}
+}
+
+func (s SummonStaging) Room() RoomName      { return s.room }
+func (s SummonStaging) Handle() Handle      { return s.handle }
+func (s SummonStaging) MessageSeq() int64   { return s.messageSeq }
+func (s SummonStaging) CreatedMember() bool { return s.prevMember == nil }
+func (s SummonStaging) PrevMember() *Member { return s.prevMember }
+func (s SummonStaging) PrevCaller() *Member { return s.prevCaller }
 
 // StageSummonParams describes pre-registration and handoff message inputs after preflight succeeds.
 type StageSummonParams struct {
@@ -319,6 +336,50 @@ type StageSummonParams struct {
 	CWD               string
 	HandoffBody       string
 	ReceiptStatus     string
+}
+
+// StagedSummonInput is the parsed, boundary-validated payload consumed by Store.StageSummon.
+type StagedSummonInput struct {
+	Room              RoomName
+	Handle            Handle
+	CallerHandle      Handle
+	Driver            string
+	ExternalSessionID string
+	WakePolicy        WakePolicy
+	DriverMeta        map[string]string
+	CWD               string
+	HandoffBody       string
+	ReceiptStatus     string
+}
+
+// JoinInput is the parsed, boundary-validated payload consumed by Store.JoinMember.
+type JoinInput struct {
+	Room              RoomName
+	Handle            Handle
+	SessionID         string
+	Harness           string
+	Driver            string
+	ExternalSessionID string
+	WakePolicy        *WakePolicy
+	DriverMeta        map[string]string
+	Topic             string
+	CWD               string
+	Summary           string
+	MaxHops           int
+	Force             bool
+}
+
+// PostInput is the parsed, boundary-validated payload consumed by Store.PostMessage.
+type PostInput struct {
+	Room           RoomName
+	Handle         Handle
+	SessionID      string
+	Harness        string
+	Body           string
+	Mentions       []string
+	Refs           []Ref
+	Wake           bool
+	ResetLoopGuard bool
 }
 
 // WakeDispatchRequest carries the room member snapshot needed by an optional L3 wake dispatcher.
@@ -336,34 +397,35 @@ type WakeDispatcher interface {
 }
 
 // Store is the persistence contract required by room.Service (implemented by room/sqlite).
+// All identifiers arrive pre-parsed as sealed RoomName/Handle/WakePolicy values.
 type Store interface {
-	EnsureRoom(ctx context.Context, roomName, topic string, maxHops int, reopen bool) (Room, error)
-	GetRoom(ctx context.Context, roomName string) (Room, error)
+	EnsureRoom(ctx context.Context, rn RoomName, topic string, maxHops int, reopen bool) (Room, error)
+	GetRoom(ctx context.Context, rn RoomName) (Room, error)
 	ListRooms(ctx context.Context) ([]Room, error)
-	CloseRoom(ctx context.Context, roomName string) (Room, error)
-	ResumeRoom(ctx context.Context, roomName string, maxHops int) (Room, error)
+	CloseRoom(ctx context.Context, rn RoomName) (Room, error)
+	ResumeRoom(ctx context.Context, rn RoomName, maxHops int) (Room, error)
 
-	JoinMember(ctx context.Context, req JoinRequest, isWaiting func(room, handle string) bool) (Room, Member, error)
-	GetMember(ctx context.Context, roomName, handle string) (Member, error)
-	ListMembers(ctx context.Context, roomName string) ([]Member, error)
-	TouchMember(ctx context.Context, roomName, handle string) error
-	LeaveMember(ctx context.Context, roomName, handle string) error
-	DisconnectSession(ctx context.Context, sessionID string) ([]string, error)
-	SetMemberDriverBinding(ctx context.Context, roomName, handle, drv, extSessionID, wakePolicy string, meta map[string]string) error
-	ListMemberEvents(ctx context.Context, roomName string, minSeq, maxSeq int64, limit int) ([]MemberEvent, error)
+	JoinMember(ctx context.Context, in JoinInput, isWaiting func(rn RoomName, h Handle) bool) (Room, Member, error)
+	GetMember(ctx context.Context, rn RoomName, h Handle) (Member, error)
+	ListMembers(ctx context.Context, rn RoomName) ([]Member, error)
+	TouchMember(ctx context.Context, rn RoomName, h Handle) error
+	LeaveMember(ctx context.Context, rn RoomName, h Handle) error
+	DisconnectSession(ctx context.Context, sessionID string) ([]RoomName, error)
+	SetMemberDriverBinding(ctx context.Context, rn RoomName, h Handle, drv, extSessionID string, wakePolicy *WakePolicy, meta map[string]string) error
+	ListMemberEvents(ctx context.Context, rn RoomName, minSeq, maxSeq int64, limit int) ([]MemberEvent, error)
 
-	StageSummon(ctx context.Context, p StageSummonParams) (SummonStaging, Message, error)
+	StageSummon(ctx context.Context, in StagedSummonInput) (SummonStaging, Message, error)
 	RollbackSummon(ctx context.Context, st SummonStaging) error
 
-	PostMessage(ctx context.Context, req PostRequest) (Message, Room, bool, error)
-	UpdateMessageReceipts(ctx context.Context, roomName string, seq int64, receipts []DeliveryReceipt) error
-	ReadMessages(ctx context.Context, roomName string, afterSeq int64, limit int) ([]Message, int64, bool, error)
-	RecentMessages(ctx context.Context, roomName string, beforeSeq int64, limit int) ([]Message, bool, error)
+	PostMessage(ctx context.Context, in PostInput) (Message, Room, bool, error)
+	UpdateMessageReceipts(ctx context.Context, rn RoomName, seq int64, receipts []DeliveryReceipt) error
+	ReadMessages(ctx context.Context, rn RoomName, afterSeq int64, limit int) ([]Message, int64, bool, error)
+	RecentMessages(ctx context.Context, rn RoomName, beforeSeq int64, limit int) ([]Message, bool, error)
 	RecentGlobalMessages(ctx context.Context, limit int) ([]Message, error)
-	AdvanceCursor(ctx context.Context, roomName, handle string, seq int64, delivered bool) error
+	AdvanceCursor(ctx context.Context, rn RoomName, h Handle, seq int64, delivered bool) error
 
-	ListState(ctx context.Context, roomName string) ([]StateEntry, error)
-	GetState(ctx context.Context, roomName, key string) (*StateEntry, error)
-	SetState(ctx context.Context, roomName, key, value, updatedBy string, expectedVersion *int64) (StateEntry, error)
-	DeleteState(ctx context.Context, roomName, key string) (bool, error)
+	ListState(ctx context.Context, rn RoomName) ([]StateEntry, error)
+	GetState(ctx context.Context, rn RoomName, key string) (StateEntry, error)
+	SetState(ctx context.Context, rn RoomName, key, value, updatedBy string, expectedVersion *int64) (StateEntry, error)
+	DeleteState(ctx context.Context, rn RoomName, key string) (bool, error)
 }

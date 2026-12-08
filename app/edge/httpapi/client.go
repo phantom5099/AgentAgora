@@ -204,11 +204,14 @@ func (c *Client) doJSON(ctx context.Context, httpCli *http.Client, method, path 
 		heal := c.autoHeal
 		c.mu.RUnlock()
 		if heal != nil {
-			if newURL, herr := heal(ctx); herr == nil && newURL != "" {
+			newURL, herr := heal(ctx)
+			if herr == nil && newURL != "" {
 				c.mu.Lock()
 				c.baseURL = strings.TrimRight(newURL, "/")
 				c.mu.Unlock()
 				resp, err = attempt()
+			} else if cerr := ctx.Err(); cerr != nil {
+				return cerr
 			}
 		}
 	}
@@ -340,8 +343,12 @@ func (c *Client) DisconnectSession(ctx context.Context, sessionID string) error 
 // Tail streams real-time SSE room messages until ctx is canceled.
 func (c *Client) Tail(ctx context.Context, roomName string, onMsg func(room.Message)) error {
 	endpoint := c.BaseURL() + "/api/v1/events"
-	if trimmed := strings.TrimPrefix(strings.TrimSpace(roomName), "#"); trimmed != "" {
-		endpoint += "?room=" + url.QueryEscape(trimmed)
+	if strings.TrimSpace(roomName) != "" {
+		rn, err := room.ParseRoomName(roomName)
+		if err != nil {
+			return err
+		}
+		endpoint += "?room=" + url.QueryEscape(rn.String())
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {

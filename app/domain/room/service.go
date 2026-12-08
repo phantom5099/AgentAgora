@@ -16,8 +16,8 @@ import (
 // Waiter tracks an active blocking L1 (room_wait) or L2 (agora listen) listener.
 type Waiter struct {
 	ID     uint64
-	Room   string
-	Handle string
+	Room   RoomName
+	Handle Handle
 	Filter string
 	Ch     chan struct{}
 }
@@ -28,17 +28,32 @@ type SyncNotice struct {
 	Reason string `json:"reason"`
 }
 
-// StreamEvent carries either a live published Message or a lightweight SyncNotice over SubscribeTail.
-type StreamEvent struct {
-	Room    string
-	Message *Message
-	Sync    *SyncNotice
+// StreamEvent is a sealed sum type emitted over SubscribeTail (either MessageEvent or SyncEvent).
+type StreamEvent interface {
+	EventRoom() string
+	isStreamEvent()
 }
+
+// MessageEvent carries a live persisted room message over SubscribeTail.
+type MessageEvent struct {
+	Message Message
+}
+
+func (e MessageEvent) EventRoom() string { return e.Message.Room }
+func (MessageEvent) isStreamEvent()      {}
+
+// SyncEvent carries a lightweight room mutation notice over SubscribeTail.
+type SyncEvent struct {
+	Notice SyncNotice
+}
+
+func (e SyncEvent) EventRoom() string { return e.Notice.Room }
+func (SyncEvent) isStreamEvent()      {}
 
 // TailSub receives real-time room stream events for CLI tail or SSE streams.
 type TailSub struct {
 	ID   uint64
-	Room string
+	Room RoomName
 	Ch   chan StreamEvent
 }
 
@@ -49,7 +64,7 @@ type Service struct {
 
 	mu       sync.RWMutex
 	waker    WakeDispatcher
-	waiters  map[string]map[uint64]*Waiter
+	waiters  map[RoomName]map[uint64]*Waiter
 	tailSubs map[uint64]*TailSub
 	nextID   atomic.Uint64
 }
@@ -59,7 +74,7 @@ func NewService(st Store) *Service {
 	return &Service{
 		store:     st,
 		startedAt: time.Now().UTC(),
-		waiters:   make(map[string]map[uint64]*Waiter),
+		waiters:   make(map[RoomName]map[uint64]*Waiter),
 		tailSubs:  make(map[uint64]*TailSub),
 	}
 }
@@ -80,21 +95,35 @@ func (s *Service) wakeDispatcher() WakeDispatcher {
 func (s *Service) StartedAt() time.Time { return s.startedAt }
 
 // IsWaiting reports whether (room, handle) currently has an active L1/L2 waiter.
-func (s *Service) IsWaiting(roomName, handle string) bool {
+func (s *Service) IsWaiting(rn RoomName, h Handle) bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	for _, w := range s.waiters[roomName] {
-		if w.Handle == handle {
+	for _, w := range s.waiters[rn] {
+		if w.Handle == h {
 			return true
 		}
 	}
 	return false
 }
 
-// ComputePresence derives accurate protocol presence from waiters and lease TTL.
-func (s *Service) ComputePresence(m Member, now time.Time) Presence {
-	if s.IsWaiting(m.Room, m.Handle) {
-		return PresenceWaiting
+// IsWaitingRaw checks waiter presence using unparsed identifiers from external ports.
+func (s *Service) IsWaitingRaw(roomName, handle string) bool {
+	rn, err := ParseRoomName(roomName)
+	if err != nil {
+		return false
+	}
+	h, err := ParseHandle(handle)
+	if err != nil {
+		return false
+	}
+	return s.IsWaiting(rn, h)
+}
+
+func (s *Service) computePresence(m Member, now time.Time) Presence {
+	if rn, rerr := ParseRoomName(m.Room); rerr == nil {
+		if h, herr := ParseHandle(m.Handle); herr == nil && s.IsWaiting(rn, h) {
+			return PresenceWaiting
+		}
 	}
 	if m.LeaseExpiresAt == nil || !m.LeaseExpiresAt.After(now) {
 		return PresenceOffline
@@ -109,7 +138,7 @@ func (s *Service) enrichMembers(members []Member) []Member {
 	now := time.Now().UTC()
 	out := make([]Member, len(members))
 	for i, m := range members {
-		m.Presence = s.ComputePresence(m, now)
+		m.Presence = s.computePresence(m, now)
 		if m.Presence == PresenceOffline && m.LeftAt == nil && m.LeaseExpiresAt != nil && !m.LeaseExpiresAt.After(now) {
 			exp := *m.LeaseExpiresAt
 			m.LeftAt = &exp
@@ -136,14 +165,18 @@ func (s *Service) List(ctx context.Context, req ListRequest) (ListResponse, erro
 	if err != nil {
 		return ListResponse{}, err
 	}
-	wsFilter := strings.ToLower(NormalizePath(req.Workspace))
+	wsFilter := strings.ToLower(normalizePath(req.Workspace))
 	summaries := make([]Summary, 0, len(rooms))
 
 	for _, r := range rooms {
 		if r.Closed && !req.IncludeClosed {
 			continue
 		}
-		rawMembers, err := s.store.ListMembers(ctx, r.Name)
+		rn, err := ParseRoomName(r.Name)
+		if err != nil {
+			return ListResponse{}, err
+		}
+		rawMembers, err := s.store.ListMembers(ctx, rn)
 		if err != nil {
 			return ListResponse{}, err
 		}
@@ -154,7 +187,7 @@ func (s *Service) List(ctx context.Context, req ListRequest) (ListResponse, erro
 		var workspaces []string
 		for _, m := range members {
 			if m.CWD != "" {
-				norm := strings.ToLower(NormalizePath(m.CWD))
+				norm := strings.ToLower(normalizePath(m.CWD))
 				if _, ok := wsSet[norm]; !ok {
 					wsSet[norm] = struct{}{}
 					workspaces = append(workspaces, m.CWD)
@@ -171,7 +204,7 @@ func (s *Service) List(ctx context.Context, req ListRequest) (ListResponse, erro
 		if wsFilter != "" {
 			matched := false
 			for _, ws := range workspaces {
-				normWS := strings.ToLower(NormalizePath(ws))
+				normWS := strings.ToLower(normalizePath(ws))
 				if strings.Contains(normWS, wsFilter) || strings.Contains(wsFilter, normWS) {
 					matched = true
 					break
@@ -202,13 +235,44 @@ func (s *Service) List(ctx context.Context, req ListRequest) (ListResponse, erro
 
 // Join enters or creates/reopens a room and returns a cold-start context snapshot.
 func (s *Service) Join(ctx context.Context, req JoinRequest) (JoinResponse, error) {
-	rm, member, err := s.store.JoinMember(ctx, req, s.IsWaiting)
+	rn, err := ParseRoomName(req.Room)
 	if err != nil {
 		return JoinResponse{}, err
 	}
-	member.Presence = s.ComputePresence(member, time.Now().UTC())
+	h, err := ParseHandle(req.Handle)
+	if err != nil {
+		return JoinResponse{}, err
+	}
+	var wpPtr *WakePolicy
+	if strings.TrimSpace(req.WakePolicy) != "" {
+		wp, werr := ParseWakePolicy(req.WakePolicy, WakePolicyManual)
+		if werr != nil {
+			return JoinResponse{}, werr
+		}
+		wpPtr = &wp
+	}
 
-	allMembers, err := s.store.ListMembers(ctx, rm.Name)
+	rm, member, err := s.store.JoinMember(ctx, JoinInput{
+		Room:              rn,
+		Handle:            h,
+		SessionID:         req.SessionID,
+		Harness:           req.Harness,
+		Driver:            strings.ToLower(strings.TrimSpace(req.Driver)),
+		ExternalSessionID: strings.TrimSpace(req.ExternalSessionID),
+		WakePolicy:        wpPtr,
+		DriverMeta:        req.DriverMeta,
+		Topic:             strings.TrimSpace(req.Topic),
+		CWD:               req.CWD,
+		Summary:           req.Summary,
+		MaxHops:           req.MaxHops,
+		Force:             req.Force,
+	}, s.IsWaiting)
+	if err != nil {
+		return JoinResponse{}, err
+	}
+	member.Presence = s.computePresence(member, time.Now().UTC())
+
+	allMembers, err := s.store.ListMembers(ctx, rn)
 	if err != nil {
 		return JoinResponse{}, err
 	}
@@ -220,7 +284,7 @@ func (s *Service) Join(ctx context.Context, req JoinRequest) (JoinResponse, erro
 		}
 	}
 
-	entries, err := s.store.ListState(ctx, rm.Name)
+	entries, err := s.store.ListState(ctx, rn)
 	if err != nil {
 		return JoinResponse{}, err
 	}
@@ -232,14 +296,14 @@ func (s *Service) Join(ctx context.Context, req JoinRequest) (JoinResponse, erro
 	if histLimit <= 0 {
 		histLimit = 15
 	}
-	recent, _, err := s.store.RecentMessages(ctx, rm.Name, 0, histLimit)
+	recent, _, err := s.store.RecentMessages(ctx, rn, 0, histLimit)
 	if err != nil {
 		return JoinResponse{}, err
 	}
 	if recent == nil {
 		recent = []Message{}
 	}
-	s.NotifySync(rm.Name, "member")
+	s.notifySync(rn, "member")
 
 	return JoinResponse{
 		DaemonVersion:  paths.Version,
@@ -253,24 +317,24 @@ func (s *Service) Join(ctx context.Context, req JoinRequest) (JoinResponse, erro
 
 // Leave marks a member offline cleanly.
 func (s *Service) Leave(ctx context.Context, req LeaveRequest) (LeaveResponse, error) {
-	rn, err := NormalizeRoom(req.Room)
+	rn, err := ParseRoomName(req.Room)
 	if err != nil {
 		return LeaveResponse{}, err
 	}
-	h, err := NormalizeHandle(req.Handle)
+	h, err := ParseHandle(req.Handle)
 	if err != nil {
 		return LeaveResponse{}, err
 	}
 	if err := s.store.LeaveMember(ctx, rn, h); err != nil {
 		return LeaveResponse{}, err
 	}
-	s.NotifySync(rn, "member")
-	return LeaveResponse{Room: rn, Handle: h}, nil
+	s.notifySync(rn, "member")
+	return LeaveResponse{Room: rn.String(), Handle: h.String()}, nil
 }
 
 // Close archives a room non-destructively: marks all members offline and wakes blocked waiters.
 func (s *Service) Close(ctx context.Context, req CloseRequest) (CloseResponse, error) {
-	rn, err := NormalizeRoom(req.Room)
+	rn, err := ParseRoomName(req.Room)
 	if err != nil {
 		return CloseResponse{}, err
 	}
@@ -279,7 +343,7 @@ func (s *Service) Close(ctx context.Context, req CloseRequest) (CloseResponse, e
 		return CloseResponse{}, err
 	}
 	s.notifyAllRoomWaiters(rn)
-	s.NotifySync(rn, "room")
+	s.notifySync(rn, "room")
 	return CloseResponse{
 		DaemonVersion: paths.Version,
 		Room:          rm,
@@ -293,14 +357,14 @@ func (s *Service) DisconnectSession(ctx context.Context, sessionID string) error
 		return err
 	}
 	for _, rn := range rooms {
-		s.NotifySync(rn, "member")
+		s.notifySync(rn, "member")
 	}
 	return nil
 }
 
 // Who returns live room membership and presence state.
 func (s *Service) Who(ctx context.Context, req WhoRequest) (WhoResponse, error) {
-	rn, err := NormalizeRoom(req.Room)
+	rn, err := ParseRoomName(req.Room)
 	if err != nil {
 		return WhoResponse{}, err
 	}
@@ -329,7 +393,7 @@ func (s *Service) Who(ctx context.Context, req WhoRequest) (WhoResponse, error) 
 
 // Detail returns a complete read-only room snapshot for inspection and Web UI views.
 func (s *Service) Detail(ctx context.Context, req DetailRequest) (DetailResponse, error) {
-	rn, err := NormalizeRoom(req.Room)
+	rn, err := ParseRoomName(req.Room)
 	if err != nil {
 		return DetailResponse{}, err
 	}
@@ -411,12 +475,42 @@ func (s *Service) RecentFeed(ctx context.Context, limit int) (FeedResponse, erro
 
 // Post persists a message, wakes matching L1/L2 waiters or delegates to WakeDispatcher, and returns receipts.
 func (s *Service) Post(ctx context.Context, req PostRequest) (PostResponse, error) {
-	msg, rm, suppressed, err := s.store.PostMessage(ctx, req)
+	rn, err := ParseRoomName(req.Room)
+	if err != nil {
+		return PostResponse{}, err
+	}
+	h, err := ParseHandle(req.Handle)
+	if err != nil {
+		return PostResponse{}, err
+	}
+	body := strings.TrimSpace(req.Body)
+	if body == "" {
+		return PostResponse{}, fmt.Errorf("%w: message body cannot be empty", ErrInvalidArgument)
+	}
+	wake := true
+	if req.Wake != nil {
+		wake = *req.Wake
+	}
+	refs := req.Refs
+	if refs == nil {
+		refs = []Ref{}
+	}
+	msg, rm, suppressed, err := s.store.PostMessage(ctx, PostInput{
+		Room:           rn,
+		Handle:         h,
+		SessionID:      req.SessionID,
+		Harness:        req.Harness,
+		Body:           body,
+		Mentions:       ParseMentions(body, req.Mentions, h),
+		Refs:           refs,
+		Wake:           wake,
+		ResetLoopGuard: req.ResetLoopGuard,
+	})
 	if err != nil {
 		return PostResponse{}, err
 	}
 
-	rawMembers, err := s.store.ListMembers(ctx, rm.Name)
+	rawMembers, err := s.store.ListMembers(ctx, rn)
 	if err != nil {
 		s.broadcastTail(msg)
 		return PostResponse{}, err
@@ -424,7 +518,7 @@ func (s *Service) Post(ctx context.Context, req PostRequest) (PostResponse, erro
 	now := time.Now().UTC()
 	byHandle := make(map[string]Member, len(rawMembers))
 	for _, m := range rawMembers {
-		m.Presence = s.ComputePresence(m, now)
+		m.Presence = s.computePresence(m, now)
 		byHandle[m.Handle] = m
 	}
 
@@ -446,10 +540,10 @@ func (s *Service) Post(ctx context.Context, req PostRequest) (PostResponse, erro
 				Note:   "message persisted, but wake suppressed by loop guard",
 			})
 		}
-		for _, h := range s.allFilterWaiterHandles(rm.Name, msg.SenderHandle) {
-			if _, listed := targetSet[h]; !listed {
+		for _, wh := range s.allFilterWaiterHandles(rn, h) {
+			if _, listed := targetSet[wh]; !listed {
 				receipts = append(receipts, DeliveryReceipt{
-					Handle: h,
+					Handle: wh,
 					Status: "suppressed_loop_guard",
 					Note:   "message persisted, but wake suppressed by loop guard (filter=all)",
 				})
@@ -466,17 +560,17 @@ func (s *Service) Post(ctx context.Context, req PostRequest) (PostResponse, erro
 		}
 
 	default:
-		wokenSet := s.wakeMatchingWaiters(msg)
+		wokenSet := s.wakeMatchingWaiters(rn, msg)
 		targets := resolveTargets(msg, rawMembers)
 		if len(targets) == 0 {
 			wokenHandles := make([]string, 0, len(wokenSet))
-			for h := range wokenSet {
-				wokenHandles = append(wokenHandles, h)
+			for wh := range wokenSet {
+				wokenHandles = append(wokenHandles, wh)
 			}
 			slices.Sort(wokenHandles)
-			for _, h := range wokenHandles {
+			for _, wh := range wokenHandles {
 				receipts = append(receipts, DeliveryReceipt{
-					Handle: h,
+					Handle: wh,
 					Status: "woken",
 					Note:   "subscribed with filter=all",
 				})
@@ -485,16 +579,16 @@ func (s *Service) Post(ctx context.Context, req PostRequest) (PostResponse, erro
 		}
 
 		targetSet := make(map[string]struct{}, len(targets))
-		for _, h := range targets {
-			targetSet[h] = struct{}{}
-			if _, ok := wokenSet[h]; ok {
-				receipts = append(receipts, DeliveryReceipt{Handle: h, Status: "woken"})
+		for _, th := range targets {
+			targetSet[th] = struct{}{}
+			if _, ok := wokenSet[th]; ok {
+				receipts = append(receipts, DeliveryReceipt{Handle: th, Status: "woken"})
 				continue
 			}
-			m, exists := byHandle[h]
+			m, exists := byHandle[th]
 			if !exists {
 				receipts = append(receipts, DeliveryReceipt{
-					Handle: h,
+					Handle: th,
 					Status: "not_in_room",
 					Note:   "target handle has not joined this room",
 				})
@@ -515,25 +609,25 @@ func (s *Service) Post(ctx context.Context, req PostRequest) (PostResponse, erro
 			switch m.Presence {
 			case PresenceOffline:
 				receipts = append(receipts, DeliveryReceipt{
-					Handle: h,
+					Handle: th,
 					Status: "offline",
 					Note:   "message queued; target is currently offline",
 				})
 			case PresenceBusy:
 				receipts = append(receipts, DeliveryReceipt{
-					Handle: h,
+					Handle: th,
 					Status: "queued_busy",
 					Note:   "message queued; target is busy and will receive on next read/wait",
 				})
 			case PresenceWaiting:
 				receipts = append(receipts, DeliveryReceipt{
-					Handle: h,
+					Handle: th,
 					Status: "queued_active",
 					Note:   "target is waiting with a non-matching filter; message queued",
 				})
-			default:
+			case PresenceActive:
 				receipts = append(receipts, DeliveryReceipt{
-					Handle: h,
+					Handle: th,
 					Status: "queued_active",
 					Note:   "message queued; target is active and will receive on next read/wait",
 				})
@@ -542,15 +636,15 @@ func (s *Service) Post(ctx context.Context, req PostRequest) (PostResponse, erro
 
 		// Record any non-mentioned filter=all waiters that this message also woke.
 		extraWoken := make([]string, 0)
-		for h := range wokenSet {
-			if _, listed := targetSet[h]; !listed {
-				extraWoken = append(extraWoken, h)
+		for wh := range wokenSet {
+			if _, listed := targetSet[wh]; !listed {
+				extraWoken = append(extraWoken, wh)
 			}
 		}
 		slices.Sort(extraWoken)
-		for _, h := range extraWoken {
+		for _, wh := range extraWoken {
 			receipts = append(receipts, DeliveryReceipt{
-				Handle: h,
+				Handle: wh,
 				Status: "woken",
 				Note:   "subscribed with filter=all",
 			})
@@ -563,7 +657,7 @@ func (s *Service) Post(ctx context.Context, req PostRequest) (PostResponse, erro
 	if len(receipts) > 0 {
 		saveCtx, cancelSave := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 		defer cancelSave()
-		if saveErr := s.store.UpdateMessageReceipts(saveCtx, rm.Name, msg.Seq, receipts); saveErr != nil {
+		if saveErr := s.store.UpdateMessageReceipts(saveCtx, rn, msg.Seq, receipts); saveErr != nil {
 			s.broadcastTail(msg)
 			return PostResponse{}, saveErr
 		}
@@ -571,7 +665,7 @@ func (s *Service) Post(ctx context.Context, req PostRequest) (PostResponse, erro
 	}
 	s.broadcastTail(msg)
 	if suppressed || req.ResetLoopGuard {
-		s.NotifySync(rm.Name, "room")
+		s.notifySync(rn, "room")
 	}
 
 	return PostResponse{
@@ -585,13 +679,13 @@ func (s *Service) Post(ctx context.Context, req PostRequest) (PostResponse, erro
 
 // Read incrementally reads room messages after a sequence cursor and advances read state.
 func (s *Service) Read(ctx context.Context, req ReadRequest) (ReadResponse, error) {
-	rn, err := NormalizeRoom(req.Room)
+	rn, err := ParseRoomName(req.Room)
 	if err != nil {
 		return ReadResponse{}, err
 	}
-	var handle string
+	var handle Handle
 	if strings.TrimSpace(req.Handle) != "" {
-		handle, err = NormalizeHandle(req.Handle)
+		handle, err = ParseHandle(req.Handle)
 		if err != nil {
 			return ReadResponse{}, err
 		}
@@ -600,9 +694,12 @@ func (s *Service) Read(ctx context.Context, req ReadRequest) (ReadResponse, erro
 	var afterSeq int64
 	if req.AfterSeq != nil {
 		afterSeq = *req.AfterSeq
-	} else if handle != "" {
-		if m, err := s.store.GetMember(ctx, rn, handle); err == nil {
+	} else if !handle.IsZero() {
+		m, merr := s.store.GetMember(ctx, rn, handle)
+		if merr == nil {
 			afterSeq = m.ReadSeq
+		} else if !errors.Is(merr, ErrMemberNotFound) {
+			return ReadResponse{}, merr
 		}
 	}
 
@@ -621,12 +718,12 @@ func (s *Service) Read(ctx context.Context, req ReadRequest) (ReadResponse, erro
 		nextCursor = latestSeq
 	}
 
-	if handle != "" {
+	if !handle.IsZero() {
 		if len(msgs) > 0 {
 			if err := s.store.AdvanceCursor(ctx, rn, handle, nextCursor, false); err != nil {
 				return ReadResponse{}, err
 			}
-			s.NotifySync(rn, "member")
+			s.notifySync(rn, "member")
 		} else {
 			if err := s.store.TouchMember(ctx, rn, handle); err != nil {
 				return ReadResponse{}, err
@@ -635,7 +732,7 @@ func (s *Service) Read(ctx context.Context, req ReadRequest) (ReadResponse, erro
 	}
 
 	return ReadResponse{
-		Room:       rn,
+		Room:       rn.String(),
 		Messages:   msgs,
 		NextCursor: nextCursor,
 		LatestSeq:  latestSeq,
@@ -645,11 +742,11 @@ func (s *Service) Read(ctx context.Context, req ReadRequest) (ReadResponse, erro
 
 // Wait blocks using check-register-recheck until a matching message arrives, the room closes, or timeout elapses.
 func (s *Service) Wait(ctx context.Context, req WaitRequest) (WaitResponse, error) {
-	rn, err := NormalizeRoom(req.Room)
+	rn, err := ParseRoomName(req.Room)
 	if err != nil {
 		return WaitResponse{}, err
 	}
-	handle, err := NormalizeHandle(req.Handle)
+	handle, err := ParseHandle(req.Handle)
 	if err != nil {
 		return WaitResponse{}, err
 	}
@@ -678,7 +775,7 @@ func (s *Service) Wait(ctx context.Context, req WaitRequest) (WaitResponse, erro
 	if rm.Closed {
 		return WaitResponse{
 			Status:    "room_closed",
-			Room:      rn,
+			Room:      rn.String(),
 			Messages:  []Message{},
 			LatestSeq: rm.Seq,
 			Hint:      fmt.Sprintf("Room %q has been closed.", rn),
@@ -689,7 +786,7 @@ func (s *Service) Wait(ctx context.Context, req WaitRequest) (WaitResponse, erro
 	member, err := s.store.GetMember(ctx, rn, handle)
 	switch {
 	case errors.Is(err, ErrMemberNotFound):
-		_, member, err = s.store.JoinMember(ctx, JoinRequest{
+		_, member, err = s.store.JoinMember(ctx, JoinInput{
 			Room:      rn,
 			Handle:    handle,
 			SessionID: req.SessionID,
@@ -714,39 +811,39 @@ func (s *Service) Wait(ctx context.Context, req WaitRequest) (WaitResponse, erro
 		afterSeq = *req.AfterSeq
 	}
 
-	checkQueued := func() (*WaitResponse, error) {
+	checkQueued := func() (WaitResponse, bool, error) {
 		msgs, latestSeq, _, err := s.store.ReadMessages(ctx, rn, afterSeq, 100)
 		if err != nil {
-			return nil, err
+			return WaitResponse{}, false, err
 		}
 		triggered := false
 		for _, m := range msgs {
-			if messageTriggersWaiter(m, handle, filter) {
+			if messageTriggersWaiter(m, handle.String(), filter) {
 				triggered = true
 				break
 			}
 		}
 		if !triggered {
-			return nil, nil
+			return WaitResponse{}, false, nil
 		}
 		nextCursor := msgs[len(msgs)-1].Seq
 		if err := s.store.AdvanceCursor(ctx, rn, handle, nextCursor, true); err != nil {
-			return nil, err
+			return WaitResponse{}, false, err
 		}
-		s.NotifySync(rn, "member")
-		return &WaitResponse{
+		s.notifySync(rn, "member")
+		return WaitResponse{
 			Status:     "messages",
-			Room:       rn,
+			Room:       rn.String(),
 			Messages:   msgs,
 			NextCursor: nextCursor,
 			LatestSeq:  latestSeq,
-		}, nil
+		}, true, nil
 	}
 
-	if resp, err := checkQueued(); err != nil {
+	if resp, ok, err := checkQueued(); err != nil {
 		return WaitResponse{}, err
-	} else if resp != nil {
-		return *resp, nil
+	} else if ok {
+		return resp, nil
 	}
 
 	w := &Waiter{
@@ -757,34 +854,38 @@ func (s *Service) Wait(ctx context.Context, req WaitRequest) (WaitResponse, erro
 		Ch:     make(chan struct{}, 1),
 	}
 	s.addWaiter(w)
-	s.NotifySync(rn, "waiter")
+	s.notifySync(rn, "waiter")
 	roomClosed := false
 	defer func() {
 		s.removeWaiter(w)
 		if !roomClosed && ctx.Err() == nil {
 			cleanCtx, cancelClean := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 			defer cancelClean()
-			if rNow, err := s.store.GetRoom(cleanCtx, rn); err == nil && !rNow.Closed {
+			if rNow, rerr := s.store.GetRoom(cleanCtx, rn); rerr == nil && !rNow.Closed {
 				// Only refresh lease if member has not explicitly left or disconnected while waiting.
 				if mNow, merr := s.store.GetMember(cleanCtx, rn, handle); merr == nil && mNow.LeaseExpiresAt != nil {
 					_ = s.store.TouchMember(cleanCtx, rn, handle)
 				}
 			}
 		}
-		s.NotifySync(rn, "waiter")
+		s.notifySync(rn, "waiter")
 	}()
 
 	// Re-check queued messages and room-close state after waiter registration to close TOCTOU windows.
-	if resp, err := checkQueued(); err != nil {
+	if resp, ok, err := checkQueued(); err != nil {
 		return WaitResponse{}, err
-	} else if resp != nil {
-		return *resp, nil
+	} else if ok {
+		return resp, nil
 	}
-	if rNow, err := s.store.GetRoom(ctx, rn); err == nil && rNow.Closed {
+	rNow, err := s.store.GetRoom(ctx, rn)
+	if err != nil {
+		return WaitResponse{}, err
+	}
+	if rNow.Closed {
 		roomClosed = true
 		return WaitResponse{
 			Status:     "room_closed",
-			Room:       rn,
+			Room:       rn.String(),
 			Messages:   []Message{},
 			NextCursor: afterSeq,
 			LatestSeq:  rNow.Seq,
@@ -798,16 +899,20 @@ func (s *Service) Wait(ctx context.Context, req WaitRequest) (WaitResponse, erro
 	for {
 		select {
 		case <-w.Ch:
-			if resp, err := checkQueued(); err != nil {
+			if resp, ok, err := checkQueued(); err != nil {
 				return WaitResponse{}, err
-			} else if resp != nil {
-				return *resp, nil
+			} else if ok {
+				return resp, nil
 			}
-			if rNow, err := s.store.GetRoom(ctx, rn); err == nil && rNow.Closed {
+			rNow, err := s.store.GetRoom(ctx, rn)
+			if err != nil {
+				return WaitResponse{}, err
+			}
+			if rNow.Closed {
 				roomClosed = true
 				return WaitResponse{
 					Status:     "room_closed",
-					Room:       rn,
+					Room:       rn.String(),
 					Messages:   []Message{},
 					NextCursor: afterSeq,
 					LatestSeq:  rNow.Seq,
@@ -815,7 +920,14 @@ func (s *Service) Wait(ctx context.Context, req WaitRequest) (WaitResponse, erro
 				}, nil
 			}
 		case <-timer.C:
-			rNow, _ := s.store.GetRoom(ctx, rn)
+			rNow, err := s.store.GetRoom(ctx, rn)
+			if err != nil {
+				return WaitResponse{}, err
+			}
+			peers, err := s.onlinePeers(ctx, rn, handle)
+			if err != nil {
+				return WaitResponse{}, err
+			}
 			status := "timeout"
 			hint := "No matching messages yet. Call room_wait again if you are still expecting a reply, or check online_peers."
 			if rNow.Closed {
@@ -828,11 +940,11 @@ func (s *Service) Wait(ctx context.Context, req WaitRequest) (WaitResponse, erro
 			}
 			return WaitResponse{
 				Status:      status,
-				Room:        rn,
+				Room:        rn.String(),
 				Messages:    []Message{},
 				NextCursor:  afterSeq,
 				LatestSeq:   rNow.Seq,
-				OnlinePeers: s.onlinePeers(ctx, rn, handle),
+				OnlinePeers: peers,
 				Hint:        hint,
 			}, nil
 		case <-ctx.Done():
@@ -843,7 +955,7 @@ func (s *Service) Wait(ctx context.Context, req WaitRequest) (WaitResponse, erro
 
 // State reads, writes (with optional optimistic version lock), or deletes blackboard entries.
 func (s *Service) State(ctx context.Context, req StateRequest) (StateResponse, error) {
-	rn, err := NormalizeRoom(req.Room)
+	rn, err := ParseRoomName(req.Room)
 	if err != nil {
 		return StateResponse{}, err
 	}
@@ -853,7 +965,8 @@ func (s *Service) State(ctx context.Context, req StateRequest) (StateResponse, e
 	}
 	switch action {
 	case "get":
-		if strings.TrimSpace(req.Key) == "" {
+		key := strings.TrimSpace(req.Key)
+		if key == "" {
 			entries, err := s.store.ListState(ctx, rn)
 			if err != nil {
 				return StateResponse{}, err
@@ -861,29 +974,36 @@ func (s *Service) State(ctx context.Context, req StateRequest) (StateResponse, e
 			if entries == nil {
 				entries = []StateEntry{}
 			}
-			return StateResponse{Room: rn, Entries: entries}, nil
+			return StateResponse{Room: rn.String(), Entries: entries}, nil
 		}
-		entry, err := s.store.GetState(ctx, rn, req.Key)
+		entry, err := s.store.GetState(ctx, rn, key)
+		if errors.Is(err, ErrStateNotFound) {
+			return StateResponse{Room: rn.String(), Entry: nil}, nil
+		}
 		if err != nil {
 			return StateResponse{}, err
 		}
-		return StateResponse{Room: rn, Entry: entry}, nil
+		return StateResponse{Room: rn.String(), Entry: &entry}, nil
 	case "set":
-		entry, err := s.store.SetState(ctx, rn, req.Key, req.Value, req.Handle, req.ExpectedVersion)
+		key := strings.TrimSpace(req.Key)
+		if key == "" {
+			return StateResponse{}, fmt.Errorf("%w: state key cannot be empty", ErrInvalidArgument)
+		}
+		entry, err := s.store.SetState(ctx, rn, key, req.Value, req.Handle, req.ExpectedVersion)
 		if err != nil {
 			return StateResponse{}, err
 		}
-		s.NotifySync(rn, "state")
-		return StateResponse{Room: rn, Entry: &entry}, nil
+		s.notifySync(rn, "state")
+		return StateResponse{Room: rn.String(), Entry: &entry}, nil
 	case "delete":
-		deleted, err := s.store.DeleteState(ctx, rn, req.Key)
+		deleted, err := s.store.DeleteState(ctx, rn, strings.TrimSpace(req.Key))
 		if err != nil {
 			return StateResponse{}, err
 		}
 		if deleted {
-			s.NotifySync(rn, "state")
+			s.notifySync(rn, "state")
 		}
-		return StateResponse{Room: rn, Deleted: deleted}, nil
+		return StateResponse{Room: rn.String(), Deleted: deleted}, nil
 	default:
 		return StateResponse{}, fmt.Errorf("%w: action must be 'get', 'set', or 'delete'", ErrInvalidArgument)
 	}
@@ -891,11 +1011,15 @@ func (s *Service) State(ctx context.Context, req StateRequest) (StateResponse, e
 
 // Resume resets loop guard state for a room.
 func (s *Service) Resume(ctx context.Context, req ResumeRequest) (ResumeResponse, error) {
-	rm, err := s.store.ResumeRoom(ctx, req.Room, req.MaxHops)
+	rn, err := ParseRoomName(req.Room)
 	if err != nil {
 		return ResumeResponse{}, err
 	}
-	s.NotifySync(rm.Name, "room")
+	rm, err := s.store.ResumeRoom(ctx, rn, req.MaxHops)
+	if err != nil {
+		return ResumeResponse{}, err
+	}
+	s.notifySync(rn, "room")
 	return ResumeResponse{Room: rm}, nil
 }
 
@@ -903,11 +1027,11 @@ func (s *Service) Resume(ctx context.Context, req ResumeRequest) (ResumeResponse
 
 // CheckSummonTarget validates room/handle invariants before any external spawn side effects run.
 func (s *Service) CheckSummonTarget(ctx context.Context, roomName, handle string) (string, string, error) {
-	rn, err := NormalizeRoom(roomName)
+	rn, err := ParseRoomName(roomName)
 	if err != nil {
 		return "", "", err
 	}
-	h, err := NormalizeHandle(handle)
+	h, err := ParseHandle(handle)
 	if err != nil {
 		return "", "", err
 	}
@@ -927,17 +1051,50 @@ func (s *Service) CheckSummonTarget(ctx context.Context, roomName, handle string
 	} else if !errors.Is(err, ErrMemberNotFound) {
 		return "", "", err
 	}
-	return rn, h, nil
+	return rn.String(), h.String(), nil
 }
 
 // StageSummon pre-registers an offline pending member and appends the handoff message atomically.
 func (s *Service) StageSummon(ctx context.Context, p StageSummonParams) (SummonStaging, Message, error) {
-	st, msg, err := s.store.StageSummon(ctx, p)
+	rn, err := ParseRoomName(p.Room)
+	if err != nil {
+		return SummonStaging{}, Message{}, err
+	}
+	h, err := ParseHandle(p.Handle)
+	if err != nil {
+		return SummonStaging{}, Message{}, err
+	}
+	var caller Handle
+	if rawCaller := strings.TrimSpace(p.CallerHandle); rawCaller != "" {
+		parsedCaller, cerr := ParseHandle(rawCaller)
+		if cerr != nil {
+			return SummonStaging{}, Message{}, cerr
+		}
+		if parsedCaller != h {
+			caller = parsedCaller
+		}
+	}
+	wp, err := ParseWakePolicy(p.WakePolicy, WakePolicyManual)
+	if err != nil {
+		return SummonStaging{}, Message{}, err
+	}
+	st, msg, err := s.store.StageSummon(ctx, StagedSummonInput{
+		Room:              rn,
+		Handle:            h,
+		CallerHandle:      caller,
+		Driver:            strings.ToLower(strings.TrimSpace(p.Driver)),
+		ExternalSessionID: strings.TrimSpace(p.ExternalSessionID),
+		WakePolicy:        wp,
+		DriverMeta:        p.DriverMeta,
+		CWD:               p.CWD,
+		HandoffBody:       p.HandoffBody,
+		ReceiptStatus:     strings.TrimSpace(p.ReceiptStatus),
+	})
 	if err != nil {
 		return SummonStaging{}, Message{}, err
 	}
 	s.broadcastTail(msg)
-	s.NotifySync(st.Room, "member")
+	s.notifySync(st.Room(), "member")
 	return st, msg, nil
 }
 
@@ -946,26 +1103,50 @@ func (s *Service) RollbackSummon(ctx context.Context, st SummonStaging) error {
 	if err := s.store.RollbackSummon(ctx, st); err != nil {
 		return err
 	}
-	s.NotifySync(st.Room, "room")
+	s.notifySync(st.Room(), "room")
 	return nil
 }
 
 // BindMemberDriver updates driver/session binding metadata on an existing member.
 func (s *Service) BindMemberDriver(ctx context.Context, roomName, handle, drv, extSessionID, wakePolicy string, meta map[string]string) error {
-	if err := s.store.SetMemberDriverBinding(ctx, roomName, handle, drv, extSessionID, wakePolicy, meta); err != nil {
+	rn, err := ParseRoomName(roomName)
+	if err != nil {
 		return err
 	}
-	s.NotifySync(roomName, "member")
+	h, err := ParseHandle(handle)
+	if err != nil {
+		return err
+	}
+	var wpPtr *WakePolicy
+	if strings.TrimSpace(wakePolicy) != "" {
+		wp, werr := ParseWakePolicy(wakePolicy, WakePolicyManual)
+		if werr != nil {
+			return werr
+		}
+		wpPtr = &wp
+	}
+	if err := s.store.SetMemberDriverBinding(ctx, rn, h, strings.ToLower(strings.TrimSpace(drv)), strings.TrimSpace(extSessionID), wpPtr, meta); err != nil {
+		return err
+	}
+	s.notifySync(rn, "member")
 	return nil
 }
 
 // GetRoomAndMember fetches live room and member state for pre-wake verification.
 func (s *Service) GetRoomAndMember(ctx context.Context, roomName, handle string) (Room, Member, error) {
-	rm, err := s.store.GetRoom(ctx, roomName)
+	rn, err := ParseRoomName(roomName)
 	if err != nil {
 		return Room{}, Member{}, err
 	}
-	mem, err := s.store.GetMember(ctx, roomName, handle)
+	h, err := ParseHandle(handle)
+	if err != nil {
+		return Room{}, Member{}, err
+	}
+	rm, err := s.store.GetRoom(ctx, rn)
+	if err != nil {
+		return Room{}, Member{}, err
+	}
+	mem, err := s.store.GetMember(ctx, rn, h)
 	if err != nil {
 		return Room{}, Member{}, err
 	}
@@ -973,10 +1154,11 @@ func (s *Service) GetRoomAndMember(ctx context.Context, roomName, handle string)
 }
 
 // SubscribeTail registers a live message/sync subscriber for CLI tail or SSE streaming.
-func (s *Service) SubscribeTail(roomName string) (*TailSub, func()) {
+// Passing zero RoomName subscribes to all rooms.
+func (s *Service) SubscribeTail(rn RoomName) (*TailSub, func()) {
 	sub := &TailSub{
 		ID:   s.nextID.Add(1),
-		Room: roomName,
+		Room: rn,
 		Ch:   make(chan StreamEvent, 64),
 	}
 	s.mu.Lock()
@@ -990,26 +1172,29 @@ func (s *Service) SubscribeTail(roomName string) (*TailSub, func()) {
 	return sub, cancel
 }
 
-// NotifySync broadcasts a lightweight state-change notice to matching SSE subscribers.
-func (s *Service) NotifySync(roomName, reason string) {
-	rn := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(roomName), "#"))
-	if rn == "" {
+// NotifySync broadcasts a lightweight state-change notice from an external domain callback (e.g. Waker).
+func (s *Service) NotifySync(rawRoom, reason string) {
+	rn, err := ParseRoomName(rawRoom)
+	if err != nil {
 		return
 	}
-	notice := SyncNotice{Room: rn, Reason: reason}
-	s.broadcastEvent(StreamEvent{Room: rn, Sync: &notice})
+	s.notifySync(rn, reason)
+}
+
+func (s *Service) notifySync(rn RoomName, reason string) {
+	s.broadcastEvent(SyncEvent{Notice: SyncNotice{Room: rn.String(), Reason: reason}})
 }
 
 func (s *Service) broadcastTail(msg Message) {
-	cp := msg
-	s.broadcastEvent(StreamEvent{Room: msg.Room, Message: &cp})
+	s.broadcastEvent(MessageEvent{Message: msg})
 }
 
 func (s *Service) broadcastEvent(ev StreamEvent) {
+	evRoom := ev.EventRoom()
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	for _, sub := range s.tailSubs {
-		if sub.Room == "" || sub.Room == ev.Room {
+		if sub.Room.IsZero() || sub.Room.String() == evRoom {
 			select {
 			case sub.Ch <- ev:
 			default:
@@ -1018,19 +1203,20 @@ func (s *Service) broadcastEvent(ev StreamEvent) {
 	}
 }
 
-func (s *Service) onlinePeers(ctx context.Context, roomName, excludeHandle string) []MemberBrief {
-	raw, err := s.store.ListMembers(ctx, roomName)
+func (s *Service) onlinePeers(ctx context.Context, rn RoomName, excludeHandle Handle) ([]MemberBrief, error) {
+	raw, err := s.store.ListMembers(ctx, rn)
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	enriched := s.enrichMembers(raw)
+	exclude := excludeHandle.String()
 	var out []MemberBrief
 	for _, m := range enriched {
-		if m.Handle != excludeHandle && m.Presence != PresenceOffline {
+		if m.Handle != exclude && m.Presence != PresenceOffline {
 			out = append(out, toBrief(m))
 		}
 	}
-	return out
+	return out, nil
 }
 
 func (s *Service) addWaiter(w *Waiter) {
@@ -1053,28 +1239,29 @@ func (s *Service) removeWaiter(w *Waiter) {
 	}
 }
 
-func (s *Service) wakeMatchingWaiters(msg Message) map[string]struct{} {
+func (s *Service) wakeMatchingWaiters(rn RoomName, msg Message) map[string]struct{} {
 	woken := make(map[string]struct{})
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	for _, w := range s.waiters[msg.Room] {
-		if messageTriggersWaiter(msg, w.Handle, w.Filter) {
+	for _, w := range s.waiters[rn] {
+		h := w.Handle.String()
+		if messageTriggersWaiter(msg, h, w.Filter) {
 			select {
 			case w.Ch <- struct{}{}:
 			default:
 			}
-			woken[w.Handle] = struct{}{}
+			woken[h] = struct{}{}
 		}
 	}
 	return woken
 }
 
-func (s *Service) allFilterWaiterHandles(roomName, excludeSender string) []string {
+func (s *Service) allFilterWaiterHandles(rn RoomName, excludeSender Handle) []string {
 	s.mu.RLock()
 	seen := make(map[string]struct{})
-	for _, w := range s.waiters[roomName] {
+	for _, w := range s.waiters[rn] {
 		if w.Filter == "all" && w.Handle != excludeSender {
-			seen[w.Handle] = struct{}{}
+			seen[w.Handle.String()] = struct{}{}
 		}
 	}
 	s.mu.RUnlock()
@@ -1086,10 +1273,10 @@ func (s *Service) allFilterWaiterHandles(roomName, excludeSender string) []strin
 	return out
 }
 
-func (s *Service) notifyAllRoomWaiters(roomName string) {
+func (s *Service) notifyAllRoomWaiters(rn RoomName) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	for _, w := range s.waiters[roomName] {
+	for _, w := range s.waiters[rn] {
 		select {
 		case w.Ch <- struct{}{}:
 		default:

@@ -15,6 +15,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/phantom5099/AgentAgora/app/domain/harness"
@@ -51,11 +52,12 @@ type Options struct {
 
 // Server exposes loopback HTTP/JSON endpoints, SSE room events, and optional MCP/UI mounts.
 type Server struct {
-	rooms     *room.Service
-	harnesses *harness.Service
-	opts      Options
-	httpSrv   *http.Server
-	shutdown  chan struct{}
+	rooms        *room.Service
+	harnesses    *harness.Service
+	opts         Options
+	httpSrv      *http.Server
+	shutdown     chan struct{}
+	shutdownOnce sync.Once
 }
 
 // NewServer constructs a concrete loopback HTTP server.
@@ -80,13 +82,12 @@ func NewServer(rooms *room.Service, harnesses *harness.Service, opts Options) *S
 	return s
 }
 
-func (s *Server) Handler() http.Handler       { return s.httpSrv.Handler }
-func (s *Server) ShutdownCh() <-chan struct{} { return s.shutdown }
+func (s *Server) Handler() http.Handler { return s.httpSrv.Handler }
 
 // ListenAndServe binds on loopback, writes daemon.json, and serves until ctx or /api/v1/shutdown fires.
 func (s *Server) ListenAndServe(ctx context.Context) error {
 	addr := fmt.Sprintf("%s:%d", s.opts.Host, s.opts.Port)
-	ln, err := net.Listen("tcp", addr)
+	ln, err := (&net.ListenConfig{}).Listen(ctx, "tcp", addr)
 	if err != nil {
 		return fmt.Errorf("listen %s: %w", addr, err)
 	}
@@ -287,11 +288,9 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleShutdown(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"stopping": true})
-	select {
-	case <-s.shutdown:
-	default:
+	s.shutdownOnce.Do(func() {
 		close(s.shutdown)
-	}
+	})
 }
 
 func (s *Server) handleDrivers(w http.ResponseWriter, r *http.Request) {
@@ -350,18 +349,29 @@ type RoomDetailView struct {
 	ActiveWakes []harness.ActiveWake `json:"active_wakes"`
 }
 
+func parsePositiveIntQuery(r *http.Request, name string, defaultVal int) (int, error) {
+	raw := strings.TrimSpace(r.URL.Query().Get(name))
+	if raw == "" {
+		return defaultVal, nil
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n <= 0 {
+		return 0, fmt.Errorf("%w: invalid %s %q", room.ErrInvalidArgument, name, raw)
+	}
+	return n, nil
+}
+
 func (s *Server) handleGetRoomDetail(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
-	limit := 50
-	if raw := strings.TrimSpace(q.Get("limit")); raw != "" {
-		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
-			limit = n
-		}
+	limit, err := parsePositiveIntQuery(r, "limit", 50)
+	if err != nil {
+		writeErr(w, err)
+		return
 	}
 	var beforePtr *int64
 	if rawBefore := strings.TrimSpace(q.Get("before_seq")); rawBefore != "" {
-		n, err := strconv.ParseInt(rawBefore, 10, 64)
-		if err != nil || n <= 0 {
+		n, perr := strconv.ParseInt(rawBefore, 10, 64)
+		if perr != nil || n <= 0 {
 			writeErr(w, fmt.Errorf("%w: invalid before_seq %q", room.ErrInvalidArgument, rawBefore))
 			return
 		}
@@ -387,11 +397,10 @@ func (s *Server) handleGetRoomDetail(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleGetRecentMessages(w http.ResponseWriter, r *http.Request) {
-	limit := 50
-	if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
-		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
-			limit = n
-		}
+	limit, err := parsePositiveIntQuery(r, "limit", 50)
+	if err != nil {
+		writeErr(w, err)
+		return
 	}
 	resp, err := s.rooms.RecentFeed(r.Context(), limit)
 	if err != nil {
@@ -407,14 +416,14 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
 		return
 	}
-	roomFilter := strings.TrimPrefix(strings.TrimSpace(r.URL.Query().Get("room")), "#")
-	if roomFilter != "" {
-		norm, err := room.NormalizeRoom(roomFilter)
+	var roomFilter room.RoomName
+	if rawRoom := strings.TrimSpace(r.URL.Query().Get("room")); rawRoom != "" {
+		parsed, err := room.ParseRoomName(rawRoom)
 		if err != nil {
 			writeErr(w, err)
 			return
 		}
-		roomFilter = norm
+		roomFilter = parsed
 	}
 
 	w.Header().Set("Content-Type", "text/event-stream")
@@ -431,15 +440,16 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	for {
 		select {
 		case ev := <-sub.Ch:
-			if ev.Message != nil {
-				raw, err := json.Marshal(ev.Message)
+			switch e := ev.(type) {
+			case room.MessageEvent:
+				raw, err := json.Marshal(e.Message)
 				if err != nil {
 					continue
 				}
 				_, _ = fmt.Fprintf(w, "data: %s\n\n", raw)
 				flusher.Flush()
-			} else if ev.Sync != nil {
-				raw, err := json.Marshal(ev.Sync)
+			case room.SyncEvent:
+				raw, err := json.Marshal(e.Notice)
 				if err != nil {
 					continue
 				}

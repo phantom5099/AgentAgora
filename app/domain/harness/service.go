@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"strings"
 	"time"
 
@@ -55,8 +56,8 @@ type SummonResponse struct {
 	Note              string `json:"note,omitempty"`
 }
 
-// StageToken is an opaque rollback handle returned by RoomPort.StageSummon.
-type StageToken any
+// RollbackFunc reverts a staged summon atomically if synchronous Phase C startup fails.
+type RollbackFunc func(ctx context.Context) error
 
 // StageInput passes validated summon registration data across the narrow RoomPort seam.
 type StageInput struct {
@@ -75,8 +76,7 @@ type StageInput struct {
 // RoomPort is the narrow consumer-owned interface through which harness coordinates with room state.
 type RoomPort interface {
 	CheckSummonTarget(ctx context.Context, roomName, handle string) (normRoom, normHandle string, err error)
-	StageSummon(ctx context.Context, in StageInput) (token StageToken, msgSeq int64, err error)
-	RollbackSummon(ctx context.Context, token StageToken) error
+	StageSummon(ctx context.Context, in StageInput) (rollback RollbackFunc, msgSeq int64, err error)
 	BindMemberDriver(ctx context.Context, roomName, handle, drv, extSessionID, wakePolicy string, meta map[string]string) error
 	InspectWakeTarget(ctx context.Context, roomName, handle string) (TargetCheckSnapshot, error)
 }
@@ -127,14 +127,16 @@ func NewService(parentCtx context.Context, registry *Registry, roomPort RoomPort
 	}
 }
 
+// Close cancels background contexts and waits for in-flight waker and spawn goroutines to finish cleanly.
 func (s *Service) Close() {
 	s.cancelBG()
 	if s.waker != nil {
 		s.waker.Close()
 	}
+	if s.registry != nil {
+		s.registry.Wait()
+	}
 }
-
-func (s *Service) Registry() *Registry { return s.registry }
 
 // SetOnWakeChange wires a callback notified whenever an L3 wake flight starts or finishes.
 func (s *Service) SetOnWakeChange(fn func(room string)) {
@@ -204,11 +206,30 @@ func (s *Service) EvaluateWake(in WakeEvalInput) (WakeOutcome, bool) {
 			Note:   fmt.Sprintf("message queued; target @%s has no bound external_session_id yet", in.Handle),
 		}, true
 	}
-	status := s.waker.Trigger(in.Room, in.Handle, in.Sender, in.Seq)
+	status, ok := s.waker.Trigger(in.Room, in.Handle, in.Sender, in.Seq)
+	if !ok {
+		return WakeOutcome{}, false
+	}
 	return WakeOutcome{
 		Status: status,
 		Note:   fmt.Sprintf("driver=%s session=%s", spec.Name, in.ExternalSessionID),
 	}, true
+}
+
+func parseSummonWakePolicy(raw string, supportsWake bool) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "":
+		if supportsWake {
+			return "auto", nil
+		}
+		return "manual", nil
+	case "auto":
+		return "auto", nil
+	case "manual":
+		return "manual", nil
+	default:
+		return "", fmt.Errorf("%w: wake_policy must be 'auto' or 'manual', got %q", ErrInvalidArgument, raw)
+	}
 }
 
 // Summon executes 3-phase session summoning:
@@ -226,6 +247,11 @@ func (s *Service) Summon(ctx context.Context, req SummonRequest) (SummonResponse
 	taskPrompt := strings.TrimSpace(req.Prompt)
 	if taskPrompt == "" {
 		return SummonResponse{}, fmt.Errorf("%w: prompt cannot be empty", ErrInvalidArgument)
+	}
+	if strings.TrimSpace(req.WakePolicy) != "" {
+		if _, err := parseSummonWakePolicy(req.WakePolicy, false); err != nil {
+			return SummonResponse{}, err
+		}
 	}
 
 	rn, handle, err := s.room.CheckSummonTarget(ctx, req.Room, req.Handle)
@@ -247,19 +273,16 @@ func (s *Service) Summon(ctx context.Context, req SummonRequest) (SummonResponse
 		return SummonResponse{}, err
 	}
 
-	canonicalDriver := prep.Spec.Name
-	wakePol := strings.ToLower(strings.TrimSpace(req.WakePolicy))
-	if wakePol != "auto" && wakePol != "manual" {
-		if prep.Spec.Wake != nil {
-			wakePol = "auto"
-		} else {
-			wakePol = "manual"
-		}
+	spec := prep.DriverSpec()
+	canonicalDriver := spec.Name
+	wakePol, err := parseSummonWakePolicy(req.WakePolicy, spec.Wake != nil)
+	if err != nil {
+		return SummonResponse{}, err
 	}
 
 	meta := make(map[string]string)
-	if prep.ResolvedURL != "" {
-		meta["base_url"] = prep.ResolvedURL
+	if prep.ResolvedURL() != "" {
+		meta["base_url"] = prep.ResolvedURL()
 	} else if strings.TrimSpace(req.BaseURL) != "" {
 		meta["base_url"] = strings.TrimSpace(req.BaseURL)
 	}
@@ -270,17 +293,18 @@ func (s *Service) Summon(ctx context.Context, req SummonRequest) (SummonResponse
 	// Phase B: Stage pending offline member + handoff message.
 	handoffBody := fmt.Sprintf("@%s %s", handle, taskPrompt)
 	receiptStatus := "summoned"
-	if prep.Spec.Mode == ModeManual {
+	if spec.Mode == ModeManual {
 		receiptStatus = "manual_invite_required"
 	}
-	stageToken, msgSeq, err := s.room.StageSummon(ctx, StageInput{
+	preAssignedID := prep.PreAssignedID()
+	rollback, msgSeq, err := s.room.StageSummon(ctx, StageInput{
 		Room:              rn,
 		Handle:            handle,
 		CallerHandle:      req.CallerHandle,
 		Driver:            canonicalDriver,
-		ExternalSessionID: prep.PreAssignedID,
+		ExternalSessionID: preAssignedID,
 		WakePolicy:        wakePol,
-		DriverMeta:        meta,
+		DriverMeta:        maps.Clone(meta),
 		CWD:               req.CWD,
 		HandoffBody:       handoffBody,
 		ReceiptStatus:     receiptStatus,
@@ -290,27 +314,34 @@ func (s *Service) Summon(ctx context.Context, req SummonRequest) (SummonResponse
 	}
 
 	// Phase C: Start turn; roll back Phase B if startup fails synchronously before handshake.
+	// Clone meta before entering the background callback so concurrent map reads/writes are impossible.
+	cbMeta := maps.Clone(meta)
 	outcome, err := s.registry.StartPreparedSpawn(ctx, s.bgCtx, prep, func(cbCtx context.Context, sid string) {
 		bindCtx, cancelBind := context.WithTimeout(cbCtx, 3*time.Second)
 		defer cancelBind()
-		if berr := s.room.BindMemberDriver(bindCtx, rn, handle, canonicalDriver, sid, wakePol, meta); berr != nil && cbCtx.Err() == nil {
+		if berr := s.room.BindMemberDriver(bindCtx, rn, handle, canonicalDriver, sid, wakePol, maps.Clone(cbMeta)); berr != nil && cbCtx.Err() == nil {
 			log.Printf("[harness] async bind external_session_id for @%s in #%s failed: %v", handle, rn, berr)
 		}
 	})
 	if err != nil {
-		rbCtx, cancelRB := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
-		defer cancelRB()
-		if rbErr := s.room.RollbackSummon(rbCtx, stageToken); rbErr != nil {
-			return SummonResponse{}, errors.Join(err, fmt.Errorf("rollback staged summon: %w", rbErr))
+		if rollback != nil {
+			rbCtx, cancelRB := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+			defer cancelRB()
+			if rbErr := rollback(rbCtx); rbErr != nil {
+				return SummonResponse{}, errors.Join(err, fmt.Errorf("rollback staged summon: %w", rbErr))
+			}
 		}
 		return SummonResponse{}, err
 	}
 
-	if outcome.ResolvedBaseURL != "" || outcome.ExternalSessionID != "" {
+	needsBind := (outcome.ExternalSessionID != "" && outcome.ExternalSessionID != preAssignedID) ||
+		(outcome.ResolvedBaseURL != "" && outcome.ResolvedBaseURL != meta["base_url"])
+	if needsBind {
+		bindMeta := maps.Clone(meta)
 		if outcome.ResolvedBaseURL != "" {
-			meta["base_url"] = outcome.ResolvedBaseURL
+			bindMeta["base_url"] = outcome.ResolvedBaseURL
 		}
-		if err := s.room.BindMemberDriver(ctx, rn, handle, canonicalDriver, outcome.ExternalSessionID, wakePol, meta); err != nil {
+		if err := s.room.BindMemberDriver(ctx, rn, handle, canonicalDriver, outcome.ExternalSessionID, wakePol, bindMeta); err != nil {
 			return SummonResponse{}, fmt.Errorf("bind member driver: %w", err)
 		}
 	}
