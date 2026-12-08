@@ -35,7 +35,7 @@
 ├── docs/
 │   ├── architecture.md       # 系统拓扑、横层×纵域边界与唤醒分级设计
 │   ├── protocol.md           # MCP 工具契约、HTTP REST/JSON 接口与 SSE 事件流规范
-│   └── review.md             # 独立只读子智能体代码复核规程（含防补丁八项审计与四要素证据门槛）
+│   └── review.md             # 独立只读子智能体代码复核规程（含防补丁九项审计与四要素证据门槛）
 ├── app/                      # Go 后端主体；层间依赖与 Go 规范见 app/AGENTS.md
 └── web/                      # Preact + TypeScript 前端控制台与内嵌包；前端规范见 web/AGENTS.md
 ```
@@ -46,7 +46,7 @@
 | 改 Web 前端控制台（API/SSE 契约、纯逻辑、组件、TS 防补丁与视觉/安全规范） | 先读 [web/AGENTS.md](web/AGENTS.md) |
 | 查跨层架构与关键机制理由 | [docs/architecture.md](docs/architecture.md) |
 | 查对外 MCP 工具、投递回执与本地 HTTP/SSE 契约 | [docs/protocol.md](docs/protocol.md) |
-| 完成代码实现后执行独立复核（防补丁八项审计 + 6 维 20 条 + TS 专项） | [docs/review.md](docs/review.md) |
+| 完成代码实现后执行独立复核（防补丁九项审计 + 6 维 20 条 + TS 专项） | [docs/review.md](docs/review.md) |
 
 ---
 
@@ -69,11 +69,12 @@
 2. **零私有硬耦合**：核心能力仅依赖标准 MCP 或 CLI；可选会话召入（`room_summon`）与 L3 唤醒必须保持在 `app/domain/harness` 的纯声明式配置模型（`exec` / `http` / `manual`）内，核心 `room` 域严禁感知具体 Agent 名称或驱动结构。
 3. **纯本地优先、Windows 一等公民**：守护进程默认仅绑定 `127.0.0.1`；涉及子进程启动、路径归一化、文件原子替换与 SQLite 打开方式时必须优先保证 Windows 正确性（无窗口、脱离父 Job Object 回退、沙盒只读日志降级）。
 4. **纯 Go 单二进制**：禁止引入需要 CGO/GCC 的依赖；严禁向 `agora mcp`（stdio 模式）的 `stdout` 输出任何日志文本。
-5. **防 AI 打补丁式迭代（Go + TypeScript 四把机械死锁）**：严禁用局部 `if` 创可贴或塞临时开关掩盖上游契约缺陷，必须用类型系统、静态门禁与架构守卫从根因封死退路（双栈细则分见 [app/AGENTS.md](app/AGENTS.md) 与 [web/AGENTS.md](web/AGENTS.md)）：
+5. **防 AI 打补丁式迭代（Go + TypeScript 五把机械死锁）**：严禁用局部 `if` 创可贴、塞临时开关或在调用侧拼跨模块胶水掩盖上游契约与职责边界缺陷，必须用类型系统、可见性窄门、静态门禁与架构守卫从根因封死退路（双栈细则分见 [app/AGENTS.md](app/AGENTS.md) 与 [web/AGENTS.md](web/AGENTS.md)）：
    - **锁 1（闭合状态、禁 `(nil, nil)`、封死零值开关与穷举无兜底）**：互斥业务状态严禁在单一 Go `struct` 或 TS 对象中堆叠多个 `bool` 开关与可空字段拼盘；Go 用未导出标记方法的闭合接口（Sealed Interface）建模互斥结果、严禁 `(*T, error)` 返回 `(nil, nil)` 幽灵三态、核心实体须经全参构造函数初始化封死零值静默塞开关、强类型枚举 `switch` 禁吞错 `default:`；TS 用 `readonly` 判别联合类型 + `const _: never` 穷举锁死，服务端枚举契约禁混入 `| string` 逃生口。
    - **锁 2（系统边界真铅封 `Parse, don't validate`）**：跨边界不可信输入在入口一次性解析为真铅封值对象——Go 侧必须定义为包裹未导出小写字段的小包 `struct { val string }`（严禁可被外部包直接 `X("raw")` 强转伪造的 `type X string`），TS 侧采用名义 `Branded Type`；内部函数拒收裸原语、下游不再堆砌重复防御性 `if` 创可贴；敏感凭据类型必须重写 `String()` / `GoString()` / `MarshalJSON()` 固定输出 `"[REDACTED]"`。
    - **锁 3（零容忍静态门禁与僵尸死代码清零）**：编译、Lint、类型检查或测试失败必须修复根因，严禁无底层 OS/FFI 硬理由擅自添加 `//nolint`、`@ts-ignore`、`@ts-expect-error` 或 `eslint-disable`；Go 强制结构化判错（`errors.Is`/`errors.As`，严禁 `strings.Contains(err.Error(), ...)` 字符串匹配打补丁）且禁 `_ = fallible()` 丢错；TS 严禁 `any`、非空断言 `!`、`as unknown as T` 撬锁、空 `catch` 与悬空 Promise；重构后失去真实生产调用方的旧函数、`V2` 绕路包装、废弃字段与未用导出必须当场连根删除。
-   - **锁 4（单向无环 DAG 架构拓扑）**：全仓禁建 `common`、`utils`、`util`、`helper`、`helpers`、`shared`、`misc`、`model`、`models`、`orchestrator` 垃圾桶包/目录；通用调度层严禁直接 `import` 具体子模块做硬编码 `switch/if` 特判，统一经消费方窄接口与组合根装配；Go 侧由 `app/arch_test.go` 静态 AST 守卫强制拦截反向跨层与平级兄弟互引，TS 侧保持 `components -> logic -> api` 单向边界与模块窄导出。
+   - **锁 4（单向无环 DAG 架构拓扑）**：全仓禁建 `common`、`utils`、`util`、`helper`、`helpers`、`shared`、`misc`、`model`、`models`、`orchestrator` 垃圾桶包/目录；通用调度层严禁直接 `import` 具体子模块做硬编码 `switch/if` 特判，统一经消费方窄接口与组合根装配；Go 侧由 `app/arch_test.go` 静态 AST 守卫强制拦截反向跨层与平级兄弟互引，TS 侧由 `web/arch.test.ts` 强制 `components -> logic -> api` 单向边界。
+   - **锁 5（深模块窄门与最小可见性）**：严禁将物理存储分片、内部中间加工步骤（如 `GetGlobalX`/`MergeX`/`ParseRawX`）或内部编排子部件跨模块导出，防止调用方越界代劳被调模块的内部工序（如对同一外部包/模块连调多个细粒度方法并在本地过滤拼接）；Go 领域包仅导出面向消费方业务意图的深入口（内部零件一律小写私有，禁导出包级可变 `var`），TS 侧封死跨层偷引内部实现文件（如 `api/parse`），各目录 `AGENTS.md` 显式声明本域独占的“设计秘密清单”。
 6. **资源、Context、Defer、内存安全与错误链路硬门槛**：所有 Go 代码必须满足 [app/AGENTS.md](app/AGENTS.md) §6 的 **6 维 20 条工程规范**（`Context` 全链路透传与后台超时上界、`defer` 与连接池/单连接 SQLite 纪律、零孤儿 Goroutine 与 `io.Pipe`/`WaitDelay` 防死锁、长驻 `map` 缩容与网络读取上界、锁内零阻塞 I/O 与随机临时文件原子落盘、错误源头定性与单向干净抛错链路），并由独立复核按 [docs/review.md](docs/review.md) 逐项验收。
 
 ---

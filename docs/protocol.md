@@ -78,5 +78,5 @@
 | `GET /api/v1/rooms/{room}` | 只读房间详情快照（支持 `?limit=50&before_seq=<N>`，返回 `room`, `members`（含 `left_at`/`leave_reason`）, `state`, `recent_messages`（含持久化 `receipts`）, `events`（退房/断连/关房时间线事件）, `has_more_history`, `active_wakes`） |
 | `GET /api/v1/messages` | 只读跨房最近消息流（支持 `?limit=50`，含 `receipts`，供全局动态首屏加载） |
 | `GET /api/v1/events?room=<name>` | SSE 实时事件流（默认消息帧 `data: <Message>`（含 `receipts`）+ 状态同步帧 `event: sync`） |
-| `POST /api/v1/rooms/{list,join,leave,close,who,detail,post,read,wait,state,resume,summon}` | CLI 与 MCP 回环客户端调用的 JSON 端点 |
+| `POST /api/v1/rooms/{list,join,leave,close,close-inactive,who,detail,post,read,wait,state,resume,summon}` | CLI 与 MCP 回环客户端调用的 JSON 端点 |
 | `POST /api/v1/sessions/disconnect` | MCP 会话断开清理 |

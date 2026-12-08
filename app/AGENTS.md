@@ -42,7 +42,7 @@ app/cmd/agora ──► app/edge/{cli,httpapi,mcp} ──► app/domain/{room,ha
 
 ## 3. 接口准则与最小样板原则
 
-1. **生产方返回具体结构体，消费方按需声明窄接口**：所有 `New*` / `Open` 构造函数一律返回具体结构体指针。仅当存在**双传输实现切换**（如 `mcp.RoomBackend` 同时对接进程内 `*room.Service` 与回环 `*httpapi.Client`）、**跨层依赖倒置**（`room.Store`、`room.WakeDispatcher`、`harness.RoomPort`）或**外部进程执行替身**（`harness.WakeExecutor`）时，才在消费方定义最小方法集接口。
+1. **生产方返回具体结构体，消费方按需声明窄接口**：所有 `New*` / `Open` 构造函数一律返回具体结构体指针。仅当存在**双传输实现切换**（如 `mcp.RoomBackend` 同时对接进程内 `*room.Service` 与回环 `*httpapi.Client`）、**跨层依赖倒置**（`room.Store`、`room.WakeDispatcher`、`harness.RoomPort`）或**包内外部进程执行替身**（`harness.wakeExecutor`）时，才在消费方定义最小方法集接口。
 2. **禁止手写透传样板**：`edge/httpapi` 服务端路由与客户端调用统一复用泛型编解码辅助函数 `handlePost[Req, Resp]` / `callPost[Req, Resp]`；`edge/cli` 统一复用 `commonOpts` 处理目录、守护发现、环境同步与 JSON 输出。
 3. **MCP 工具契约强制要求**：`edge/mcp` 中每个工具必须显式声明 `ToolAnnotations`（`DestructiveHint: false`、`OpenWorldHint: false`，只读工具设 `ReadOnlyHint: true`），并保留共享连接下的多 `handle` 歧义拦截。
 
@@ -58,7 +58,7 @@ app/cmd/agora ──► app/edge/{cli,httpapi,mcp} ──► app/domain/{room,ha
 
 ## 5. 防 AI 创可贴开发机械死锁（Go 专版）
 
-Go 的结构体零值静默补全、缺少原生闭合和类型与 `type X string` 允许任意外部强转，使其成为 AI 局部打补丁的高危语言。以下四条为 Go 代码硬约束：
+Go 的结构体零值静默补全、缺少原生闭合和类型、`type X string` 允许任意外部强转，以及首字母大写即全仓导出且逃过部分 `unused` 扫描，使其成为 AI 局部打补丁与跨包拼胶水的高危语言。以下五条为 Go 代码硬约束：
 
 1. **闭合状态建模、封杀 `(nil, nil)` 与封死零值开关**：
    - 互斥生命周期或业务载荷严禁在单一 `struct` 内堆叠多个互斥 `bool` 标志与可空指针拼盘；采用含未导出标记方法的闭合接口（Sealed Interface：`type Outcome interface { isOutcome() }`，仅同包有限具名变体实现）或职责正交的独立阶段类型。
@@ -75,6 +75,13 @@ Go 的结构体零值静默补全、缺少原生闭合和类型与 `type X strin
    - 修改或重构后，失去真实生产调用方的旧函数、`V2` 绕路包装、废弃结构体字段/接口方法与未用导出必须当场连根删除。
 4. **单向无环 DAG 与短小包边界**：
    - 严格受 `app/arch_test.go` 静态 AST 检查约束；跨模块细节优先通过 `internal/` 收缩可见性，避免千行大包内跨文件隐式共享私有字段。
+5. **深模块窄门、最小导出与独占设计秘密清单（Owned Secrets）**：
+   - **工序可见性物理封死**：领域包严禁将物理存储分片、中间加工步骤（`GetGlobalX`/`MergeX`/`ParseRawX`）或内部编排子部件（如 `harness` 的 `registry`/`waker`/`preparedSpawn`）首字母大写导出，一律降为包内小写私有；严禁导出包级可变 `var` 切片/映射；包外仅暴露面向消费方业务意图的单一深入口（如 `room.Service.CloseInactive`、`room.Service.InspectWakeMember`、`harness.ProbeLocalDrivers`、`harness.PersistAmbientEnv`），优先通过消费方窄接口倒推方法语义。
+   - **禁同包连调接力**：调用方严禁在同一函数内对同一外部领域包连续调用 `>= 2` 个细粒度查询/变更方法并在本地手写领域过滤或拼接；跨域正交编排（如 `httpapi` 并行聚合 `room.Detail` 与 `harness.ActiveWakes`）不受此限。
+   - **各领域包严禁外泄的独占设计秘密清单**：
+     - `domain/room`：成员租约与在线态（`waiting`/`busy`/`active`/`offline`）推导、“闲置可归档房间”的判定口径、房间软关闭与 Waiter 唤醒联动、黑板乐观锁版本校验、消息回执持久化与成员退出因果时间线。
+     - `domain/harness`：声明式 `drivers.json` 与内置驱动合并/别名解析、白名单宿主环境变量前缀与脱敏落盘、三阶段 `Summon` 预检/自启/回滚编排、单飞合并 L3 `Waker` 冷却与去重策略。
+     - `platform/{paths,proc}`：数据目录解析优先级、同目录随机临时文件原子替换（含 Windows 重试）与脱离父 Job Object 的无窗口子进程启动细节。
 
 ---
 

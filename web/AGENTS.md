@@ -44,8 +44,15 @@ web/
    - 所有可被切房/卸载打断的 `fetch` 必须绑定 `AbortController` 并在 `useEffect` 清理函数内显式 `abort()`；`EventSource`、防抖定时器与 DOM 事件监听必须成对释放，零句柄/回调泄漏。
    - 失去真实生产调用方的死代码、废弃 props、旧包装函数与未用导出必须当场连根删除。
 4. **锁 4（单向无环 DAG 依赖与禁建垃圾桶目录）**：
-   - `web/src/` 严格保持单向依赖：`main.tsx -> components/ -> logic/ -> api/`（`components/` 可直接调用 `api/` 边界函数与类型）；严禁 `api/` 或 `logic/` 反向导入 `components/`，严禁 `api/` 导入 `logic/`，避免平级视图组件间横向互引。
-   - 严禁在 `web/src/` 下创建 `common/`、`utils/`、`util/`、`helpers/`、`shared/`、`misc/` 等无归属垃圾桶目录；仅暴露模块所需窄导出，禁跨层深路径偷引内部实现。
+   - `web/src/` 严格保持单向依赖：`main.tsx -> components/ -> logic/ -> api/`（`components/` 可直接调用 `api/` 边界函数与类型）；严禁 `api/` 或 `logic/` 反向导入 `components/`，严禁 `api/` 导入 `logic/`，避免平级视图组件间横向互引（无状态共享原语仅限 `Icons` / `MessageParts`）。
+   - 严禁在 `web/src/` 下创建 `common/`、`utils/`、`util/`、`helper/`、`helpers/`、`shared/`、`misc/`、`model/`、`models/`、`orchestrator/` 等无归属垃圾桶目录，全部由 `web/arch.test.ts` AST 守卫强制拦截。
+5. **锁 5（深模块窄门、目录出口约束与独占设计秘密清单）**：
+   - **封死跨层偷引内部实现**：`components/` 与 `logic/` 仅允许导入 `api/client`（运行时出口）与 `api/types`（类型出口），`web/arch.test.ts` 物理禁止外部绕过 `api/client` 直接导入 `api/parse` 等内部解析文件；无跨文件复用价值的内部加工步骤严禁 `export`。
+   - **收束同模块连调胶水**：组件层严禁手动拼装领域内部数据结构（如手工构造 `TimelineItem` 键值或重复实现回执/引用归类），同一领域逻辑的过滤与组合必须下沉至 `logic/` 唯一入口。
+   - **各层严禁外泄的独占设计秘密清单**：
+     - `src/api/`：HTTP 请求/错误信封解码、`AbortError` 透传、SSE 指数退避重连与帧边界运行时解析（`parse.ts` 仅限 `api/` 内部使用）。
+     - `src/logic/`：因果时间线交错与键值规则、历史翻页与断线自愈快照合并、唤醒回执归类、安全 Markdown VNode 渲染（含 URL 协议白名单）、Query 深链解析与拓扑布局算法。
+     - `src/components/`：纯视图渲染、用户交互态与 `AbortController`/定时器生命周期管理，不复制业务判定口径。
 
 ## 4. 常用验证命令
 
