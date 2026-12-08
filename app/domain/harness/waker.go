@@ -10,8 +10,8 @@ import (
 	"time"
 )
 
-// WakeParams carries the external session metadata required to execute an L3 wake turn.
-type WakeParams struct {
+// wakeParams carries the external session metadata required to execute an L3 wake turn.
+type wakeParams struct {
 	Driver            string
 	Room              string
 	Handle            string
@@ -22,9 +22,9 @@ type WakeParams struct {
 	Meta              map[string]string
 }
 
-// WakeExecutor isolates single-flight coalescing from concrete OS/HTTP process execution in tests.
-type WakeExecutor interface {
-	Wake(ctx context.Context, p WakeParams) error
+// wakeExecutor isolates single-flight coalescing from concrete OS/HTTP process execution in tests.
+type wakeExecutor interface {
+	wake(ctx context.Context, p wakeParams) error
 }
 
 // TargetCheckSnapshot holds the room/member state re-verified right before an L3 wake fires.
@@ -40,8 +40,8 @@ type TargetCheckSnapshot struct {
 	ReadSeq           int64
 }
 
-// WakeInspector fetches live target state so stale or already-read wakes are skipped cleanly.
-type WakeInspector func(ctx context.Context, room, handle string) (TargetCheckSnapshot, error)
+// wakeInspector fetches live target state so stale or already-read wakes are skipped cleanly.
+type wakeInspector func(ctx context.Context, room, handle string) (TargetCheckSnapshot, error)
 
 // ActiveWake describes an in-flight L3 wakeup turn for live UI inspection.
 type ActiveWake struct {
@@ -67,16 +67,16 @@ type pendingWake struct {
 	key    string
 }
 
-// Waker coordinates single-flight, coalesced L3 wakeups per (room, handle).
-type Waker struct {
-	exec       WakeExecutor
-	inspect    WakeInspector
+// waker coordinates single-flight, coalesced L3 wakeups per (room, handle).
+type waker struct {
+	exec       wakeExecutor
+	inspect    wakeInspector
 	cancel     context.CancelFunc
 	dispatchCh chan struct{}
 	wg         sync.WaitGroup
 
-	Cooldown   time.Duration
-	RunTimeout time.Duration
+	cooldown   time.Duration
+	runTimeout time.Duration
 
 	mu       sync.Mutex
 	onChange func(room string)
@@ -85,16 +85,16 @@ type Waker struct {
 	flights  map[string]*memberFlight
 }
 
-// NewWaker creates a single-flight L3 wakeup coordinator bound to parentCtx.
-func NewWaker(parentCtx context.Context, exec WakeExecutor, inspect WakeInspector) *Waker {
+// newWaker creates a single-flight L3 wakeup coordinator bound to parentCtx.
+func newWaker(parentCtx context.Context, exec wakeExecutor, inspect wakeInspector) *waker {
 	bgCtx, cancel := context.WithCancel(parentCtx)
-	w := &Waker{
+	w := &waker{
 		exec:       exec,
 		inspect:    inspect,
 		cancel:     cancel,
 		dispatchCh: make(chan struct{}, 1),
-		Cooldown:   1500 * time.Millisecond,
-		RunTimeout: 10 * time.Minute,
+		cooldown:   1500 * time.Millisecond,
+		runTimeout: 10 * time.Minute,
 		flights:    make(map[string]*memberFlight),
 	}
 	w.wg.Add(1)
@@ -105,8 +105,8 @@ func NewWaker(parentCtx context.Context, exec WakeExecutor, inspect WakeInspecto
 	return w
 }
 
-// Close cancels the waker lifecycle and waits for dispatch and in-flight worker goroutines to exit.
-func (w *Waker) Close() {
+// close cancels the waker lifecycle and waits for dispatch and in-flight worker goroutines to exit.
+func (w *waker) close() {
 	w.mu.Lock()
 	w.closed = true
 	w.mu.Unlock()
@@ -114,15 +114,15 @@ func (w *Waker) Close() {
 	w.wg.Wait()
 }
 
-// SetOnChange registers a non-blocking observer notified outside w.mu whenever a wake flight starts or finishes.
-func (w *Waker) SetOnChange(fn func(room string)) {
+// setOnChange registers a non-blocking observer notified outside w.mu whenever a wake flight starts or finishes.
+func (w *waker) setOnChange(fn func(room string)) {
 	w.mu.Lock()
 	w.onChange = fn
 	w.mu.Unlock()
 }
 
-// ActiveWakes returns a deterministic snapshot of currently running L3 wakes (filtered by room when non-empty).
-func (w *Waker) ActiveWakes(room string) []ActiveWake {
+// activeWakes returns a deterministic snapshot of currently running L3 wakes (filtered by room when non-empty).
+func (w *waker) activeWakes(room string) []ActiveWake {
 	filter := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(room), "#"))
 	w.mu.Lock()
 	out := make([]ActiveWake, 0)
@@ -150,7 +150,7 @@ func (w *Waker) ActiveWakes(room string) []ActiveWake {
 	return out
 }
 
-func (w *Waker) notifyChange(room string) {
+func (w *waker) notifyChange(room string) {
 	w.mu.Lock()
 	fn := w.onChange
 	w.mu.Unlock()
@@ -159,9 +159,9 @@ func (w *Waker) notifyChange(room string) {
 	}
 }
 
-// Trigger schedules or coalesces an L3 wake, returning ("waking_l3"|"coalesced_l3", true),
+// trigger schedules or coalesces an L3 wake, returning ("waking_l3"|"coalesced_l3", true),
 // or ("", false) when the waker is already shut down.
-func (w *Waker) Trigger(room, handle, sender string, seq int64) (string, bool) {
+func (w *waker) trigger(room, handle, sender string, seq int64) (string, bool) {
 	key := room + "/" + handle
 	w.mu.Lock()
 	if w.closed {
@@ -169,7 +169,7 @@ func (w *Waker) Trigger(room, handle, sender string, seq int64) (string, bool) {
 		return "", false
 	}
 	if len(w.flights) > 256 {
-		cutoff := time.Now().Add(-2*w.Cooldown - time.Minute)
+		cutoff := time.Now().Add(-2*w.cooldown - time.Minute)
 		swept := false
 		for k, item := range w.flights {
 			if !item.running && !item.lastRunEnd.IsZero() && item.lastRunEnd.Before(cutoff) {
@@ -219,7 +219,7 @@ func (w *Waker) Trigger(room, handle, sender string, seq int64) (string, bool) {
 	return "waking_l3", true
 }
 
-func (w *Waker) dispatchLoop(bgCtx context.Context) {
+func (w *waker) dispatchLoop(bgCtx context.Context) {
 	for {
 		select {
 		case <-bgCtx.Done():
@@ -251,16 +251,16 @@ func (w *Waker) dispatchLoop(bgCtx context.Context) {
 	}
 }
 
-func (w *Waker) runLoop(bgCtx context.Context, room, handle, key string) {
+func (w *waker) runLoop(bgCtx context.Context, room, handle, key string) {
 	for {
 		w.mu.Lock()
 		fl := w.flights[key]
 		sender := fl.lastSender
 		seq := fl.lastSeq
 		waitCooldown := time.Duration(0)
-		if !fl.lastRunEnd.IsZero() && w.Cooldown > 0 {
-			if elapsed := time.Since(fl.lastRunEnd); elapsed < w.Cooldown {
-				waitCooldown = w.Cooldown - elapsed
+		if !fl.lastRunEnd.IsZero() && w.cooldown > 0 {
+			if elapsed := time.Since(fl.lastRunEnd); elapsed < w.cooldown {
+				waitCooldown = w.cooldown - elapsed
 			}
 		}
 		w.mu.Unlock()
@@ -302,10 +302,10 @@ func (w *Waker) runLoop(bgCtx context.Context, room, handle, key string) {
 	}
 }
 
-func (w *Waker) execOneWake(bgCtx context.Context, snap TargetCheckSnapshot, room, handle, sender string, seq int64) error {
-	runCtx, cancel := context.WithTimeout(bgCtx, w.RunTimeout)
+func (w *waker) execOneWake(bgCtx context.Context, snap TargetCheckSnapshot, room, handle, sender string, seq int64) error {
+	runCtx, cancel := context.WithTimeout(bgCtx, w.runTimeout)
 	defer cancel()
-	return w.exec.Wake(runCtx, WakeParams{
+	return w.exec.wake(runCtx, wakeParams{
 		Driver:            snap.Driver,
 		Room:              room,
 		Handle:            handle,
@@ -317,7 +317,7 @@ func (w *Waker) execOneWake(bgCtx context.Context, snap TargetCheckSnapshot, roo
 	})
 }
 
-func (w *Waker) finishFlight(key string) {
+func (w *waker) finishFlight(key string) {
 	var notifyRoom string
 	w.mu.Lock()
 	if fl := w.flights[key]; fl != nil {
@@ -333,7 +333,7 @@ func (w *Waker) finishFlight(key string) {
 	}
 }
 
-func (w *Waker) shouldRun(ctx context.Context, room, handle string, targetSeq int64) (TargetCheckSnapshot, bool) {
+func (w *waker) shouldRun(ctx context.Context, room, handle string, targetSeq int64) (TargetCheckSnapshot, bool) {
 	if ctx.Err() != nil || w.inspect == nil {
 		return TargetCheckSnapshot{}, false
 	}

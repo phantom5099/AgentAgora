@@ -29,6 +29,7 @@ type Daemon interface {
 	SyncEnv(ctx context.Context, env map[string]string) error
 	List(ctx context.Context, req room.ListRequest) (room.ListResponse, error)
 	Close(ctx context.Context, req room.CloseRequest) (room.CloseResponse, error)
+	CloseInactive(ctx context.Context) (room.CloseInactiveResponse, error)
 	Who(ctx context.Context, req room.WhoRequest) (room.WhoResponse, error)
 	Detail(ctx context.Context, req room.DetailRequest) (room.DetailResponse, error)
 	Post(ctx context.Context, req room.PostRequest) (room.PostResponse, error)
@@ -341,13 +342,7 @@ func cmdDrivers(ctx context.Context, args []string, hooks Hooks) error {
 		return ctx.Err()
 	} else {
 		localFallback = true
-		reg := harness.NewRegistry(dir)
-		_ = reg.UpdateAmbientEnv(harness.CollectAmbientEnv())
-		list, perr := reg.ProbeAll(ctx)
-		if perr != nil {
-			return perr
-		}
-		resp = harness.ListDriversResponse{DaemonVersion: paths.Version, Drivers: list}
+		resp, err = harness.ProbeLocalDrivers(ctx, dir)
 	}
 	if err != nil {
 		return err
@@ -398,8 +393,7 @@ func cmdEnvSync(ctx context.Context, args []string, hooks Hooks) error {
 			return 0, nil
 		}
 		// Persist directly to ambient_env.json AND push to running daemon if reachable.
-		reg := harness.NewRegistry(dir)
-		if err := reg.UpdateAmbientEnv(env); err != nil {
+		if err := harness.PersistAmbientEnv(dir, env); err != nil {
 			return 0, err
 		}
 		if d, derr := hooks.Discover(ctx, dir, cm.url); derr == nil {
@@ -784,25 +778,28 @@ func cmdClose(ctx context.Context, args []string, hooks Hooks) error {
 		return err
 	}
 
+	closed := make([]string, 0, len(targets))
+	seen := make(map[string]struct{}, len(targets))
 	if *allInactive {
-		list, err := d.List(ctx, room.ListRequest{IncludeEmpty: true})
+		resp, err := d.CloseInactive(ctx)
 		if err != nil {
 			return err
 		}
-		for _, r := range list.Rooms {
-			if len(r.OnlineMembers) == 0 && !r.Closed {
-				targets = append(targets, r.Name)
-			}
+		for _, rn := range resp.Closed {
+			seen[rn] = struct{}{}
+			closed = append(closed, rn)
 		}
 	}
 
-	closed := make([]string, 0, len(targets))
 	for _, rn := range targets {
 		resp, err := d.Close(ctx, room.CloseRequest{Room: rn})
 		if err != nil {
 			return err
 		}
-		closed = append(closed, resp.Room.Name)
+		if _, dup := seen[resp.Room.Name]; !dup {
+			seen[resp.Room.Name] = struct{}{}
+			closed = append(closed, resp.Room.Name)
+		}
 	}
 	if cm.jsonOut {
 		return encodeJSON(map[string]any{"closed": closed})

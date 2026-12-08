@@ -94,8 +94,7 @@ func (s *Service) wakeDispatcher() WakeDispatcher {
 
 func (s *Service) StartedAt() time.Time { return s.startedAt }
 
-// IsWaiting reports whether (room, handle) currently has an active L1/L2 waiter.
-func (s *Service) IsWaiting(rn RoomName, h Handle) bool {
+func (s *Service) isWaiting(rn RoomName, h Handle) bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	for _, w := range s.waiters[rn] {
@@ -106,22 +105,9 @@ func (s *Service) IsWaiting(rn RoomName, h Handle) bool {
 	return false
 }
 
-// IsWaitingRaw checks waiter presence using unparsed identifiers from external ports.
-func (s *Service) IsWaitingRaw(roomName, handle string) bool {
-	rn, err := ParseRoomName(roomName)
-	if err != nil {
-		return false
-	}
-	h, err := ParseHandle(handle)
-	if err != nil {
-		return false
-	}
-	return s.IsWaiting(rn, h)
-}
-
 func (s *Service) computePresence(m Member, now time.Time) Presence {
 	if rn, rerr := ParseRoomName(m.Room); rerr == nil {
-		if h, herr := ParseHandle(m.Handle); herr == nil && s.IsWaiting(rn, h) {
+		if h, herr := ParseHandle(m.Handle); herr == nil && s.isWaiting(rn, h) {
 			return PresenceWaiting
 		}
 	}
@@ -266,7 +252,7 @@ func (s *Service) Join(ctx context.Context, req JoinRequest) (JoinResponse, erro
 		Summary:           req.Summary,
 		MaxHops:           req.MaxHops,
 		Force:             req.Force,
-	}, s.IsWaiting)
+	}, s.isWaiting)
 	if err != nil {
 		return JoinResponse{}, err
 	}
@@ -347,6 +333,49 @@ func (s *Service) Close(ctx context.Context, req CloseRequest) (CloseResponse, e
 	return CloseResponse{
 		DaemonVersion: paths.Version,
 		Room:          rm,
+	}, nil
+}
+
+// CloseInactive archives every open room that currently has zero online members.
+func (s *Service) CloseInactive(ctx context.Context, _ CloseInactiveRequest) (CloseInactiveResponse, error) {
+	rooms, err := s.store.ListRooms(ctx)
+	if err != nil {
+		return CloseInactiveResponse{}, err
+	}
+	closed := make([]string, 0)
+	for _, r := range rooms {
+		if r.Closed {
+			continue
+		}
+		rn, err := ParseRoomName(r.Name)
+		if err != nil {
+			return CloseInactiveResponse{}, err
+		}
+		rawMembers, err := s.store.ListMembers(ctx, rn)
+		if err != nil {
+			return CloseInactiveResponse{}, err
+		}
+		hasOnline := false
+		for _, m := range s.enrichMembers(rawMembers) {
+			if m.Presence != PresenceOffline {
+				hasOnline = true
+				break
+			}
+		}
+		if hasOnline {
+			continue
+		}
+		rm, err := s.store.CloseRoom(ctx, rn)
+		if err != nil {
+			return CloseInactiveResponse{}, err
+		}
+		s.notifyAllRoomWaiters(rn)
+		s.notifySync(rn, "room")
+		closed = append(closed, rm.Name)
+	}
+	return CloseInactiveResponse{
+		DaemonVersion: paths.Version,
+		Closed:        closed,
 	}, nil
 }
 
@@ -790,7 +819,7 @@ func (s *Service) Wait(ctx context.Context, req WaitRequest) (WaitResponse, erro
 			Room:      rn,
 			Handle:    handle,
 			SessionID: req.SessionID,
-		}, s.IsWaiting)
+		}, s.isWaiting)
 		if err != nil {
 			return WaitResponse{}, err
 		}
@@ -1044,7 +1073,7 @@ func (s *Service) CheckSummonTarget(ctx context.Context, roomName, handle string
 	}
 	if existing, err := s.store.GetMember(ctx, rn, h); err == nil {
 		now := time.Now().UTC()
-		live := (existing.LeaseExpiresAt != nil && existing.LeaseExpiresAt.After(now)) || s.IsWaiting(rn, h)
+		live := (existing.LeaseExpiresAt != nil && existing.LeaseExpiresAt.After(now)) || s.isWaiting(rn, h)
 		if live && existing.SessionID != "" {
 			return "", "", fmt.Errorf("%w: handle %q is already active in room %q (harness=%q)", ErrHandleInUse, h, rn, existing.Harness)
 		}
@@ -1132,25 +1161,29 @@ func (s *Service) BindMemberDriver(ctx context.Context, roomName, handle, drv, e
 	return nil
 }
 
-// GetRoomAndMember fetches live room and member state for pre-wake verification.
-func (s *Service) GetRoomAndMember(ctx context.Context, roomName, handle string) (Room, Member, error) {
+// InspectWakeMember fetches live room, member, and waiter status in a single domain call.
+func (s *Service) InspectWakeMember(ctx context.Context, roomName, handle string) (WakeMemberSnapshot, error) {
 	rn, err := ParseRoomName(roomName)
 	if err != nil {
-		return Room{}, Member{}, err
+		return WakeMemberSnapshot{}, err
 	}
 	h, err := ParseHandle(handle)
 	if err != nil {
-		return Room{}, Member{}, err
+		return WakeMemberSnapshot{}, err
 	}
 	rm, err := s.store.GetRoom(ctx, rn)
 	if err != nil {
-		return Room{}, Member{}, err
+		return WakeMemberSnapshot{}, err
 	}
 	mem, err := s.store.GetMember(ctx, rn, h)
 	if err != nil {
-		return Room{}, Member{}, err
+		return WakeMemberSnapshot{}, err
 	}
-	return rm, mem, nil
+	return WakeMemberSnapshot{
+		Room:    rm,
+		Member:  mem,
+		Waiting: s.isWaiting(rn, h),
+	}, nil
 }
 
 // SubscribeTail registers a live message/sync subscriber for CLI tail or SSE streaming.

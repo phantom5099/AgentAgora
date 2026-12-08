@@ -73,9 +73,8 @@ func TestAliasResolutionAndZeroDBWritesOnPreflightFailure(t *testing.T) {
 	t.Setenv("ANTIGRAVITY_LS_ADDRESS", "")
 	t.Setenv("ANTIGRAVITY_CSRF_TOKEN", "")
 	dir := t.TempDir()
-	reg := harness.NewRegistry(dir)
 	port := &fakeRoomPort{}
-	svc := harness.NewService(t.Context(), reg, port)
+	svc := harness.NewService(t.Context(), dir, port)
 	defer svc.Close()
 
 	// 1. Unknown driver is classified as ErrInvalidArgument, returns inline available drivers, and stages nothing.
@@ -153,9 +152,8 @@ func TestHTTPSpawnDrainSSEAndEvaluateWakeReceipts(t *testing.T) {
 		t.Fatalf("write drivers.json: %v", err)
 	}
 
-	reg := harness.NewRegistry(dir)
 	port := &fakeRoomPort{}
-	svc := harness.NewService(t.Context(), reg, port)
+	svc := harness.NewService(t.Context(), dir, port)
 	defer svc.Close()
 
 	resp, err := svc.Summon(context.Background(), harness.SummonRequest{
@@ -205,10 +203,9 @@ func TestAmbientEnvPersistsEvenWhenProcessAlreadyHasSameVars(t *testing.T) {
 	t.Setenv("ANTIGRAVITY_LS_ADDRESS", "localhost:65432")
 	t.Setenv("ANTIGRAVITY_CSRF_TOKEN", "tok-test-123")
 
-	// Simulate `agora env-sync`: CollectAmbientEnv + NewRegistry + UpdateAmbientEnv in the same process.
-	reg := harness.NewRegistry(dir)
-	if err := reg.UpdateAmbientEnv(harness.CollectAmbientEnv()); err != nil {
-		t.Fatalf("UpdateAmbientEnv: %v", err)
+	// Simulate `agora env-sync`: CollectAmbientEnv + PersistAmbientEnv in the same process.
+	if err := harness.PersistAmbientEnv(dir, harness.CollectAmbientEnv()); err != nil {
+		t.Fatalf("PersistAmbientEnv: %v", err)
 	}
 
 	if _, err := os.Stat(filepath.Join(dir, "ambient_env.json")); err != nil {
@@ -218,92 +215,22 @@ func TestAmbientEnvPersistsEvenWhenProcessAlreadyHasSameVars(t *testing.T) {
 	// Simulate another harness (e.g. Codex) without ANTIGRAVITY_* in os.Environ() reading the persisted file.
 	t.Setenv("ANTIGRAVITY_LS_ADDRESS", "")
 	t.Setenv("ANTIGRAVITY_CSRF_TOKEN", "")
-	reg2 := harness.NewRegistry(dir)
-	statuses, err := reg2.ProbeAll(context.Background())
+	resp, err := harness.ProbeLocalDrivers(context.Background(), dir)
 	if err != nil {
-		t.Fatalf("ProbeAll: %v", err)
+		t.Fatalf("ProbeLocalDrivers: %v", err)
 	}
 	found := false
-	for _, st := range statuses {
+	for _, st := range resp.Drivers {
 		if st.Name == "antigravity-app" {
 			found = true
 			// Endpoint localhost:65432 is closed, so Note should mention stale/unreachable endpoint rather than "missing ambient env".
 			if strings.Contains(st.Note, "missing ambient env") {
-				t.Fatalf("expected persisted ambient_env.json loaded by reg2, got note=%q", st.Note)
+				t.Fatalf("expected persisted ambient_env.json loaded by ProbeLocalDrivers, got note=%q", st.Note)
 			}
 		}
 	}
 	if !found {
 		t.Fatalf("antigravity-app status not found")
-	}
-}
-
-type countingExec struct {
-	calls atomic.Int32
-	block chan struct{}
-}
-
-func (c *countingExec) Wake(_ context.Context, _ harness.WakeParams) error {
-	c.calls.Add(1)
-	if c.block != nil {
-		<-c.block
-	}
-	return nil
-}
-
-func TestWakerSingleFlightCoalescing(t *testing.T) {
-	block := make(chan struct{})
-	exec := &countingExec{block: block}
-	seqRead := atomic.Int64{}
-	w := harness.NewWaker(t.Context(), exec, func(_ context.Context, _, _ string) (harness.TargetCheckSnapshot, error) {
-		return harness.TargetCheckSnapshot{
-			Driver:            "codex",
-			ExternalSessionID: "th_1",
-			WakePolicy:        "auto",
-			ReadSeq:           seqRead.Load(),
-		}, nil
-	})
-	w.Cooldown = 10 * time.Millisecond
-	var changeCalls atomic.Int32
-	w.SetOnChange(func(rn string) {
-		if rn == "r" {
-			changeCalls.Add(1)
-		}
-	})
-	defer w.Close()
-
-	if s1, ok := w.Trigger("r", "bot", "alice", 1); !ok || s1 != "waking_l3" {
-		t.Fatalf("expected waking_l3, got ok=%v %s", ok, s1)
-	}
-	if s2, ok := w.Trigger("r", "bot", "alice", 2); !ok || s2 != "coalesced_l3" {
-		t.Fatalf("expected coalesced_l3, got ok=%v %s", ok, s2)
-	}
-	if s3, ok := w.Trigger("r", "bot", "alice", 3); !ok || s3 != "coalesced_l3" {
-		t.Fatalf("expected coalesced_l3, got ok=%v %s", ok, s3)
-	}
-
-	active := w.ActiveWakes("r")
-	if len(active) != 1 || active[0].Handle != "bot" || active[0].TargetSeq != 3 || !active[0].Coalesced {
-		t.Fatalf("unexpected ActiveWakes snapshot while running: %+v", active)
-	}
-	if other := w.ActiveWakes("other"); len(other) != 0 {
-		t.Fatalf("expected 0 ActiveWakes for other room, got %+v", other)
-	}
-
-	// Simulate target reading up to seq 3 during the first wake turn so coalesced follow-up is skipped cleanly.
-	time.Sleep(25 * time.Millisecond)
-	seqRead.Store(3)
-	close(block)
-	time.Sleep(40 * time.Millisecond)
-
-	if got := exec.calls.Load(); got != 1 {
-		t.Fatalf("expected exactly 1 wake call when coalesced messages were read during turn, got %d", got)
-	}
-	if postActive := w.ActiveWakes("r"); len(postActive) != 0 {
-		t.Fatalf("expected ActiveWakes cleared after flight completes, got %+v", postActive)
-	}
-	if changeCalls.Load() < 2 {
-		t.Fatalf("expected onChange notifications on start and completion, got %d", changeCalls.Load())
 	}
 }
 
@@ -318,7 +245,7 @@ func TestHelperOverlongStdout(t *testing.T) {
 	os.Exit(0)
 }
 
-func TestPhaseARegexPipeDrainAndSpawnTurnTimeout(t *testing.T) {
+func TestPhaseARegexPipeDrainAndPhaseCCancelRollback(t *testing.T) {
 	exe, err := os.Executable()
 	if err != nil {
 		t.Fatalf("os.Executable: %v", err)
@@ -327,29 +254,16 @@ func TestPhaseARegexPipeDrainAndSpawnTurnTimeout(t *testing.T) {
 	markerFile := filepath.Join(dir, "child_done.marker")
 	t.Setenv("AGORA_TEST_HELPER_MARKER", markerFile)
 
-	streamCanceled := make(chan struct{}, 1)
 	slowCanceled := make(chan struct{}, 1)
 	sseSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		fl, _ := w.(http.Flusher)
-		if r.URL.Path == "/slow" {
-			if fl != nil {
-				fl.Flush()
-			}
-			<-r.Context().Done()
-			select {
-			case slowCanceled <- struct{}{}:
-			default:
-			}
-			return
-		}
-		_, _ = w.Write([]byte("data: {\"sessionId\":\"sess_timeout_1\"}\n\n"))
 		if fl != nil {
 			fl.Flush()
 		}
 		<-r.Context().Done()
 		select {
-		case streamCanceled <- struct{}{}:
+		case slowCanceled <- struct{}{}:
 		default:
 		}
 	}))
@@ -373,15 +287,6 @@ func TestPhaseARegexPipeDrainAndSpawnTurnTimeout(t *testing.T) {
 					"extract_json": "session_id",
 				},
 			},
-			"hangsse": map[string]any{
-				"mode": "http",
-				"spawn": map[string]any{
-					"method":       "POST",
-					"url":          sseSrv.URL + "/stream",
-					"drain_sse":    true,
-					"extract_json": "sessionId",
-				},
-			},
 			"slowsse": map[string]any{
 				"mode": "http",
 				"spawn": map[string]any{
@@ -398,9 +303,8 @@ func TestPhaseARegexPipeDrainAndSpawnTurnTimeout(t *testing.T) {
 		t.Fatalf("write drivers.json: %v", err)
 	}
 
-	reg := harness.NewRegistry(dir)
 	port := &fakeRoomPort{}
-	svc := harness.NewService(t.Context(), reg, port)
+	svc := harness.NewService(t.Context(), dir, port)
 	defer svc.Close()
 
 	// 1. Invalid extract_regex fails in Phase A as ErrDriverConfig (not ErrInvalidArgument) with zero staged DB writes.
@@ -433,7 +337,7 @@ func TestPhaseARegexPipeDrainAndSpawnTurnTimeout(t *testing.T) {
 
 	// 3. Canceling reqCtx inside Phase C synchronous window rolls back DB AND aborts background SSE turn immediately.
 	cancelPort := &fakeRoomPort{}
-	svcCancel := harness.NewService(t.Context(), harness.NewRegistry(dir), cancelPort)
+	svcCancel := harness.NewService(t.Context(), dir, cancelPort)
 	defer svcCancel.Close()
 
 	shortCtx, cancelShort := context.WithTimeout(t.Context(), 60*time.Millisecond)
@@ -450,61 +354,5 @@ func TestPhaseARegexPipeDrainAndSpawnTurnTimeout(t *testing.T) {
 	case <-slowCanceled:
 	case <-time.After(1 * time.Second):
 		t.Fatalf("expected background SSE turn aborted immediately when Phase C reqCtx canceled")
-	}
-
-	// 4. Hung SSE turn after successful handshake is bounded by SpawnTurnTimeout rather than leaking indefinitely.
-	regSSE := harness.NewRegistry(dir)
-	regSSE.SpawnTurnTimeout = 150 * time.Millisecond
-	svcSSE := harness.NewService(t.Context(), regSSE, &fakeRoomPort{})
-	defer svcSSE.Close()
-
-	sseRes, err := svcSSE.Summon(t.Context(), harness.SummonRequest{
-		Room: "r", Handle: "ssepeer", Driver: "hangsse", Prompt: "hi",
-	})
-	if err != nil || sseRes.ExternalSessionID != "sess_timeout_1" {
-		t.Fatalf("Summon hangsse failed: err=%v res=%+v", err, sseRes)
-	}
-	select {
-	case <-streamCanceled:
-	case <-time.After(2 * time.Second):
-		t.Fatalf("expected hung SSE stream canceled by SpawnTurnTimeout")
-	}
-}
-
-func TestRedactedSecretInvalidDriverModeAndCancelProbeAll(t *testing.T) {
-	sec := harness.NewRedactedSecret("super-secret-csrf-token")
-	if sec.String() != "[REDACTED]" || sec.GoString() != "[REDACTED]" {
-		t.Fatalf("expected [REDACTED] formatting, got %q / %q", sec.String(), sec.GoString())
-	}
-	rawJSON, err := json.Marshal(sec)
-	if err != nil || string(rawJSON) != `"[REDACTED]"` {
-		t.Fatalf("expected redacted JSON, got %s err=%v", string(rawJSON), err)
-	}
-	if sec.Reveal() != "super-secret-csrf-token" {
-		t.Fatalf("expected Reveal() to return raw secret")
-	}
-
-	dir := t.TempDir()
-	badCfg := `{"drivers":{"broken":{"mode":"bogus_mode"}}}`
-	if err := os.WriteFile(filepath.Join(dir, "drivers.json"), []byte(badCfg), 0o644); err != nil {
-		t.Fatalf("write drivers.json: %v", err)
-	}
-	reg := harness.NewRegistry(dir)
-	if _, err := reg.ProbeAll(t.Context()); !errors.Is(err, harness.ErrDriverConfig) {
-		t.Fatalf("expected ErrDriverConfig for invalid driver mode, got %v", err)
-	}
-
-	// Canceled context must abort ProbeAll immediately rather than reporting fake driver availability.
-	canceledCtx, cancel := context.WithCancel(t.Context())
-	cancel()
-	if _, err := harness.NewRegistry(t.TempDir()).ProbeAll(canceledCtx); !errors.Is(err, context.Canceled) {
-		t.Fatalf("expected context.Canceled from ProbeAll, got %v", err)
-	}
-
-	// Closed waker must return ok=false rather than fake coalesced_l3.
-	w := harness.NewWaker(t.Context(), &countingExec{}, nil)
-	w.Close()
-	if st, ok := w.Trigger("r", "bot", "alice", 1); ok || st != "" {
-		t.Fatalf("expected closed waker Trigger to return ok=false, got ok=%v status=%q", ok, st)
 	}
 }

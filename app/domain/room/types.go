@@ -182,6 +182,22 @@ type CloseResponse struct {
 	Room          Room   `json:"room"`
 }
 
+// CloseInactiveRequest archives all open rooms that currently have zero online members.
+type CloseInactiveRequest struct{}
+
+// CloseInactiveResponse reports the rooms archived by CloseInactive.
+type CloseInactiveResponse struct {
+	DaemonVersion string   `json:"daemon_version,omitempty"`
+	Closed        []string `json:"closed"`
+}
+
+// WakeMemberSnapshot bundles live room, member, and waiter state in a single domain snapshot.
+type WakeMemberSnapshot struct {
+	Room    Room
+	Member  Member
+	Waiting bool
+}
+
 type WhoRequest struct {
 	Room           string `json:"room"`
 	IncludeOffline bool   `json:"include_offline,omitempty"`

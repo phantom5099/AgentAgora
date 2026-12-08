@@ -11,9 +11,12 @@ import (
 )
 
 type stubDaemon struct {
-	stopCalled bool
-	detailResp room.DetailResponse
-	waitResp   room.WaitResponse
+	stopCalled          bool
+	listCalled          bool
+	closeInactiveCalled bool
+	closeInactiveResp   room.CloseInactiveResponse
+	detailResp          room.DetailResponse
+	waitResp            room.WaitResponse
 }
 
 func (s *stubDaemon) BaseURL() string { return "http://127.0.0.1:4318" }
@@ -26,10 +29,15 @@ func (s *stubDaemon) ListDrivers(context.Context) (harness.ListDriversResponse, 
 }
 func (s *stubDaemon) SyncEnv(context.Context, map[string]string) error { return nil }
 func (s *stubDaemon) List(context.Context, room.ListRequest) (room.ListResponse, error) {
+	s.listCalled = true
 	return room.ListResponse{}, nil
 }
 func (s *stubDaemon) Close(context.Context, room.CloseRequest) (room.CloseResponse, error) {
 	return room.CloseResponse{}, nil
+}
+func (s *stubDaemon) CloseInactive(context.Context) (room.CloseInactiveResponse, error) {
+	s.closeInactiveCalled = true
+	return s.closeInactiveResp, nil
 }
 func (s *stubDaemon) Who(context.Context, room.WhoRequest) (room.WhoResponse, error) {
 	return room.WhoResponse{}, nil
@@ -128,5 +136,14 @@ func TestDriversFallbackAndDetailModes(t *testing.T) {
 	}
 	if err := cli.RunContext(t.Context(), []string{"drivers", "--data-dir", dir, "--json"}, offlineHooks); err != nil {
 		t.Fatalf("drivers local fallback failed: %v", err)
+	}
+
+	// close --all-inactive delegates directly to room domain CloseInactive without List+filter chaining.
+	stub.closeInactiveResp = room.CloseInactiveResponse{Closed: []string{"idle"}}
+	if err := cli.RunContext(t.Context(), []string{"close", "--data-dir", dir, "--all-inactive", "--json"}, hooks); err != nil {
+		t.Fatalf("close --all-inactive failed: %v", err)
+	}
+	if !stub.closeInactiveCalled || stub.listCalled {
+		t.Fatalf("expected close --all-inactive to invoke CloseInactive directly without List, got closeInactive=%v list=%v", stub.closeInactiveCalled, stub.listCalled)
 	}
 }

@@ -101,47 +101,71 @@ type WakeOutcome struct {
 
 // Service owns driver probing, ambient env sync, 3-phase summon, and L3 wakeup dispatch.
 type Service struct {
-	registry *Registry
+	registry *registry
 	room     RoomPort
-	waker    *Waker
+	waker    *waker
 	bgCtx    context.Context
 	cancelBG context.CancelFunc
 }
 
-// NewService constructs a concrete harness service bound to parentCtx and wired to room via RoomPort.
-func NewService(parentCtx context.Context, registry *Registry, roomPort RoomPort) *Service {
-	if registry == nil {
-		registry = NewRegistry("")
+// NewService constructs a concrete harness service rooted at dataDir, bound to parentCtx, and wired via RoomPort.
+func NewService(parentCtx context.Context, dataDir string, roomPort RoomPort) *Service {
+	return newServiceWithRegistry(parentCtx, newRegistry(dataDir), roomPort)
+}
+
+func newServiceWithRegistry(parentCtx context.Context, reg *registry, roomPort RoomPort) *Service {
+	if reg == nil {
+		reg = newRegistry("")
 	}
 	bgCtx, cancelBG := context.WithCancel(parentCtx)
-	var inspect WakeInspector
+	var inspect wakeInspector
 	if roomPort != nil {
 		inspect = roomPort.InspectWakeTarget
 	}
 	return &Service{
-		registry: registry,
+		registry: reg,
 		room:     roomPort,
-		waker:    NewWaker(bgCtx, registry, inspect),
+		waker:    newWaker(bgCtx, reg, inspect),
 		bgCtx:    bgCtx,
 		cancelBG: cancelBG,
 	}
+}
+
+// ProbeLocalDrivers performs an in-process driver probe (syncing current process ambient env best-effort)
+// for CLI fallback when no local daemon is reachable.
+func ProbeLocalDrivers(ctx context.Context, dataDir string) (ListDriversResponse, error) {
+	reg := newRegistry(dataDir)
+	_ = reg.updateAmbientEnv(CollectAmbientEnv())
+	list, err := reg.probeAll(ctx)
+	if err != nil {
+		return ListDriversResponse{}, err
+	}
+	return ListDriversResponse{
+		DaemonVersion: paths.Version,
+		Drivers:       list,
+	}, nil
+}
+
+// PersistAmbientEnv merges and persists whitelisted ambient harness environment variables into dataDir.
+func PersistAmbientEnv(dataDir string, vars map[string]string) error {
+	return newRegistry(dataDir).updateAmbientEnv(vars)
 }
 
 // Close cancels background contexts and waits for in-flight waker and spawn goroutines to finish cleanly.
 func (s *Service) Close() {
 	s.cancelBG()
 	if s.waker != nil {
-		s.waker.Close()
+		s.waker.close()
 	}
 	if s.registry != nil {
-		s.registry.Wait()
+		s.registry.wait()
 	}
 }
 
 // SetOnWakeChange wires a callback notified whenever an L3 wake flight starts or finishes.
 func (s *Service) SetOnWakeChange(fn func(room string)) {
 	if s.waker != nil {
-		s.waker.SetOnChange(fn)
+		s.waker.setOnChange(fn)
 	}
 }
 
@@ -150,12 +174,12 @@ func (s *Service) ActiveWakes(room string) []ActiveWake {
 	if s.waker == nil {
 		return []ActiveWake{}
 	}
-	return s.waker.ActiveWakes(room)
+	return s.waker.activeWakes(room)
 }
 
 // ListDrivers probes all registered drivers.
 func (s *Service) ListDrivers(ctx context.Context) (ListDriversResponse, error) {
-	list, err := s.registry.ProbeAll(ctx)
+	list, err := s.registry.probeAll(ctx)
 	if err != nil {
 		return ListDriversResponse{}, err
 	}
@@ -167,12 +191,12 @@ func (s *Service) ListDrivers(ctx context.Context) (ListDriversResponse, error) 
 
 // SyncEnv updates and persists whitelisted harness environment variables.
 func (s *Service) SyncEnv(vars map[string]string) error {
-	return s.registry.UpdateAmbientEnv(vars)
+	return s.registry.updateAmbientEnv(vars)
 }
 
-// EvaluateWake encapsulates all driver-specific wake rules without leaking DriverSpec internals to room.
+// EvaluateWake encapsulates all driver-specific wake rules without leaking driverSpec internals to room.
 func (s *Service) EvaluateWake(in WakeEvalInput) (WakeOutcome, bool) {
-	spec, err := s.registry.GetSpec(in.Driver)
+	spec, err := s.registry.getSpec(in.Driver)
 	if err != nil {
 		if in.WakePolicy == "auto" {
 			return WakeOutcome{Status: "wake_unsupported", Note: err.Error()}, true
@@ -206,7 +230,7 @@ func (s *Service) EvaluateWake(in WakeEvalInput) (WakeOutcome, bool) {
 			Note:   fmt.Sprintf("message queued; target @%s has no bound external_session_id yet", in.Handle),
 		}, true
 	}
-	status, ok := s.waker.Trigger(in.Room, in.Handle, in.Sender, in.Seq)
+	status, ok := s.waker.trigger(in.Room, in.Handle, in.Sender, in.Seq)
 	if !ok {
 		return WakeOutcome{}, false
 	}
@@ -260,7 +284,7 @@ func (s *Service) Summon(ctx context.Context, req SummonRequest) (SummonResponse
 	}
 
 	// Phase A: Pure validation & preflight (0 DB mutations if anything here fails).
-	prep, err := s.registry.PrepareSpawn(ctx, SpawnParams{
+	prep, err := s.registry.prepareSpawn(ctx, spawnParams{
 		Driver:  drvInput,
 		Room:    rn,
 		Handle:  handle,
@@ -273,7 +297,7 @@ func (s *Service) Summon(ctx context.Context, req SummonRequest) (SummonResponse
 		return SummonResponse{}, err
 	}
 
-	spec := prep.DriverSpec()
+	spec := prep.specDef()
 	canonicalDriver := spec.Name
 	wakePol, err := parseSummonWakePolicy(req.WakePolicy, spec.Wake != nil)
 	if err != nil {
@@ -281,8 +305,8 @@ func (s *Service) Summon(ctx context.Context, req SummonRequest) (SummonResponse
 	}
 
 	meta := make(map[string]string)
-	if prep.ResolvedURL() != "" {
-		meta["base_url"] = prep.ResolvedURL()
+	if prep.baseURL() != "" {
+		meta["base_url"] = prep.baseURL()
 	} else if strings.TrimSpace(req.BaseURL) != "" {
 		meta["base_url"] = strings.TrimSpace(req.BaseURL)
 	}
@@ -296,7 +320,7 @@ func (s *Service) Summon(ctx context.Context, req SummonRequest) (SummonResponse
 	if spec.Mode == ModeManual {
 		receiptStatus = "manual_invite_required"
 	}
-	preAssignedID := prep.PreAssignedID()
+	preAssignedID := prep.assignedSessionID()
 	rollback, msgSeq, err := s.room.StageSummon(ctx, StageInput{
 		Room:              rn,
 		Handle:            handle,
@@ -316,7 +340,7 @@ func (s *Service) Summon(ctx context.Context, req SummonRequest) (SummonResponse
 	// Phase C: Start turn; roll back Phase B if startup fails synchronously before handshake.
 	// Clone meta before entering the background callback so concurrent map reads/writes are impossible.
 	cbMeta := maps.Clone(meta)
-	outcome, err := s.registry.StartPreparedSpawn(ctx, s.bgCtx, prep, func(cbCtx context.Context, sid string) {
+	outcome, err := s.registry.startPreparedSpawn(ctx, s.bgCtx, prep, func(cbCtx context.Context, sid string) {
 		bindCtx, cancelBind := context.WithTimeout(cbCtx, 3*time.Second)
 		defer cancelBind()
 		if berr := s.room.BindMemberDriver(bindCtx, rn, handle, canonicalDriver, sid, wakePol, maps.Clone(cbMeta)); berr != nil && cbCtx.Err() == nil {

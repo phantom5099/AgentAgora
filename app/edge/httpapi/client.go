@@ -304,6 +304,10 @@ func (c *Client) Close(ctx context.Context, req room.CloseRequest) (room.CloseRe
 	return callPost[room.CloseRequest, room.CloseResponse](ctx, c, c.httpClient, "/api/v1/rooms/close", req)
 }
 
+func (c *Client) CloseInactive(ctx context.Context) (room.CloseInactiveResponse, error) {
+	return callPost[room.CloseInactiveRequest, room.CloseInactiveResponse](ctx, c, c.httpClient, "/api/v1/rooms/close-inactive", room.CloseInactiveRequest{})
+}
+
 func (c *Client) Who(ctx context.Context, req room.WhoRequest) (room.WhoResponse, error) {
 	return callPost[room.WhoRequest, room.WhoResponse](ctx, c, c.httpClient, "/api/v1/rooms/who", req)
 }

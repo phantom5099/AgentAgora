@@ -36,27 +36,26 @@ func validateActionMode(m DriverMode) error {
 	return validateDriverMode(m)
 }
 
-// RedactedSecret wraps sensitive credentials (such as CSRF tokens) so accidental
+// redactedSecret wraps sensitive credentials (such as CSRF tokens) so accidental
 // formatting or JSON marshaling always emits "[REDACTED]" instead of leaking secrets.
-type RedactedSecret struct {
+type redactedSecret struct {
 	val string
 }
 
-// NewRedactedSecret seals raw into a redacted credential value.
-func NewRedactedSecret(raw string) RedactedSecret { return RedactedSecret{val: raw} }
+func newRedactedSecret(raw string) redactedSecret { return redactedSecret{val: raw} }
 
 // Reveal returns the underlying secret value only at explicit I/O boundaries.
-func (s RedactedSecret) Reveal() string { return s.val }
+func (s redactedSecret) Reveal() string { return s.val }
 
-func (RedactedSecret) String() string   { return "[REDACTED]" }
-func (RedactedSecret) GoString() string { return "[REDACTED]" }
+func (redactedSecret) String() string   { return "[REDACTED]" }
+func (redactedSecret) GoString() string { return "[REDACTED]" }
 
-func (RedactedSecret) MarshalJSON() ([]byte, error) {
+func (redactedSecret) MarshalJSON() ([]byte, error) {
 	return []byte(`"[REDACTED]"`), nil
 }
 
-// PreflightSpec fetches dynamic defaults or pre-creates a session prior to spawn or wake.
-type PreflightSpec struct {
+// preflightSpec fetches dynamic defaults or pre-creates a session prior to spawn or wake.
+type preflightSpec struct {
 	Method       string            `json:"method,omitempty"`
 	URL          string            `json:"url"`
 	Headers      map[string]string `json:"headers,omitempty"`
@@ -64,8 +63,8 @@ type PreflightSpec struct {
 	ExtractVars  map[string]string `json:"extract_vars,omitempty"`
 }
 
-// AutoStartSpec declaratively configures host-side on-demand startup for local HTTP runtimes.
-type AutoStartSpec struct {
+// autoStartSpec declaratively configures host-side on-demand startup for local HTTP runtimes.
+type autoStartSpec struct {
 	BinCandidates   []string          `json:"bin_candidates,omitempty"`
 	Args            []string          `json:"args,omitempty"`
 	WorkDir         string            `json:"work_dir,omitempty"`
@@ -73,16 +72,16 @@ type AutoStartSpec struct {
 	ReadyTimeoutSec int               `json:"ready_timeout_sec,omitempty"`
 }
 
-// ActionSpec declaratively describes how to spawn a new session or wake an existing session.
-type ActionSpec struct {
-	Mode          DriverMode      `json:"mode,omitempty"` // optional override of DriverSpec.Mode
+// actionSpec declaratively describes how to spawn a new session or wake an existing session.
+type actionSpec struct {
+	Mode          DriverMode      `json:"mode,omitempty"` // optional override of driverSpec.Mode
 	BinCandidates []string        `json:"bin_candidates,omitempty"`
-	Preflight     []PreflightSpec `json:"preflight,omitempty"`
+	Preflight     []preflightSpec `json:"preflight,omitempty"`
 
 	// Exec fields
 	Args        []string    `json:"args,omitempty"`
 	StdinPrompt bool        `json:"stdin_prompt,omitempty"`
-	Fallback    *ActionSpec `json:"fallback,omitempty"`
+	Fallback    *actionSpec `json:"fallback,omitempty"`
 
 	// HTTP fields
 	Method       string            `json:"method,omitempty"`
@@ -97,8 +96,8 @@ type ActionSpec struct {
 	ExtractJSON     string `json:"extract_json,omitempty"`
 }
 
-// DriverSpec defines a zero-hardcoding harness integration.
-type DriverSpec struct {
+// driverSpec defines a zero-hardcoding harness integration.
+type driverSpec struct {
 	Name           string         `json:"name"`
 	Aliases        []string       `json:"aliases,omitempty"`
 	Description    string         `json:"description,omitempty"`
@@ -110,18 +109,18 @@ type DriverSpec struct {
 	HealthPath     string         `json:"health_path,omitempty"`
 	RequiredEnv    []string       `json:"required_env,omitempty"`
 	EndpointEnv    string         `json:"endpoint_env,omitempty"`
-	AutoStart      *AutoStartSpec `json:"auto_start,omitempty"`
-	PreflightGet   *PreflightSpec `json:"preflight_get,omitempty"`
-	Spawn          *ActionSpec    `json:"spawn,omitempty"`
-	Wake           *ActionSpec    `json:"wake,omitempty"`
+	AutoStart      *autoStartSpec `json:"auto_start,omitempty"`
+	PreflightGet   *preflightSpec `json:"preflight_get,omitempty"`
+	Spawn          *actionSpec    `json:"spawn,omitempty"`
+	Wake           *actionSpec    `json:"wake,omitempty"`
 }
 
 type driversFile struct {
-	Drivers map[string]DriverSpec `json:"drivers"`
+	Drivers map[string]driverSpec `json:"drivers"`
 }
 
-func builtinSpecs() map[string]DriverSpec {
-	return map[string]DriverSpec{
+func builtinSpecs() map[string]driverSpec {
+	return map[string]driverSpec{
 		"codex": {
 			Name:        "codex",
 			Description: "OpenAI Codex CLI (exec spawn + exec resume wake)",
@@ -131,12 +130,12 @@ func builtinSpecs() map[string]DriverSpec {
 				"${ProgramFiles}/WindowsApps/OpenAI.Codex_*/app/resources/codex.exe",
 				"${LOCALAPPDATA}/OpenAI/Codex/bin/*/codex.exe",
 			},
-			Spawn: &ActionSpec{
+			Spawn: &actionSpec{
 				Args:         []string{"exec", "--skip-git-repo-check", "--approve-for-me", "-C", "{{.CWD}}", "-"},
 				StdinPrompt:  true,
 				ExtractRegex: `(?i)session id:\s*([0-9a-f-]{8,})`,
 			},
-			Wake: &ActionSpec{
+			Wake: &actionSpec{
 				Args:        []string{"exec", "--approve-for-me", "--skip-git-repo-check", "-C", "{{.CWD}}", "resume", "{{.SessionID}}", "-"},
 				StdinPrompt: true,
 			},
@@ -150,12 +149,12 @@ func builtinSpecs() map[string]DriverSpec {
 				"${USERPROFILE}/.local/bin/claude.exe",
 				"${HOME}/.local/bin/claude",
 			},
-			Spawn: &ActionSpec{
+			Spawn: &actionSpec{
 				Args:            []string{"-p", "--session-id", "{{.UUID}}", "--permission-mode", "acceptEdits", "--output-format", "json"},
 				StdinPrompt:     true,
 				SessionIDSource: "generated_uuid",
 			},
-			Wake: &ActionSpec{
+			Wake: &actionSpec{
 				Args:        []string{"-p", "--resume", "{{.SessionID}}", "--permission-mode", "acceptEdits"},
 				StdinPrompt: true,
 			},
@@ -165,11 +164,11 @@ func builtinSpecs() map[string]DriverSpec {
 			Description:   "OpenCode CLI (JSON run spawn + -s session wake)",
 			Mode:          ModeExec,
 			BinCandidates: []string{"opencode"},
-			Spawn: &ActionSpec{
+			Spawn: &actionSpec{
 				Args:         []string{"run", "--dir", "{{.CWD}}", "--format", "json", "{{.Prompt}}"},
 				ExtractRegex: `"sessionID"\s*:\s*"([^"]+)"`,
 			},
-			Wake: &ActionSpec{
+			Wake: &actionSpec{
 				Args: []string{"run", "--dir", "{{.CWD}}", "-s", "{{.SessionID}}", "{{.Prompt}}"},
 			},
 		},
@@ -178,11 +177,11 @@ func builtinSpecs() map[string]DriverSpec {
 			Description:   "Google Antigravity CLI (non-interactive -p spawn + --conversation wake)",
 			Mode:          ModeExec,
 			BinCandidates: []string{"agy"},
-			Spawn: &ActionSpec{
+			Spawn: &actionSpec{
 				Args:        []string{"-p", "{{.Prompt}}", "--output-format", "json"},
 				ExtractJSON: "conversationId",
 			},
-			Wake: &ActionSpec{
+			Wake: &actionSpec{
 				Args: []string{"--conversation", "{{.SessionID}}", "-p", "{{.Prompt}}"},
 			},
 		},
@@ -193,7 +192,7 @@ func builtinSpecs() map[string]DriverSpec {
 			Mode:        ModeHTTP,
 			RequiredEnv: []string{"ANTIGRAVITY_LS_ADDRESS", "ANTIGRAVITY_CSRF_TOKEN"},
 			EndpointEnv: "ANTIGRAVITY_LS_ADDRESS",
-			Spawn: &ActionSpec{
+			Spawn: &actionSpec{
 				Mode:   ModeHTTP,
 				Method: "POST",
 				URL:    "http://{{.Env.ANTIGRAVITY_LS_ADDRESS}}/product.v1.ConversationService/CreateConversation",
@@ -205,7 +204,7 @@ func builtinSpecs() map[string]DriverSpec {
 				BodyTemplate: `{ {{if .Env.ANTIGRAVITY_PROJECT_ID}}"projectId":{{.EnvJSON.ANTIGRAVITY_PROJECT_ID}},{{end}}"model":{{if .Vars.Model}}{{.VarsJSON.Model}}{{else}}"flash"{{end}},"title":"Agora #{{.Room}} (@{{.Handle}})","prompt":[{"text":{{.PromptJSON}}}]}`,
 				ExtractJSON:  "conversation.id",
 			},
-			Wake: &ActionSpec{
+			Wake: &actionSpec{
 				Mode: ModeExec,
 				BinCandidates: []string{
 					"${ANTIGRAVITY_AGENTAPI_EXE}",
@@ -213,7 +212,7 @@ func builtinSpecs() map[string]DriverSpec {
 					"/Applications/Antigravity.app/Contents/Resources/bin/language_server",
 				},
 				Args: []string{"agentapi", "send-message", "--as-user", "{{.SessionID}}", "{{.Prompt}}"},
-				Fallback: &ActionSpec{
+				Fallback: &actionSpec{
 					Mode: ModeExec,
 					Args: []string{"agentapi", "send-message", "{{.SessionID}}", "{{.Prompt}}"},
 				},
@@ -227,16 +226,16 @@ func builtinSpecs() map[string]DriverSpec {
 			DefaultBaseURL: "http://127.0.0.1:23817",
 			PortRange:      10,
 			HealthPath:     "/api/models",
-			AutoStart: &AutoStartSpec{
+			AutoStart: &autoStartSpec{
 				BinCandidates:   []string{"codingcode"},
 				ReadyTimeoutSec: 15,
 			},
-			PreflightGet: &PreflightSpec{
+			PreflightGet: &preflightSpec{
 				URL:         "{{.BaseURL}}/api/models",
 				ExtractVars: map[string]string{"Model": "activeId"},
 			},
-			Spawn: &ActionSpec{
-				Preflight: []PreflightSpec{
+			Spawn: &actionSpec{
+				Preflight: []preflightSpec{
 					{
 						Method:       "POST",
 						URL:          "{{.BaseURL}}/api/sessions",
@@ -252,7 +251,7 @@ func builtinSpecs() map[string]DriverSpec {
 				DrainSSE:     true,
 				ExtractRegex: `"sessionId"\s*:\s*"([^"]+)"`,
 			},
-			Wake: &ActionSpec{
+			Wake: &actionSpec{
 				Method:       "POST",
 				URL:          "{{.BaseURL}}/api/sessions/{{.SessionID}}/messages",
 				Headers:      map[string]string{"Content-Type": "application/json"},
@@ -268,7 +267,7 @@ func builtinSpecs() map[string]DriverSpec {
 	}
 }
 
-func loadSpecs(driversPath string) (map[string]DriverSpec, error) {
+func loadSpecs(driversPath string) (map[string]driverSpec, error) {
 	merged := builtinSpecs()
 	if driversPath == "" {
 		return merged, nil
@@ -286,7 +285,7 @@ func loadSpecs(driversPath string) (map[string]DriverSpec, error) {
 	}
 	for rawKey, ov := range df.Drivers {
 		key := strings.ToLower(strings.TrimSpace(rawKey))
-		var spec DriverSpec
+		var spec driverSpec
 		if base, exists := merged[key]; exists {
 			spec = mergeSpec(base, ov)
 		} else {
@@ -303,7 +302,7 @@ func loadSpecs(driversPath string) (map[string]DriverSpec, error) {
 	return merged, nil
 }
 
-func validateDriverSpec(key string, sp DriverSpec) error {
+func validateDriverSpec(key string, sp driverSpec) error {
 	if err := validateDriverMode(sp.Mode); err != nil {
 		return fmt.Errorf("driver %q: %w", key, err)
 	}
@@ -325,7 +324,7 @@ func validateDriverSpec(key string, sp DriverSpec) error {
 	return nil
 }
 
-func mergeSpec(base, ov DriverSpec) DriverSpec {
+func mergeSpec(base, ov driverSpec) driverSpec {
 	if ov.Name != "" {
 		base.Name = ov.Name
 	}
@@ -374,7 +373,7 @@ func mergeSpec(base, ov DriverSpec) DriverSpec {
 	return base
 }
 
-func sortedNames(m map[string]DriverSpec) []string {
+func sortedNames(m map[string]driverSpec) []string {
 	keys := slices.Collect(maps.Keys(m))
 	slices.Sort(keys)
 	return keys

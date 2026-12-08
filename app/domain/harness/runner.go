@@ -30,8 +30,8 @@ import (
 	"github.com/phantom5099/AgentAgora/app/platform/proc"
 )
 
-// TemplateData holds variables rendered inside driver URL, Args, and Body templates.
-type TemplateData struct {
+// templateData holds variables rendered inside driver URL, Args, and Body templates.
+type templateData struct {
 	Room       string
 	Handle     string
 	CWD        string
@@ -47,8 +47,8 @@ type TemplateData struct {
 	VarsJSON   map[string]string
 }
 
-// SpawnParams configures a driver spawn invocation.
-type SpawnParams struct {
+// spawnParams configures a driver spawn invocation.
+type spawnParams struct {
 	Driver  string
 	Room    string
 	Handle  string
@@ -58,8 +58,8 @@ type SpawnParams struct {
 	Task    string
 }
 
-// SpawnOutcome reports initial spawn disposition while any headless/SSE turn continues in background.
-type SpawnOutcome struct {
+// spawnOutcome reports initial spawn disposition while any headless/SSE turn continues in background.
+type spawnOutcome struct {
 	Status            string
 	ExternalSessionID string
 	ResolvedBaseURL   string
@@ -67,38 +67,38 @@ type SpawnOutcome struct {
 	Note              string
 }
 
-// PreparedSpawn is a sealed sum type representing validated Phase A artifacts
+// preparedSpawn is a sealed sum type representing validated Phase A artifacts
 // (either manual invite outcome or an executable/HTTP spawn plan).
-type PreparedSpawn interface {
-	DriverSpec() DriverSpec
-	ResolvedURL() string
-	PreAssignedID() string
+type preparedSpawn interface {
+	specDef() driverSpec
+	baseURL() string
+	assignedSessionID() string
 	isPreparedSpawn()
 }
 
 type manualPreparedSpawn struct {
-	spec    DriverSpec
-	outcome SpawnOutcome
+	spec    driverSpec
+	outcome spawnOutcome
 }
 
-func (m manualPreparedSpawn) DriverSpec() DriverSpec { return m.spec }
-func (manualPreparedSpawn) ResolvedURL() string      { return "" }
-func (manualPreparedSpawn) PreAssignedID() string    { return "" }
-func (manualPreparedSpawn) isPreparedSpawn()         {}
+func (m manualPreparedSpawn) specDef() driverSpec     { return m.spec }
+func (manualPreparedSpawn) baseURL() string           { return "" }
+func (manualPreparedSpawn) assignedSessionID() string { return "" }
+func (manualPreparedSpawn) isPreparedSpawn()          {}
 
 type activePreparedSpawn struct {
-	spec          DriverSpec
+	spec          driverSpec
 	actionMode    DriverMode
 	resolvedBin   string
 	resolvedURL   string
 	preAssignedID string
-	td            TemplateData
+	td            templateData
 }
 
-func (a activePreparedSpawn) DriverSpec() DriverSpec { return a.spec }
-func (a activePreparedSpawn) ResolvedURL() string    { return a.resolvedURL }
-func (a activePreparedSpawn) PreAssignedID() string  { return a.preAssignedID }
-func (activePreparedSpawn) isPreparedSpawn()         {}
+func (a activePreparedSpawn) specDef() driverSpec       { return a.spec }
+func (a activePreparedSpawn) baseURL() string           { return a.resolvedURL }
+func (a activePreparedSpawn) assignedSessionID() string { return a.preAssignedID }
+func (activePreparedSpawn) isPreparedSpawn()            {}
 
 // DriverStatus summarizes live availability of a configured harness driver.
 type DriverStatus struct {
@@ -113,8 +113,8 @@ type DriverStatus struct {
 	Note           string     `json:"note,omitempty"`
 }
 
-// AllowedAmbientPrefixes restricts synced environment variables to harness discovery metadata.
-var AllowedAmbientPrefixes = []string{
+// allowedAmbientPrefixes restricts synced environment variables to harness discovery metadata.
+var allowedAmbientPrefixes = []string{
 	"ANTIGRAVITY_",
 	"CODINGCODE_",
 }
@@ -131,7 +131,7 @@ func captureAllowedEnv(environ []string) map[string]string {
 		if !ok || strings.TrimSpace(v) == "" {
 			continue
 		}
-		for _, pfx := range AllowedAmbientPrefixes {
+		for _, pfx := range allowedAmbientPrefixes {
 			if strings.HasPrefix(k, pfx) {
 				out[k] = v
 				break
@@ -143,53 +143,51 @@ func captureAllowedEnv(environ []string) map[string]string {
 
 const (
 	maxDriverBodyBytes      = 4 << 20
-	DefaultSpawnTurnTimeout = 15 * time.Minute
+	defaultSpawnTurnTimeout = 15 * time.Minute
 )
 
-// Registry manages loaded DriverSpecs, persisted ambient host environment, HTTP auto-start, and execution.
-type Registry struct {
+// registry manages loaded driverSpecs, persisted ambient host environment, HTTP auto-start, and execution.
+type registry struct {
 	dataDir      string
 	driversPath  string
 	mu           sync.RWMutex
-	ambientEnv   map[string]RedactedSecret
+	ambientEnv   map[string]redactedSecret
 	persistMu    sync.Mutex
 	autoStartSem chan struct{}
 	httpClient   *http.Client
 	sseClient    *http.Client
 	wg           sync.WaitGroup
 
-	SpawnTurnTimeout time.Duration
+	spawnTurnTimeout time.Duration
 }
 
-// NewRegistry creates a concrete driver registry rooted at dataDir.
-func NewRegistry(dataDir string) *Registry {
+// newRegistry creates a concrete driver registry rooted at dataDir.
+func newRegistry(dataDir string) *registry {
 	var dp string
 	if dataDir != "" {
 		dp = paths.DriversFile(dataDir)
 	}
 	rawEnv := paths.ReadAmbientEnv(dataDir)
-	sealedEnv := make(map[string]RedactedSecret, len(rawEnv))
+	sealedEnv := make(map[string]redactedSecret, len(rawEnv))
 	for k, v := range rawEnv {
-		sealedEnv[k] = NewRedactedSecret(v)
+		sealedEnv[k] = newRedactedSecret(v)
 	}
-	return &Registry{
+	return &registry{
 		dataDir:          dataDir,
 		driversPath:      dp,
 		ambientEnv:       sealedEnv,
 		autoStartSem:     make(chan struct{}, 1),
 		httpClient:       &http.Client{Timeout: 8 * time.Second},
 		sseClient:        &http.Client{Timeout: 0},
-		SpawnTurnTimeout: DefaultSpawnTurnTimeout,
+		spawnTurnTimeout: defaultSpawnTurnTimeout,
 	}
 }
 
-// Wait blocks until all background spawn goroutines started by this registry have exited.
-func (r *Registry) Wait() {
+func (r *registry) wait() {
 	r.wg.Wait()
 }
 
-// UpdateAmbientEnv merges and persists whitelisted harness environment variables.
-func (r *Registry) UpdateAmbientEnv(vars map[string]string) error {
+func (r *registry) updateAmbientEnv(vars map[string]string) error {
 	if len(vars) == 0 {
 		return nil
 	}
@@ -199,10 +197,10 @@ func (r *Registry) UpdateAmbientEnv(vars map[string]string) error {
 		if strings.TrimSpace(v) == "" {
 			continue
 		}
-		for _, pfx := range AllowedAmbientPrefixes {
+		for _, pfx := range allowedAmbientPrefixes {
 			if strings.HasPrefix(k, pfx) {
 				if r.ambientEnv[k].Reveal() != v {
-					r.ambientEnv[k] = NewRedactedSecret(v)
+					r.ambientEnv[k] = newRedactedSecret(v)
 					changed = true
 				}
 				break
@@ -226,7 +224,7 @@ func (r *Registry) UpdateAmbientEnv(vars map[string]string) error {
 	return nil
 }
 
-func (r *Registry) mergedEnv() map[string]string {
+func (r *registry) mergedEnv() map[string]string {
 	out := make(map[string]string)
 	for _, kv := range os.Environ() {
 		if k, v, ok := strings.Cut(kv, "="); ok {
@@ -312,11 +310,11 @@ func checkEndpointTCP(ctx context.Context, addr string) bool {
 	return true
 }
 
-// GetSpec resolves a driver by primary name or alias, returning an inline driver summary on mismatch.
-func (r *Registry) GetSpec(name string) (DriverSpec, error) {
+// getSpec resolves a driver by primary name or alias, returning an inline driver summary on mismatch.
+func (r *registry) getSpec(name string) (driverSpec, error) {
 	specs, err := loadSpecs(r.driversPath)
 	if err != nil {
-		return DriverSpec{}, err
+		return driverSpec{}, err
 	}
 	key := strings.ToLower(strings.TrimSpace(name))
 	if sp, ok := specs[key]; ok {
@@ -346,7 +344,7 @@ func (r *Registry) GetSpec(name string) (DriverSpec, error) {
 			parts = append(parts, n)
 		}
 	}
-	return DriverSpec{}, fmt.Errorf("%w: unknown driver %q; available drivers: %s", ErrInvalidArgument, name, strings.Join(parts, ", "))
+	return driverSpec{}, fmt.Errorf("%w: unknown driver %q; available drivers: %s", ErrInvalidArgument, name, strings.Join(parts, ", "))
 }
 
 type portFileInfo struct {
@@ -354,7 +352,7 @@ type portFileInfo struct {
 	Port int    `json:"port"`
 }
 
-func (r *Registry) resolveBaseURL(ctx context.Context, spec DriverSpec, explicit string, env map[string]string) (string, error) {
+func (r *registry) resolveBaseURL(ctx context.Context, spec driverSpec, explicit string, env map[string]string) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
@@ -458,7 +456,7 @@ func (r *Registry) resolveBaseURL(ctx context.Context, spec DriverSpec, explicit
 }
 
 // resolveOrAutoStartBaseURL discovers a running HTTP runtime or auto-starts it on the host when configured.
-func (r *Registry) resolveOrAutoStartBaseURL(ctx context.Context, spec DriverSpec, explicit string, env map[string]string) (string, error) {
+func (r *registry) resolveOrAutoStartBaseURL(ctx context.Context, spec driverSpec, explicit string, env map[string]string) (string, error) {
 	base, err := r.resolveBaseURL(ctx, spec, explicit, env)
 	if err == nil && base != "" {
 		return base, nil
@@ -535,8 +533,8 @@ func (r *Registry) resolveOrAutoStartBaseURL(ctx context.Context, spec DriverSpe
 	return "", fmt.Errorf("%w: timed out after %ds waiting for auto-started %s service to become ready", ErrDriverUnavailable, timeoutSec, spec.Name)
 }
 
-// ProbeAll evaluates live availability of all built-in and user-configured drivers.
-func (r *Registry) ProbeAll(ctx context.Context) ([]DriverStatus, error) {
+// probeAll evaluates live availability of all built-in and user-configured drivers.
+func (r *registry) probeAll(ctx context.Context) ([]DriverStatus, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -675,9 +673,9 @@ func buildManualInvite(room, handle, cwd string) string {
 	)
 }
 
-// PrepareSpawn validates driver specs, binaries, ambient endpoints, and HTTP preflights before any DB writes.
-func (r *Registry) PrepareSpawn(ctx context.Context, p SpawnParams) (PreparedSpawn, error) {
-	spec, err := r.GetSpec(p.Driver)
+// prepareSpawn validates driver specs, binaries, ambient endpoints, and HTTP preflights before any DB writes.
+func (r *registry) prepareSpawn(ctx context.Context, p spawnParams) (preparedSpawn, error) {
+	spec, err := r.getSpec(p.Driver)
 	if err != nil {
 		return nil, err
 	}
@@ -691,7 +689,7 @@ func (r *Registry) PrepareSpawn(ctx context.Context, p SpawnParams) (PreparedSpa
 	if spec.Mode == ModeManual || spec.Spawn == nil {
 		return manualPreparedSpawn{
 			spec: spec,
-			outcome: SpawnOutcome{
+			outcome: spawnOutcome{
 				Status:       "manual_invite_required",
 				InvitePrompt: buildManualInvite(p.Room, p.Handle, cwd),
 				Note:         fmt.Sprintf("driver %q does not support programmatic spawn; paste invite_prompt into the target harness", spec.Name),
@@ -797,19 +795,19 @@ func (r *Registry) PrepareSpawn(ctx context.Context, p SpawnParams) (PreparedSpa
 	}, nil
 }
 
-// StartPreparedSpawn launches a validated spawn action and waits briefly for session ID or instant error.
-func (r *Registry) StartPreparedSpawn(reqCtx context.Context, backgroundCtx context.Context, prep PreparedSpawn, onSessionID func(context.Context, string)) (SpawnOutcome, error) {
+// startPreparedSpawn launches a validated spawn action and waits briefly for session ID or instant error.
+func (r *registry) startPreparedSpawn(reqCtx context.Context, backgroundCtx context.Context, prep preparedSpawn, onSessionID func(context.Context, string)) (spawnOutcome, error) {
 	switch p := prep.(type) {
 	case manualPreparedSpawn:
 		return p.outcome, nil
 	case activePreparedSpawn:
 		return r.startActiveSpawn(reqCtx, backgroundCtx, p, onSessionID)
 	default:
-		return SpawnOutcome{}, fmt.Errorf("%w: unsupported prepared spawn %T", ErrDriverConfig, prep)
+		return spawnOutcome{}, fmt.Errorf("%w: unsupported prepared spawn %T", ErrDriverConfig, prep)
 	}
 }
 
-func (r *Registry) startActiveSpawn(reqCtx context.Context, backgroundCtx context.Context, prep activePreparedSpawn, onSessionID func(context.Context, string)) (SpawnOutcome, error) {
+func (r *registry) startActiveSpawn(reqCtx context.Context, backgroundCtx context.Context, prep activePreparedSpawn, onSessionID func(context.Context, string)) (spawnOutcome, error) {
 	sidCh := make(chan string, 1)
 	errCh := make(chan error, 1)
 	var reported sync.Once
@@ -829,9 +827,9 @@ func (r *Registry) startActiveSpawn(reqCtx context.Context, backgroundCtx contex
 		})
 	}
 
-	turnTimeout := r.SpawnTurnTimeout
+	turnTimeout := r.spawnTurnTimeout
 	if turnTimeout <= 0 {
-		turnTimeout = DefaultSpawnTurnTimeout
+		turnTimeout = defaultSpawnTurnTimeout
 	}
 
 	spawnCtx, cancelSpawn := context.WithCancel(backgroundCtx)
@@ -883,11 +881,11 @@ func (r *Registry) startActiveSpawn(reqCtx context.Context, backgroundCtx contex
 
 	case ModeManual:
 		cancelSpawn()
-		return SpawnOutcome{}, fmt.Errorf("%w: unsupported driver action mode %q", ErrDriverConfig, prep.actionMode)
+		return spawnOutcome{}, fmt.Errorf("%w: unsupported driver action mode %q", ErrDriverConfig, prep.actionMode)
 
 	default:
 		cancelSpawn()
-		return SpawnOutcome{}, fmt.Errorf("%w: unsupported driver action mode %q", ErrDriverConfig, prep.actionMode)
+		return spawnOutcome{}, fmt.Errorf("%w: unsupported driver action mode %q", ErrDriverConfig, prep.actionMode)
 	}
 
 	if prep.preAssignedID != "" {
@@ -896,12 +894,12 @@ func (r *Registry) startActiveSpawn(reqCtx context.Context, backgroundCtx contex
 		select {
 		case err := <-errCh:
 			cancelSpawn()
-			return SpawnOutcome{}, err
+			return spawnOutcome{}, err
 		case <-reqCtx.Done():
 			cancelSpawn()
-			return SpawnOutcome{}, reqCtx.Err()
+			return spawnOutcome{}, reqCtx.Err()
 		case <-preTimer.C:
-			return SpawnOutcome{
+			return spawnOutcome{
 				Status:            "spawned",
 				ExternalSessionID: prep.preAssignedID,
 				ResolvedBaseURL:   prep.resolvedURL,
@@ -913,29 +911,29 @@ func (r *Registry) startActiveSpawn(reqCtx context.Context, backgroundCtx contex
 	defer waitTimer.Stop()
 	select {
 	case sid := <-sidCh:
-		return SpawnOutcome{
+		return spawnOutcome{
 			Status:            "spawned",
 			ExternalSessionID: sid,
 			ResolvedBaseURL:   prep.resolvedURL,
 		}, nil
 	case err := <-errCh:
 		cancelSpawn()
-		return SpawnOutcome{}, err
+		return spawnOutcome{}, err
 	case <-waitTimer.C:
-		return SpawnOutcome{
+		return spawnOutcome{
 			Status:          "spawning",
 			ResolvedBaseURL: prep.resolvedURL,
 			Note:            "process started in background; external_session_id will bind automatically when emitted",
 		}, nil
 	case <-reqCtx.Done():
 		cancelSpawn()
-		return SpawnOutcome{}, reqCtx.Err()
+		return spawnOutcome{}, reqCtx.Err()
 	}
 }
 
-// Wake executes a synchronous L3 wake turn (invoked by the single-flight Waker).
-func (r *Registry) Wake(ctx context.Context, p WakeParams) error {
-	spec, err := r.GetSpec(p.Driver)
+// wake executes a synchronous L3 wake turn (invoked by the single-flight waker).
+func (r *registry) wake(ctx context.Context, p wakeParams) error {
+	spec, err := r.getSpec(p.Driver)
 	if err != nil {
 		return err
 	}
@@ -1033,7 +1031,7 @@ func (r *Registry) Wake(ctx context.Context, p WakeParams) error {
 	}
 }
 
-func (r *Registry) runPreflight(ctx context.Context, pf PreflightSpec, td *TemplateData) error {
+func (r *registry) runPreflight(ctx context.Context, pf preflightSpec, td *templateData) error {
 	method := strings.ToUpper(strings.TrimSpace(pf.Method))
 	if method == "" {
 		method = http.MethodGet
@@ -1087,7 +1085,7 @@ func (r *Registry) runPreflight(ctx context.Context, pf PreflightSpec, td *Templ
 	return nil
 }
 
-func (r *Registry) runExecAction(ctx context.Context, bin string, act ActionSpec, td TemplateData, onSID func(string)) error {
+func (r *registry) runExecAction(ctx context.Context, bin string, act actionSpec, td templateData, onSID func(string)) error {
 	var re *regexp.Regexp
 	if act.ExtractRegex != "" {
 		var rerr error
@@ -1188,7 +1186,7 @@ func (r *Registry) runExecAction(ctx context.Context, bin string, act ActionSpec
 	return nil
 }
 
-func (r *Registry) runHTTPAction(ctx context.Context, act ActionSpec, td TemplateData, onSID func(string)) error {
+func (r *registry) runHTTPAction(ctx context.Context, act actionSpec, td templateData, onSID func(string)) error {
 	var re *regexp.Regexp
 	if act.ExtractRegex != "" {
 		var rerr error
@@ -1297,7 +1295,7 @@ func (r *Registry) runHTTPAction(ctx context.Context, act ActionSpec, td Templat
 	return nil
 }
 
-func makeTemplateData(room, handle, cwd, sessionID, uuid, prompt, baseURL string, env, vars map[string]string) TemplateData {
+func makeTemplateData(room, handle, cwd, sessionID, uuid, prompt, baseURL string, env, vars map[string]string) templateData {
 	envJSON := make(map[string]string, len(env))
 	for k, v := range env {
 		envJSON[k] = mustJSONString(v)
@@ -1308,7 +1306,7 @@ func makeTemplateData(room, handle, cwd, sessionID, uuid, prompt, baseURL string
 		varsCopy[k] = v
 		varsJSON[k] = mustJSONString(v)
 	}
-	return TemplateData{
+	return templateData{
 		Room:       room,
 		Handle:     handle,
 		CWD:        cwd,
@@ -1333,7 +1331,7 @@ func mustJSONString(s string) string {
 	return string(b)
 }
 
-func renderString(tmplStr string, td TemplateData) (string, error) {
+func renderString(tmplStr string, td templateData) (string, error) {
 	t, err := template.New("drv").Option("missingkey=zero").Parse(tmplStr)
 	if err != nil {
 		return "", fmt.Errorf("%w: parse template: %w", ErrDriverConfig, err)
@@ -1345,14 +1343,14 @@ func renderString(tmplStr string, td TemplateData) (string, error) {
 	return buf.String(), nil
 }
 
-func actionRegex(act *ActionSpec) string {
+func actionRegex(act *actionSpec) string {
 	if act == nil {
 		return ""
 	}
 	return act.ExtractRegex
 }
 
-func fallbackRegex(act *ActionSpec) string {
+func fallbackRegex(act *actionSpec) string {
 	if act == nil || act.Fallback == nil {
 		return ""
 	}

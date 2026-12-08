@@ -101,20 +101,20 @@ func (b *roomHarnessBridge) BindMemberDriver(ctx context.Context, roomName, hand
 }
 
 func (b *roomHarnessBridge) InspectWakeTarget(ctx context.Context, roomName, handle string) (harness.TargetCheckSnapshot, error) {
-	rm, mem, err := b.rooms.GetRoomAndMember(ctx, roomName, handle)
+	snap, err := b.rooms.InspectWakeMember(ctx, roomName, handle)
 	if err != nil {
 		return harness.TargetCheckSnapshot{}, err
 	}
 	return harness.TargetCheckSnapshot{
-		Waiting:           b.rooms.IsWaitingRaw(roomName, handle),
-		LoopGuardPaused:   rm.IsLoopGuardPaused(),
-		Closed:            rm.Closed,
-		Driver:            mem.Driver,
-		ExternalSessionID: mem.ExternalSessionID,
-		WakePolicy:        mem.WakePolicy,
-		CWD:               mem.CWD,
-		DriverMeta:        mem.DriverMeta,
-		ReadSeq:           mem.ReadSeq,
+		Waiting:           snap.Waiting,
+		LoopGuardPaused:   snap.Room.IsLoopGuardPaused(),
+		Closed:            snap.Room.Closed,
+		Driver:            snap.Member.Driver,
+		ExternalSessionID: snap.Member.ExternalSessionID,
+		WakePolicy:        snap.Member.WakePolicy,
+		CWD:               snap.Member.CWD,
+		DriverMeta:        snap.Member.DriverMeta,
+		ReadSeq:           snap.Member.ReadSeq,
 	}, nil
 }
 
@@ -164,7 +164,7 @@ func runServe(ctx context.Context, args []string) error {
 
 	roomSvc := room.NewService(st)
 	bridge := &roomHarnessBridge{rooms: roomSvc}
-	harnessSvc := harness.NewService(ctx, harness.NewRegistry(dataDir), bridge)
+	harnessSvc := harness.NewService(ctx, dataDir, bridge)
 	defer harnessSvc.Close()
 	harnessSvc.SetOnWakeChange(func(rn string) {
 		roomSvc.NotifySync(rn, "waker")

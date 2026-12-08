@@ -63,7 +63,7 @@ func TestMCPAnnotationsSharedConnectionGuardAndClose(t *testing.T) {
 
 	roomSvc := room.NewService(st)
 	bridge := &testBridge{rooms: roomSvc}
-	harnessSvc := harness.NewService(t.Context(), harness.NewRegistry(t.TempDir()), bridge)
+	harnessSvc := harness.NewService(t.Context(), t.TempDir(), bridge)
 	defer harnessSvc.Close()
 	bridge.harnesses = harnessSvc
 	roomSvc.SetWakeDispatcher(bridge)

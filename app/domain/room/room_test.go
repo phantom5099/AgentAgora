@@ -629,3 +629,70 @@ func TestStrictWakePolicyAndMissingBlackboardKey(t *testing.T) {
 		t.Fatalf("expected ErrInvalidArgument for invalid CallerHandle, got %v", err)
 	}
 }
+
+func TestCloseInactiveAndInspectWakeMember(t *testing.T) {
+	svc := newTestService(t)
+	ctx := t.Context()
+
+	// Room "active": alice stays online.
+	if _, err := svc.Join(ctx, room.JoinRequest{Room: "active", Handle: "alice", SessionID: "s1"}); err != nil {
+		t.Fatalf("Join active: %v", err)
+	}
+	// Room "idle": bob joins and leaves -> 0 online members, still open.
+	if _, err := svc.Join(ctx, room.JoinRequest{Room: "idle", Handle: "bob", SessionID: "s2"}); err != nil {
+		t.Fatalf("Join idle: %v", err)
+	}
+	if _, err := svc.Leave(ctx, room.LeaveRequest{Room: "idle", Handle: "bob"}); err != nil {
+		t.Fatalf("Leave idle: %v", err)
+	}
+	// Room "already-closed": closed beforehand -> must not be re-reported by CloseInactive.
+	if _, err := svc.Join(ctx, room.JoinRequest{Room: "already-closed", Handle: "carol", SessionID: "s3"}); err != nil {
+		t.Fatalf("Join already-closed: %v", err)
+	}
+	if _, err := svc.Close(ctx, room.CloseRequest{Room: "already-closed"}); err != nil {
+		t.Fatalf("Close already-closed: %v", err)
+	}
+
+	// InspectWakeMember returns consistent room + member + waiter snapshot in both idle and active-wait states.
+	snap, err := svc.InspectWakeMember(ctx, "active", "alice")
+	if err != nil || snap.Room.Name != "active" || snap.Member.Handle != "alice" || snap.Waiting || snap.Room.Closed {
+		t.Fatalf("unexpected InspectWakeMember snapshot (not waiting): err=%v snap=%+v", err, snap)
+	}
+	waitCtx, cancelWait := context.WithCancel(ctx)
+	waitDone := make(chan struct{})
+	go func() {
+		defer close(waitDone)
+		_, _ = svc.Wait(waitCtx, room.WaitRequest{Room: "active", Handle: "alice", TimeoutSec: 5})
+	}()
+	deadline := time.Now().Add(1 * time.Second)
+	sawWaiting := false
+	for time.Now().Before(deadline) {
+		ws, werr := svc.InspectWakeMember(ctx, "active", "alice")
+		if werr == nil && ws.Waiting {
+			sawWaiting = true
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	cancelWait()
+	<-waitDone
+	if !sawWaiting {
+		t.Fatalf("expected InspectWakeMember to report Waiting=true while Wait is blocked")
+	}
+
+	res, err := svc.CloseInactive(ctx, room.CloseInactiveRequest{})
+	if err != nil {
+		t.Fatalf("CloseInactive: %v", err)
+	}
+	if len(res.Closed) != 1 || res.Closed[0] != "idle" {
+		t.Fatalf("expected only [idle] closed, got %+v", res.Closed)
+	}
+	activeDet, err := svc.Detail(ctx, room.DetailRequest{Room: "active"})
+	if err != nil || activeDet.Room.Closed {
+		t.Fatalf("expected active room to remain open, err=%v closed=%v", err, activeDet.Room.Closed)
+	}
+	idleDet, err := svc.Detail(ctx, room.DetailRequest{Room: "idle"})
+	if err != nil || !idleDet.Room.Closed {
+		t.Fatalf("expected idle room to be closed, err=%v closed=%v", err, idleDet.Room.Closed)
+	}
+}

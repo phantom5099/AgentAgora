@@ -133,11 +133,15 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 	case <-s.shutdown:
 	}
 
+	// Disable Keep-Alive before canceling BaseContext so completing handlers (such as Wait/SSE)
+	// send Connection: close and exit c.serve instead of looping back into readRequest during Shutdown.
+	s.httpSrv.SetKeepAlivesEnabled(false)
 	cancelSrv()
 	shutCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 	if err := s.httpSrv.Shutdown(shutCtx); err != nil && !errors.Is(err, context.Canceled) {
 		log.Printf("daemon HTTP shutdown: %v", err)
+		_ = s.httpSrv.Close()
 	}
 	return nil
 }
@@ -170,6 +174,7 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("POST /api/v1/rooms/join", handlePost(s.rooms.Join))
 	mux.HandleFunc("POST /api/v1/rooms/leave", handlePost(s.rooms.Leave))
 	mux.HandleFunc("POST /api/v1/rooms/close", handlePost(s.rooms.Close))
+	mux.HandleFunc("POST /api/v1/rooms/close-inactive", handlePost(s.rooms.CloseInactive))
 	mux.HandleFunc("POST /api/v1/rooms/who", handlePost(s.rooms.Who))
 	mux.HandleFunc("POST /api/v1/rooms/detail", handlePost(s.rooms.Detail))
 	mux.HandleFunc("POST /api/v1/rooms/post", handlePost(s.rooms.Post))
@@ -287,7 +292,11 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleShutdown(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Connection", "close")
 	writeJSON(w, http.StatusOK, map[string]any{"stopping": true})
+	if fl, ok := w.(http.Flusher); ok {
+		fl.Flush()
+	}
 	s.shutdownOnce.Do(func() {
 		close(s.shutdown)
 	})
