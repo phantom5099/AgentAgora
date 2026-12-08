@@ -1,3 +1,4 @@
+// 本文件实现房间共享黑板键值对（含乐观锁版本校验）的 SQLite 持久化操作。
 package sqlite
 
 import (
@@ -10,6 +11,7 @@ import (
 	"github.com/phantom5099/AgentAgora/app/domain/room"
 )
 
+// ListState 按键名字典序升序列出指定房间共享黑板的全部条目。
 func (s *Store) ListState(ctx context.Context, rn room.RoomName) ([]room.StateEntry, error) {
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT room, key, value, version, updated_by, updated_at
@@ -33,6 +35,7 @@ func (s *Store) ListState(ctx context.Context, rn room.RoomName) ([]room.StateEn
 	return out, rows.Err()
 }
 
+// GetState 读取指定房间共享黑板中的单个键条目，不存在时返回 room.ErrStateNotFound。
 func (s *Store) GetState(ctx context.Context, rn room.RoomName, key string) (room.StateEntry, error) {
 	var e room.StateEntry
 	var updatedAt string
@@ -50,6 +53,7 @@ func (s *Store) GetState(ctx context.Context, rn room.RoomName, key string) (roo
 	return e, nil
 }
 
+// SetState 在单事务内校验可选的乐观锁期望版本、写入或更新黑板条目并递增版本号，冲突时返回 room.ErrVersionConflict。
 func (s *Store) SetState(ctx context.Context, rn room.RoomName, key, value, updatedBy string, expectedVersion *int64) (room.StateEntry, error) {
 	roomStr := rn.String()
 	if _, err := s.EnsureRoom(ctx, rn, "", 0, false); err != nil {
@@ -109,6 +113,7 @@ func (s *Store) SetState(ctx context.Context, rn room.RoomName, key, value, upda
 	}, nil
 }
 
+// DeleteState 删除房间共享黑板中的指定键，并返回是否实际删除了既有记录。
 func (s *Store) DeleteState(ctx context.Context, rn room.RoomName, key string) (bool, error) {
 	res, err := s.db.ExecContext(ctx, `DELETE FROM room_state WHERE room = ? AND key = ?`, rn.String(), key)
 	if err != nil {

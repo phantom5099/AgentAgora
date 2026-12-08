@@ -1,4 +1,5 @@
-// Package proc provides cross-platform background and detached child process primitives.
+// Package proc 提供跨平台的无窗口后台命令与脱离父会话/作业对象的守护进程启动原语。
+// 独占设计秘密：脱离父 Job Object 失败自动回退、只读沙盒日志降级以及各平台底层进程创建标志。
 package proc
 
 import (
@@ -7,8 +8,8 @@ import (
 	"os/exec"
 )
 
-// StartDetached spawns a long-lived background process detached from parent job/session teardown.
-// If logPath cannot be opened (e.g. inside a read-only sandbox), stdio degrades cleanly to null.
+// StartDetached 启动脱离父会话或作业对象生命周期的长驻后台进程，并返回其 PID。
+// 若 logPath 无法打开（例如处于只读沙盒环境），标准输出与错误流会优雅降级为空设备。
 func StartDetached(exe string, args []string, workDir string, env []string, logPath string) (int, error) {
 	startOnce := func(breakaway bool) (*exec.Cmd, error) {
 		var logFile *os.File
@@ -40,7 +41,7 @@ func StartDetached(exe string, args []string, workDir string, env []string, logP
 		return cmd, nil
 	}
 
-	// Try breaking away from parent Windows Job Object first; fall back if disallowed by parent job.
+	// 优先尝试脱离父 Windows Job Object；若受父作业策略限制失败，则回退为普通独立进程组启动。
 	cmd, err := startOnce(true)
 	if err != nil {
 		cmd, err = startOnce(false)

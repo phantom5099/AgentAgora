@@ -1,5 +1,10 @@
-// Package room implements the protocol-agnostic collaboration room domain:
-// memberships, monotonic message logs, L1/L2 wakeup waiters, and shared blackboard state.
+// Package room 实现协议无关的跨 Harness 协同房间核心领域模型：
+// 涵盖成员生命周期与在线态、单调递增消息日志、L1/L2 实时唤醒等待器与共享黑板状态。
+//
+// 独占设计秘密：
+//   - 成员租约与在线态（waiting/busy/active/offline）推导规则；
+//   - 闲置可归档房间的判定口径、软关闭与 Waiter 唤醒联动；
+//   - 共享黑板乐观锁版本校验、消息回执持久化与成员退出因果时间线。
 package room
 
 import (
@@ -11,31 +16,43 @@ import (
 )
 
 const (
+	// DefaultMaxHops 为房间 Loop Guard 默认允许的最大连续唤醒次数。
 	DefaultMaxHops = 20
-	DefaultLease   = 15 * time.Minute
+	// DefaultLease 为成员在线租约的默认有效期，超期未续约且无等待器则推导为离线。
+	DefaultLease = 15 * time.Minute
 )
 
 var (
-	ErrRoomNotFound    = errors.New("room not found")
-	ErrMemberNotFound  = errors.New("member not found")
-	ErrStateNotFound   = errors.New("state entry not found")
-	ErrHandleInUse     = errors.New("handle already active in room")
+	// ErrRoomNotFound 表示目标房间不存在（对外映射为 404）。
+	ErrRoomNotFound = errors.New("room not found")
+	// ErrMemberNotFound 表示目标成员尚未加入指定房间（对外映射为 404）。
+	ErrMemberNotFound = errors.New("member not found")
+	// ErrStateNotFound 表示房间共享黑板中不存在指定键（对外映射为 404）。
+	ErrStateNotFound = errors.New("state entry not found")
+	// ErrHandleInUse 表示目标成员句柄正被另一活跃会话占用（对外映射为 409）。
+	ErrHandleInUse = errors.New("handle already active in room")
+	// ErrVersionConflict 表示共享黑板乐观锁写入时版本号不匹配（对外映射为 409）。
 	ErrVersionConflict = errors.New("state version conflict")
-	ErrRoomPaused      = errors.New("room loop guard paused")
+	// ErrRoomPaused 表示房间已触发 Loop Guard 熔断并暂停唤醒（对外映射为 409）。
+	ErrRoomPaused = errors.New("room loop guard paused")
+	// ErrInvalidArgument 表示调用方传入的标识符、策略或动作参数不合法（对外映射为 400）。
 	ErrInvalidArgument = errors.New("invalid argument")
 )
 
 var (
-	slugRe    = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
+	// slugRe 校验规范化后的房间名与成员句柄（1~64 位小写字母/数字开头，可含 . _ -）。
+	slugRe = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
+	// mentionRe 从消息正文中提取合法的 @handle 提及，避免误匹配邮箱等词中 @。
 	mentionRe = regexp.MustCompile(`(?i)(?:^|[\s(\[{"',;:])@([a-z0-9][a-z0-9._-]{0,63})`)
 )
 
-// RoomName is a sealed, canonical room identifier constructed exclusively via ParseRoomName.
+// RoomName 是经过边界校验与规范化的真铅封房间标识符，仅能通过 ParseRoomName 构造。
 type RoomName struct {
+	// val 保存规范化后的小写房间名（不含前导 #），包外不可直接篡改。
 	val string
 }
 
-// ParseRoomName validates and canonicalizes a room identifier (e.g. "#Auth-Refactor" -> "auth-refactor").
+// ParseRoomName 校验并规范化房间名（如 "#Auth-Refactor" -> "auth-refactor"），非法时返回 ErrInvalidArgument。
 func ParseRoomName(raw string) (RoomName, error) {
 	s := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(raw), "#"))
 	if s == "" {
@@ -47,15 +64,19 @@ func ParseRoomName(raw string) (RoomName, error) {
 	return RoomName{val: s}, nil
 }
 
+// String 返回规范化后的房间名字符串。
 func (r RoomName) String() string { return r.val }
-func (r RoomName) IsZero() bool   { return r.val == "" }
 
-// Handle is a sealed, canonical member handle constructed exclusively via ParseHandle.
+// IsZero 报告该房间名是否为未初始化的零值。
+func (r RoomName) IsZero() bool { return r.val == "" }
+
+// Handle 是经过边界校验与规范化的真铅封成员句柄，仅能通过 ParseHandle 构造。
 type Handle struct {
+	// val 保存规范化后的小写成员句柄（不含前导 @），包外不可直接篡改。
 	val string
 }
 
-// ParseHandle validates and canonicalizes a member handle (e.g. "@Codex" -> "codex").
+// ParseHandle 校验并规范化成员句柄（如 "@Codex" -> "codex"），拒绝保留字 "all" 与非法字符。
 func ParseHandle(raw string) (Handle, error) {
 	s := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(raw), "@"))
 	if s == "" {
@@ -70,20 +91,26 @@ func ParseHandle(raw string) (Handle, error) {
 	return Handle{val: s}, nil
 }
 
+// String 返回规范化后的成员句柄字符串。
 func (h Handle) String() string { return h.val }
-func (h Handle) IsZero() bool   { return h.val == "" }
 
-// WakePolicy is a sealed L3 wakeup policy ("auto" or "manual") constructed via ParseWakePolicy.
+// IsZero 报告该成员句柄是否为未初始化的零值。
+func (h Handle) IsZero() bool { return h.val == "" }
+
+// WakePolicy 是真铅封的 L3 自动唤醒策略（仅允许 "auto" 或 "manual"），通过 ParseWakePolicy 构造。
 type WakePolicy struct {
+	// val 保存策略规范值（"auto" 或 "manual"），包外不可直接篡改。
 	val string
 }
 
 var (
+	// WakePolicyManual 表示仅响应在线 L1/L2 等待，不主动触发 L3 外部驱动唤醒。
 	WakePolicyManual = WakePolicy{val: "manual"}
-	WakePolicyAuto   = WakePolicy{val: "auto"}
+	// WakePolicyAuto 表示目标离线或未挂起等待器时，允许委派外部驱动自动唤醒。
+	WakePolicyAuto = WakePolicy{val: "auto"}
 )
 
-// ParseWakePolicy strictly parses "auto", "manual", or empty (falling back to fallback).
+// ParseWakePolicy 严格解析唤醒策略字符串；入参为空时回退至 fallback，非法值返回 ErrInvalidArgument。
 func ParseWakePolicy(raw string, fallback WakePolicy) (WakePolicy, error) {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "":
@@ -100,9 +127,10 @@ func ParseWakePolicy(raw string, fallback WakePolicy) (WakePolicy, error) {
 	}
 }
 
+// String 返回唤醒策略的字符串表示（"auto" 或 "manual"）。
 func (p WakePolicy) String() string { return p.val }
 
-// normalizePath canonicalizes path separators for cross-platform workspace matching.
+// normalizePath 统一路径分隔符为正斜杠并折叠重复斜杠，供跨平台工作区过滤比对。
 func normalizePath(raw string) string {
 	s := strings.ReplaceAll(strings.TrimSpace(raw), "\\", "/")
 	s = strings.TrimPrefix(s, "./")
@@ -112,7 +140,7 @@ func normalizePath(raw string) string {
 	return s
 }
 
-// ParseMentions extracts deduplicated @mentions from message text and explicit targets, excluding self-mentions in text.
+// ParseMentions 合并并去重显式提及列表与消息正文中的 @handle 提及；正文中自动忽略发送者自我提及。
 func ParseMentions(body string, explicit []string, senderHandle Handle) []string {
 	seen := make(map[string]struct{})
 	var out []string

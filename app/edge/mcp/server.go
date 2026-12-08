@@ -1,4 +1,5 @@
-// Package mcp exposes AgentAgora capabilities over stdio and Streamable HTTP MCP transports.
+// Package mcp 通过 stdio 与 Streamable HTTP 两种传输协议向异构 AI 宿主暴露 AgentAgora 工具。
+// 独占设计秘密：按 MCP 会话追踪默认房间与句柄集合、共享连接多句柄歧义拦截以及工具安全注解封装。
 package mcp
 
 import (
@@ -23,42 +24,55 @@ import (
 	"github.com/phantom5099/AgentAgora/app/platform/paths"
 )
 
-// RoomBackend defines the narrow room operations consumed by core MCP room tools.
+// RoomBackend 定义核心 MCP 房间工具消费的窄后端接口，兼容进程内服务与回环 HTTP 客户端双实现。
 type RoomBackend interface {
+	// List 按过滤条件查询本地协作房间列表。
 	List(ctx context.Context, req room.ListRequest) (room.ListResponse, error)
+	// Join 加入、创建或重开协作房间并返回黑板与近期消息快照。
 	Join(ctx context.Context, req room.JoinRequest) (room.JoinResponse, error)
+	// Leave 退出指定协作房间并将当前成员标记为离线。
 	Leave(ctx context.Context, req room.LeaveRequest) (room.LeaveResponse, error)
+	// Close 非破坏性地归档关闭协作房间并唤醒全部阻塞等待者。
 	Close(ctx context.Context, req room.CloseRequest) (room.CloseResponse, error)
+	// Who 查询指定房间内的在线或全量成员状态。
 	Who(ctx context.Context, req room.WhoRequest) (room.WhoResponse, error)
+	// Post 向房间发送消息、解析 @ 提及并触发对应成员唤醒与投递回执。
 	Post(ctx context.Context, req room.PostRequest) (room.PostResponse, error)
+	// Read 增量读取指定游标之后的房间消息并推进成员已读游标。
 	Read(ctx context.Context, req room.ReadRequest) (room.ReadResponse, error)
+	// Wait 零 Token 长轮询等待新消息、关房通知或超时返回。
 	Wait(ctx context.Context, req room.WaitRequest) (room.WaitResponse, error)
+	// State 读取、写入或删除房间共享黑板上的键值条目。
 	State(ctx context.Context, req room.StateRequest) (room.StateResponse, error)
+	// DisconnectSession 在 MCP 会话断开时将该会话关联的全部成员标记为离线。
 	DisconnectSession(ctx context.Context, sessionID string) error
 }
 
-// SummonBackend defines the optional harness summon capability registered modularly onto MCP.
+// SummonBackend 定义按需模块化注册至 MCP 服务端的跨宿主会话召入后端接口。
 type SummonBackend interface {
+	// Summon 经三阶段预检与回滚保障召入另一个宿主的新会话进入房间。
 	Summon(ctx context.Context, req harness.SummonRequest) (harness.SummonResponse, error)
 }
 
+// sessionMem 记录单个 MCP 会话的默认房间与已加入句柄集合，用于安全省略重复参数。
 type sessionMem struct {
-	defaultRoom      string
-	handlesByRoom    map[string]map[string]struct{}
-	lastSeenUnixNano atomic.Int64
+	defaultRoom      string                         // 最近一次入房的默认房间名（受 Instance.mu 保护）
+	handlesByRoom    map[string]map[string]struct{} // 按规范化房间名索引的已加入句柄集合（受 Instance.mu 保护）
+	lastSeenUnixNano atomic.Int64                   // 最近一次活跃访问的 Unix 纳秒时间戳，用于空闲淘汰
 }
 
-// Instance wraps an *sdkmcp.Server and tracks per-MCP-session room/handle defaults safely.
+// Instance 封装 *sdkmcp.Server，并线程安全地维护各 MCP 会话的房间与句柄默认态。
 type Instance struct {
-	Server            *sdkmcp.Server
-	rooms             RoomBackend
-	summons           SummonBackend
-	fallbackSessionID string
+	Server            *sdkmcp.Server // 底层官方 Go MCP SDK 服务端实例
+	rooms             RoomBackend    // 房间核心能力后端
+	summons           SummonBackend  // 可选跨宿主召入能力后端（为 nil 时不注册 room_summon）
+	fallbackSessionID string         // stdio 模式等无原生会话 ID 传输使用的进程级兜底会话标识
 
-	mu       sync.RWMutex
-	sessions map[string]*sessionMem
+	mu       sync.RWMutex           // 保护 sessions 映射及各 sessionMem 内默认房间与句柄集合
+	sessions map[string]*sessionMem // 按 MCP 会话 ID 索引的会话上下文缓存
 }
 
+// serverInstructions 为接入 MCP 客户端提供推荐协作流程说明（保持英文提示词与协议约定一致）。
 const serverInstructions = `AgentAgora is a local cross-harness collaboration room on 127.0.0.1 for isolated AI coding sessions.
 Recommended workflow:
 1. Call room_list first to see active rooms and workspaces before creating a new one.
@@ -69,7 +83,7 @@ Recommended workflow:
 6. Use room_summon to spawn a new session in another harness (e.g. codex, claude, codingcode, opencode, gemini/antigravity-app, or manual) and bind its external_session_id for L3 auto-wake.
 7. Call room_close when a task room is finished to archive it cleanly.`
 
-// New constructs a concrete MCP server instance and registers core room + optional summon tools.
+// New 创建具体的 MCP 服务端实例，注册核心房间工具并按需注册召入扩展工具。
 func New(rooms RoomBackend, summons SummonBackend) *Instance {
 	inst := &Instance{
 		rooms:             rooms,
@@ -91,12 +105,12 @@ func New(rooms RoomBackend, summons SummonBackend) *Instance {
 	return inst
 }
 
-// Close marks the stdio fallback MCP session offline on exit.
+// Close 在 stdio 进程退出时注销兜底 MCP 会话对应的在线成员状态。
 func (i *Instance) Close(ctx context.Context) error {
 	return i.rooms.DisconnectSession(ctx, i.fallbackSessionID)
 }
 
-// HTTPHandler returns a stateful Streamable HTTP MCP handler for mounting on the local daemon.
+// HTTPHandler 返回可挂载到本地守护进程的有状态 Streamable HTTP MCP 处理器。
 func (i *Instance) HTTPHandler() http.Handler {
 	return sdkmcp.NewStreamableHTTPHandler(func(_ *http.Request) *sdkmcp.Server {
 		return i.Server
@@ -105,7 +119,7 @@ func (i *Instance) HTTPHandler() http.Handler {
 	})
 }
 
-// RunStdio serves JSON-RPC MCP over stdio until EOF or context cancellation.
+// RunStdio 通过标准输入输出运行 JSON-RPC MCP 服务，直至收到 EOF 或上下文取消。
 func (i *Instance) RunStdio(ctx context.Context) error {
 	err := i.Server.Run(ctx, &sdkmcp.StdioTransport{})
 	if errors.Is(err, context.Canceled) || errors.Is(err, io.EOF) {
@@ -114,12 +128,14 @@ func (i *Instance) RunStdio(ctx context.Context) error {
 	return err
 }
 
+// newSessionID 生成带 sess_ 前缀的 96 位密码学随机会话标识符。
 func newSessionID() string {
 	var b [12]byte
 	_, _ = rand.Read(b[:])
 	return "sess_" + hex.EncodeToString(b[:])
 }
 
+// sessionIDFor 从工具调用请求提取 MCP 会话 ID，缺失时回退至实例兜底会话 ID。
 func (i *Instance) sessionIDFor(req *sdkmcp.CallToolRequest) string {
 	if req != nil && req.Session != nil {
 		if id := strings.TrimSpace(req.Session.ID()); id != "" {
@@ -129,6 +145,7 @@ func (i *Instance) sessionIDFor(req *sdkmcp.CallToolRequest) string {
 	return i.fallbackSessionID
 }
 
+// detectHarness 优先返回显式传入的宿主标识，否则从 MCP 初始化握手信息中自动识别客户端名称。
 func (i *Instance) detectHarness(req *sdkmcp.CallToolRequest, explicit string) string {
 	if s := strings.TrimSpace(explicit); s != "" {
 		return s
@@ -143,6 +160,7 @@ func (i *Instance) detectHarness(req *sdkmcp.CallToolRequest, explicit string) s
 	return ""
 }
 
+// rememberJoin 记录当前 MCP 会话最近加入的房间与句柄，并在会话表超阈值时淘汰过期条目并缩容重建 map。
 func (i *Instance) rememberJoin(sessID, roomName, handle string) {
 	nowNano := time.Now().UnixNano()
 	i.mu.Lock()
@@ -176,6 +194,7 @@ func (i *Instance) rememberJoin(sessID, roomName, handle string) {
 	sm.handlesByRoom[roomName][handle] = struct{}{}
 }
 
+// forgetJoin 在成员主动离房后清理对应句柄记忆，必要时切换默认房间或删除空会话条目。
 func (i *Instance) forgetJoin(sessID, roomName, handle string) {
 	i.mu.Lock()
 	defer i.mu.Unlock()
@@ -201,6 +220,7 @@ func (i *Instance) forgetJoin(sessID, roomName, handle string) {
 	}
 }
 
+// forgetRoom 在房间归档关闭后，从全部 MCP 会话缓存中移除该房间的默认引用与句柄记录。
 func (i *Instance) forgetRoom(roomName string) {
 	i.mu.Lock()
 	defer i.mu.Unlock()
@@ -219,7 +239,7 @@ func (i *Instance) forgetRoom(roomName string) {
 	}
 }
 
-// resolveRoomAndHandle resolves room/handle defaults while preventing cross-handle collisions on shared stdio connections.
+// resolveRoomAndHandle 解析并规范化房间名与句柄默认值，并在共享连接存在多个句柄时拦截歧义调用。
 func (i *Instance) resolveRoomAndHandle(sessID, roomIn, handleIn string, requireHandle bool) (string, string, error) {
 	i.mu.RLock()
 	sm := i.sessions[sessID]
@@ -276,8 +296,10 @@ func (i *Instance) resolveRoomAndHandle(sessID, roomIn, handleIn string, require
 	return normRoom.String(), handle, nil
 }
 
+// boolPtr 返回布尔值指针，用于填充 MCP ToolAnnotations 的可选布尔提示字段。
 func boolPtr(v bool) *bool { return &v }
 
+// readOnlyAnn 构造本地只读 MCP 工具注解（只读、非破坏、非开放外部世界）。
 func readOnlyAnn(title string) *sdkmcp.ToolAnnotations {
 	return &sdkmcp.ToolAnnotations{
 		Title:           title,
@@ -287,6 +309,7 @@ func readOnlyAnn(title string) *sdkmcp.ToolAnnotations {
 	}
 }
 
+// localWriteAnn 构造本地写入 MCP 工具注解（非只读、非破坏、非开放外部世界，并标明幂等性）。
 func localWriteAnn(title string, idempotent bool) *sdkmcp.ToolAnnotations {
 	return &sdkmcp.ToolAnnotations{
 		Title:           title,

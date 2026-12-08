@@ -1,4 +1,5 @@
-// Package paths manages ~/.agentagora filesystem locations and atomic JSON persistence.
+// Package paths 管理本地数据目录（~/.agentagora）的文件路径解析、守护元数据与原子 JSON 持久化。
+// 独占设计秘密：数据目录解析优先级、同目录随机临时文件原子替换（含 Windows 重试）以及文件权限约定。
 package paths
 
 import (
@@ -13,24 +14,29 @@ import (
 	"time"
 )
 
+// renameMu 串行化进程内原子替换操作，减少 Windows 下 MoveFileExW 的瞬时句柄竞争。
 var renameMu sync.Mutex
 
+// 守护进程默认监听地址、端口与当前程序版本常量。
 const (
+	// DefaultHost 是守护进程默认绑定的本地回环地址。
 	DefaultHost = "127.0.0.1"
+	// DefaultPort 是守护进程默认监听的 TCP 端口。
 	DefaultPort = 4318
-	Version     = "0.3.0"
+	// Version 是 AgentAgora 当前发布的语义化版本号。
+	Version = "0.3.0"
 )
 
-// DaemonInfo records connection metadata for a running local daemon instance.
+// DaemonInfo 记录本地运行中的守护进程连接与身份元数据（持久化于 daemon.json）。
 type DaemonInfo struct {
-	PID       int       `json:"pid"`
-	Host      string    `json:"host"`
-	Port      int       `json:"port"`
-	StartedAt time.Time `json:"started_at"`
-	Version   string    `json:"version"`
+	PID       int       `json:"pid"`        // 守护进程操作系统 PID
+	Host      string    `json:"host"`       // 实际绑定的监听主机地址
+	Port      int       `json:"port"`       // 实际绑定的监听 TCP 端口
+	StartedAt time.Time `json:"started_at"` // 守护进程启动时间戳
+	Version   string    `json:"version"`    // 守护进程运行版本号
 }
 
-// BaseURL returns the loopback HTTP base URL for the daemon.
+// BaseURL 返回守护进程的本地回环 HTTP 基础地址，缺省字段回落至默认主机与端口。
 func (d DaemonInfo) BaseURL() string {
 	host := d.Host
 	if host == "" {
@@ -43,7 +49,7 @@ func (d DaemonInfo) BaseURL() string {
 	return fmt.Sprintf("http://%s:%d", host, port)
 }
 
-// DataDir resolves the local AgentAgora state directory ($AGENTAGORA_HOME or ~/.agentagora).
+// DataDir 按环境变量 AGENTAGORA_HOME 优先、用户主目录 ~/.agentagora 兜底的规则解析本地数据目录。
 func DataDir() (string, error) {
 	if env := strings.TrimSpace(os.Getenv("AGENTAGORA_HOME")); env != "" {
 		return env, nil
@@ -55,7 +61,7 @@ func DataDir() (string, error) {
 	return filepath.Join(home, ".agentagora"), nil
 }
 
-// ResolveDataDir returns override when non-empty, otherwise falls back to DataDir.
+// ResolveDataDir 在 override 非空时返回覆盖目录，否则回退调用 DataDir。
 func ResolveDataDir(override string) (string, error) {
 	if trimmed := strings.TrimSpace(override); trimmed != "" {
 		return trimmed, nil
@@ -63,18 +69,27 @@ func ResolveDataDir(override string) (string, error) {
 	return DataDir()
 }
 
-// EnsureDir creates dir and its parents if needed.
+// EnsureDir 递归创建指定目录及其缺失的父级目录。
 func EnsureDir(dir string) error {
 	return os.MkdirAll(dir, 0o755)
 }
 
-func DBFile(dir string) string         { return filepath.Join(dir, "agora.db") }
-func DaemonFile(dir string) string     { return filepath.Join(dir, "daemon.json") }
-func DaemonLogFile(dir string) string  { return filepath.Join(dir, "daemon.log") }
-func DriversFile(dir string) string    { return filepath.Join(dir, "drivers.json") }
+// DBFile 返回数据目录下的 SQLite 数据库文件路径（agora.db）。
+func DBFile(dir string) string { return filepath.Join(dir, "agora.db") }
+
+// DaemonFile 返回数据目录下的守护进程元数据文件路径（daemon.json）。
+func DaemonFile(dir string) string { return filepath.Join(dir, "daemon.json") }
+
+// DaemonLogFile 返回数据目录下的后台守护日志文件路径（daemon.log）。
+func DaemonLogFile(dir string) string { return filepath.Join(dir, "daemon.log") }
+
+// DriversFile 返回数据目录下的用户自定义驱动声明文件路径（drivers.json）。
+func DriversFile(dir string) string { return filepath.Join(dir, "drivers.json") }
+
+// AmbientEnvFile 返回数据目录下的宿主环境变量缓存文件路径（ambient_env.json）。
 func AmbientEnvFile(dir string) string { return filepath.Join(dir, "ambient_env.json") }
 
-// WriteJSONAtomic writes v to targetPath via a unique temp file with explicit flush/close checks.
+// WriteJSONAtomic 将对象序列化为格式化 JSON，经同目录随机临时文件写入校验后原子替换目标文件。
 func WriteJSONAtomic(targetPath string, v any, perm os.FileMode) error {
 	dir := filepath.Dir(targetPath)
 	if err := EnsureDir(dir); err != nil {
@@ -117,7 +132,7 @@ func WriteJSONAtomic(targetPath string, v any, perm os.FileMode) error {
 	return nil
 }
 
-// renameRobust retries os.Rename on Windows when external processes or scanners transiently lock destination delete access.
+// renameRobust 在 Windows 面临外部进程或杀毒扫描短暂占用目标句柄时，带随机抖动退避重试 os.Rename。
 func renameRobust(src, dst string) error {
 	err := os.Rename(src, dst)
 	if err == nil || runtime.GOOS != "windows" {
@@ -133,7 +148,7 @@ func renameRobust(src, dst string) error {
 	return err
 }
 
-// ReadDaemonInfo loads daemon.json from dir.
+// ReadDaemonInfo 从指定数据目录读取并解析 daemon.json。
 func ReadDaemonInfo(dir string) (DaemonInfo, error) {
 	raw, err := os.ReadFile(DaemonFile(dir))
 	if err != nil {
@@ -146,12 +161,12 @@ func ReadDaemonInfo(dir string) (DaemonInfo, error) {
 	return info, nil
 }
 
-// WriteDaemonInfo persists daemon.json atomically.
+// WriteDaemonInfo 将守护进程连接信息原子持久化至 daemon.json。
 func WriteDaemonInfo(dir string, info DaemonInfo) error {
 	return WriteJSONAtomic(DaemonFile(dir), info, 0o644)
 }
 
-// RemoveDaemonInfo removes daemon.json only when owned by pid.
+// RemoveDaemonInfo 仅当 daemon.json 记录的 PID 与当前守护进程一致时将其删除，避免误删新实例元数据。
 func RemoveDaemonInfo(dir string, pid int) {
 	info, err := ReadDaemonInfo(dir)
 	if err == nil && info.PID == pid {
@@ -159,7 +174,7 @@ func RemoveDaemonInfo(dir string, pid int) {
 	}
 }
 
-// ReadAmbientEnv loads persisted harness discovery environment variables if present.
+// ReadAmbientEnv 读取持久化的宿主发现环境变量快照；文件缺失或解析失败时安全返回空映射。
 func ReadAmbientEnv(dir string) map[string]string {
 	if dir == "" {
 		return map[string]string{}
@@ -175,7 +190,7 @@ func ReadAmbientEnv(dir string) map[string]string {
 	return m
 }
 
-// WriteAmbientEnv persists harness discovery environment variables with owner-only permissions.
+// WriteAmbientEnv 以仅当前用户可读写权限（0600）原子落盘宿主发现环境变量快照。
 func WriteAmbientEnv(dir string, env map[string]string) error {
 	if dir == "" {
 		return nil

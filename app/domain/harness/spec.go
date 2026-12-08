@@ -1,5 +1,8 @@
-// Package harness manages declarative external agent drivers, 3-phase session summon,
-// ambient host environment synchronization, and single-flight coalesced L3 wakeups.
+// Package harness 管理声明式外部 Agent 驱动、三阶段会话召入（Summon）、
+// 宿主环境变量同步与单飞合并的 L3 自动唤醒。
+//
+// 独占设计秘密：声明式 drivers.json 与内置驱动合并及别名解析、白名单宿主环境变量前缀与脱敏落盘、
+// 三阶段 Summon 预检/按需自启/回滚编排、单飞合并 L3 Waker 的冷却与去重策略。
 package harness
 
 import (
@@ -11,15 +14,20 @@ import (
 	"strings"
 )
 
-// DriverMode enumerates the declarative execution modes supported by harness drivers.
+// DriverMode 枚举驱动声明支持的三类执行模式。
 type DriverMode string
 
+// 驱动及动作配置允许的执行模式常量。
 const (
-	ModeExec   DriverMode = "exec"
-	ModeHTTP   DriverMode = "http"
+	// ModeExec 通过拉起本地子进程执行召入或唤醒动作。
+	ModeExec DriverMode = "exec"
+	// ModeHTTP 通过向本地 HTTP/SSE 服务发请求执行召入或唤醒动作。
+	ModeHTTP DriverMode = "http"
+	// ModeManual 不具备程序化拉起能力，退化为生成可复制的手动邀请提示词。
 	ModeManual DriverMode = "manual"
 )
 
+// validateDriverMode 校验驱动声明的主模式是否合法。
 func validateDriverMode(m DriverMode) error {
 	switch m {
 	case ModeExec, ModeHTTP, ModeManual:
@@ -29,6 +37,7 @@ func validateDriverMode(m DriverMode) error {
 	}
 }
 
+// validateActionMode 校验单个动作覆盖模式是否合法（空字符串表示继承驱动主模式）。
 func validateActionMode(m DriverMode) error {
 	if m == "" {
 		return nil
@@ -36,89 +45,135 @@ func validateActionMode(m DriverMode) error {
 	return validateDriverMode(m)
 }
 
-// redactedSecret wraps sensitive credentials (such as CSRF tokens) so accidental
-// formatting or JSON marshaling always emits "[REDACTED]" instead of leaking secrets.
+// redactedSecret 封装敏感凭据（如 CSRF Token），确保意外格式化或 JSON 序列化时
+// 恒定输出 "[REDACTED]"，避免凭据明文泄漏到日志或诊断响应中。
 type redactedSecret struct {
+	// val 存放原始敏感字符串，仅在显式 I/O 边界通过 Reveal 读取。
 	val string
 }
 
+// newRedactedSecret 将明文凭据封装为强制脱敏的值对象。
 func newRedactedSecret(raw string) redactedSecret { return redactedSecret{val: raw} }
 
-// Reveal returns the underlying secret value only at explicit I/O boundaries.
+// Reveal 仅在显式外部 I/O 边界调用，返回底层明文凭据值。
 func (s redactedSecret) Reveal() string { return s.val }
 
-func (redactedSecret) String() string   { return "[REDACTED]" }
+// String 实现 fmt.Stringer，防止日志格式化意外泄漏明文凭据。
+func (redactedSecret) String() string { return "[REDACTED]" }
+
+// GoString 实现 fmt.GoStringer，防止 %#v 调试输出意外泄漏明文凭据。
 func (redactedSecret) GoString() string { return "[REDACTED]" }
 
+// MarshalJSON 实现 json.Marshaler，防止序列化结构体时外泄明文凭据。
 func (redactedSecret) MarshalJSON() ([]byte, error) {
 	return []byte(`"[REDACTED]"`), nil
 }
 
-// preflightSpec fetches dynamic defaults or pre-creates a session prior to spawn or wake.
+// preflightSpec 声明在正式召入或唤醒前执行的 HTTP 预检请求，
+// 用于拉取运行时动态默认值（如当前模型）或预先创建外部会话。
 type preflightSpec struct {
-	Method       string            `json:"method,omitempty"`
-	URL          string            `json:"url"`
-	Headers      map[string]string `json:"headers,omitempty"`
-	BodyTemplate string            `json:"body_template,omitempty"`
-	ExtractVars  map[string]string `json:"extract_vars,omitempty"`
+	// Method 为 HTTP 请求方法，留空时默认使用 GET。
+	Method string `json:"method,omitempty"`
+	// URL 为支持 Go 模板渲染的预检目标地址。
+	URL string `json:"url"`
+	// Headers 为需随预检请求附带的 HTTP 请求头模板映射。
+	Headers map[string]string `json:"headers,omitempty"`
+	// BodyTemplate 为可选的请求体模板，非空时渲染后发送。
+	BodyTemplate string `json:"body_template,omitempty"`
+	// ExtractVars 定义从响应 JSON 提取到模板 Vars 的变量名与点分路径映射。
+	ExtractVars map[string]string `json:"extract_vars,omitempty"`
 }
 
-// autoStartSpec declaratively configures host-side on-demand startup for local HTTP runtimes.
+// autoStartSpec 声明本地 HTTP 驱动服务未运行时在宿主机按需后台拉起的启动参数。
 type autoStartSpec struct {
-	BinCandidates   []string          `json:"bin_candidates,omitempty"`
-	Args            []string          `json:"args,omitempty"`
-	WorkDir         string            `json:"work_dir,omitempty"`
-	Env             map[string]string `json:"env,omitempty"`
-	ReadyTimeoutSec int               `json:"ready_timeout_sec,omitempty"`
+	// BinCandidates 为按优先级排列的可执行文件名或通配路径候选列表。
+	BinCandidates []string `json:"bin_candidates,omitempty"`
+	// Args 为传给后台服务进程的命令行参数列表（支持环境变量展开）。
+	Args []string `json:"args,omitempty"`
+	// WorkDir 为可选的后台进程工作目录（支持环境变量展开）。
+	WorkDir string `json:"work_dir,omitempty"`
+	// Env 为按需自启时追加或覆盖到子进程的额外环境变量映射。
+	Env map[string]string `json:"env,omitempty"`
+	// ReadyTimeoutSec 为等待服务健康检查就绪的超时秒数，非正值时默认 15 秒。
+	ReadyTimeoutSec int `json:"ready_timeout_sec,omitempty"`
 }
 
-// actionSpec declaratively describes how to spawn a new session or wake an existing session.
+// actionSpec 以声明式配置描述一次召入（spawn）或唤醒（wake）动作的具体执行方式。
 type actionSpec struct {
-	Mode          DriverMode      `json:"mode,omitempty"` // optional override of driverSpec.Mode
-	BinCandidates []string        `json:"bin_candidates,omitempty"`
-	Preflight     []preflightSpec `json:"preflight,omitempty"`
+	// Mode 为可选动作模式覆盖，留空时继承所属 driverSpec.Mode。
+	Mode DriverMode `json:"mode,omitempty"`
+	// BinCandidates 为该动作专用的可执行文件候选列表，非空时优先于驱动级配置。
+	BinCandidates []string `json:"bin_candidates,omitempty"`
+	// Preflight 为正式执行本动作前按顺序运行的 HTTP 预检步骤列表。
+	Preflight []preflightSpec `json:"preflight,omitempty"`
 
-	// Exec fields
-	Args        []string    `json:"args,omitempty"`
-	StdinPrompt bool        `json:"stdin_prompt,omitempty"`
-	Fallback    *actionSpec `json:"fallback,omitempty"`
+	// Args 为 exec 模式下传给子进程的命令行参数模板列表。
+	Args []string `json:"args,omitempty"`
+	// StdinPrompt 为 true 时将渲染后的提示词通过标准输入喂给子进程。
+	StdinPrompt bool `json:"stdin_prompt,omitempty"`
+	// Fallback 为主唤醒命令失败（且上下文未取消）时尝试的备用执行配置。
+	Fallback *actionSpec `json:"fallback,omitempty"`
 
-	// HTTP fields
-	Method       string            `json:"method,omitempty"`
-	URL          string            `json:"url,omitempty"`
-	Headers      map[string]string `json:"headers,omitempty"`
-	BodyTemplate string            `json:"body_template,omitempty"`
-	DrainSSE     bool              `json:"drain_sse,omitempty"`
+	// Method 为 http 模式下的请求方法，留空时默认使用 POST。
+	Method string `json:"method,omitempty"`
+	// URL 为 http 模式下支持模板渲染的目标请求地址。
+	URL string `json:"url,omitempty"`
+	// Headers 为 http 模式下支持模板渲染的请求头键值对。
+	Headers map[string]string `json:"headers,omitempty"`
+	// BodyTemplate 为 http 模式下的请求体模板。
+	BodyTemplate string `json:"body_template,omitempty"`
+	// DrainSSE 为 true 时在响应为 text/event-stream 时持续排空至流结束，避免服务端提前中止回合。
+	DrainSSE bool `json:"drain_sse,omitempty"`
 
-	// Session ID extraction (used by spawn)
+	// SessionIDSource 指定外部会话 ID 的特殊来源（如 "generated_uuid" 表示复用预生成 UUID）。
 	SessionIDSource string `json:"session_id_source,omitempty"`
-	ExtractRegex    string `json:"extract_regex,omitempty"`
-	ExtractJSON     string `json:"extract_json,omitempty"`
+	// ExtractRegex 为从子进程输出或 HTTP/SSE 响应提取外部会话 ID 的正则表达式（取第 1 捕获组）。
+	ExtractRegex string `json:"extract_regex,omitempty"`
+	// ExtractJSON 为从 JSON 响应或输出行提取外部会话 ID 的点分字段路径。
+	ExtractJSON string `json:"extract_json,omitempty"`
 }
 
-// driverSpec defines a zero-hardcoding harness integration.
+// driverSpec 定义零硬编码的外部 Harness 驱动完整声明，涵盖探测、自启、召入与唤醒规则。
 type driverSpec struct {
-	Name           string         `json:"name"`
-	Aliases        []string       `json:"aliases,omitempty"`
-	Description    string         `json:"description,omitempty"`
-	Mode           DriverMode     `json:"mode"`
-	BinCandidates  []string       `json:"bin_candidates,omitempty"`
-	PortFile       string         `json:"port_file,omitempty"`
-	DefaultBaseURL string         `json:"default_base_url,omitempty"`
-	PortRange      int            `json:"port_range,omitempty"`
-	HealthPath     string         `json:"health_path,omitempty"`
-	RequiredEnv    []string       `json:"required_env,omitempty"`
-	EndpointEnv    string         `json:"endpoint_env,omitempty"`
-	AutoStart      *autoStartSpec `json:"auto_start,omitempty"`
-	PreflightGet   *preflightSpec `json:"preflight_get,omitempty"`
-	Spawn          *actionSpec    `json:"spawn,omitempty"`
-	Wake           *actionSpec    `json:"wake,omitempty"`
+	// Name 为驱动规范主名称（全小写），用作注册表键与持久化标识。
+	Name string `json:"name"`
+	// Aliases 为指向本驱动的别名列表（大小写不敏感匹配）。
+	Aliases []string `json:"aliases,omitempty"`
+	// Description 为展示给用户与 CLI 的驱动简短说明。
+	Description string `json:"description,omitempty"`
+	// Mode 为驱动默认执行模式（exec、http 或 manual）。
+	Mode DriverMode `json:"mode"`
+	// BinCandidates 为驱动级可执行文件候选路径或命令名列表。
+	BinCandidates []string `json:"bin_candidates,omitempty"`
+	// PortFile 为记录运行中本地 HTTP 服务主机与端口的 JSON 文件路径模板。
+	PortFile string `json:"port_file,omitempty"`
+	// DefaultBaseURL 为本地 HTTP 服务的默认基准地址，用作端口探测起点。
+	DefaultBaseURL string `json:"default_base_url,omitempty"`
+	// PortRange 为从默认端口起顺序并发探测的连续端口数量。
+	PortRange int `json:"port_range,omitempty"`
+	// HealthPath 为探测本地 HTTP 服务存活性的健康检查相对路径。
+	HealthPath string `json:"health_path,omitempty"`
+	// RequiredEnv 为运行本驱动前必须存在于合并环境变量中的键名列表。
+	RequiredEnv []string `json:"required_env,omitempty"`
+	// EndpointEnv 为存放动态服务监听地址（host:port）的环境变量名，用于 TCP 探活。
+	EndpointEnv string `json:"endpoint_env,omitempty"`
+	// AutoStart 为本地 HTTP 服务未启动时的按需后台自启配置，nil 表示不自动拉起。
+	AutoStart *autoStartSpec `json:"auto_start,omitempty"`
+	// PreflightGet 为召入与唤醒共享的前置 GET 预检配置（例如拉取默认模型）。
+	PreflightGet *preflightSpec `json:"preflight_get,omitempty"`
+	// Spawn 为召入新会话时的动作声明，nil 表示不支持程序化召入。
+	Spawn *actionSpec `json:"spawn,omitempty"`
+	// Wake 为执行 L3 唤醒既有会话时的动作声明，nil 表示不支持 L3 唤醒。
+	Wake *actionSpec `json:"wake,omitempty"`
 }
 
+// driversFile 对应数据目录下 drivers.json 的顶层反序列化结构。
 type driversFile struct {
+	// Drivers 为用户自定义或覆盖内置驱动的键值映射，键为驱动名。
 	Drivers map[string]driverSpec `json:"drivers"`
 }
 
+// builtinSpecs 返回内置支持的全部外部 Harness 驱动默认声明映射。
 func builtinSpecs() map[string]driverSpec {
 	return map[string]driverSpec{
 		"codex": {
@@ -267,6 +322,7 @@ func builtinSpecs() map[string]driverSpec {
 	}
 }
 
+// loadSpecs 加载内置驱动声明，并在 driversPath 存在时读取用户 drivers.json 执行合并与模式校验。
 func loadSpecs(driversPath string) (map[string]driverSpec, error) {
 	merged := builtinSpecs()
 	if driversPath == "" {
@@ -302,6 +358,7 @@ func loadSpecs(driversPath string) (map[string]driverSpec, error) {
 	return merged, nil
 }
 
+// validateDriverSpec 校验单条驱动声明的主模式以及 spawn、wake、wake.fallback 的动作模式。
 func validateDriverSpec(key string, sp driverSpec) error {
 	if err := validateDriverMode(sp.Mode); err != nil {
 		return fmt.Errorf("driver %q: %w", key, err)
@@ -324,6 +381,7 @@ func validateDriverSpec(key string, sp driverSpec) error {
 	return nil
 }
 
+// mergeSpec 用用户覆盖项 ov 中的非零字段更新基础驱动声明 base，保留未指定的默认配置。
 func mergeSpec(base, ov driverSpec) driverSpec {
 	if ov.Name != "" {
 		base.Name = ov.Name
@@ -373,6 +431,7 @@ func mergeSpec(base, ov driverSpec) driverSpec {
 	return base
 }
 
+// sortedNames 按字典序返回驱动声明映射中的所有主名称键。
 func sortedNames(m map[string]driverSpec) []string {
 	keys := slices.Collect(maps.Keys(m))
 	slices.Sort(keys)

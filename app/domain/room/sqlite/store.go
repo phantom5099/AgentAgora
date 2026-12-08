@@ -1,4 +1,9 @@
-// Package sqlite implements room.Store on pure-Go SQLite in WAL mode.
+// Package sqlite 基于纯 Go SQLite（WAL 模式）实现 room.Store 持久化适配器。
+//
+// 独占设计秘密：
+//   - 单连接串行化（MaxOpenConns(1)）与 WAL / busy_timeout 参数配置，消除本地 SQLITE_BUSY 竞争；
+//   - 幂等建表与旧版数据库渐进补列迁移；
+//   - 房间、成员租约、消息序号与黑板乐观锁的事务落盘契约。
 package sqlite
 
 import (
@@ -15,12 +20,13 @@ import (
 	"github.com/phantom5099/AgentAgora/app/domain/room"
 )
 
-// Store manages serialized SQLite persistence for collaboration rooms.
+// Store 管理协同房间的单连接串行化 SQLite 持久化存储。
 type Store struct {
+	// db 为受限于单连接（MaxOpenConns=1）的 SQLite 数据库句柄，调用期间须在关闭 rows 后再发起后续查询以防自死锁。
 	db *sql.DB
 }
 
-// Open opens (and migrates) the SQLite database at dbPath, or ":memory:" for isolated tests.
+// Open 打开并自动迁移 dbPath 处的 SQLite 数据库；传入 ":memory:" 时创建隔离内存库供测试使用。
 func Open(ctx context.Context, dbPath string) (*Store, error) {
 	var dsn string
 	if dbPath == ":memory:" {
@@ -37,7 +43,7 @@ func Open(ctx context.Context, dbPath string) (*Store, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite: %w", err)
 	}
-	// Single connection serializes writes cleanly within the local daemon without SQLITE_BUSY contention.
+	// 单连接串行化本地守护进程内全部写入，避免并发事务触发 SQLITE_BUSY 锁竞争。
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
 
@@ -69,6 +75,7 @@ func Open(ctx context.Context, dbPath string) (*Store, error) {
 	return s, nil
 }
 
+// Close 关闭底层 SQLite 数据库连接，句柄为空时安全返回 nil。
 func (s *Store) Close() error {
 	if s.db == nil {
 		return nil
@@ -76,6 +83,7 @@ func (s *Store) Close() error {
 	return s.db.Close()
 }
 
+// migrate 幂等创建核心表结构与索引，并为存量旧数据库补齐新增字段。
 func (s *Store) migrate(ctx context.Context) error {
 	const schema = `
 CREATE TABLE IF NOT EXISTS rooms (
@@ -154,7 +162,7 @@ CREATE TABLE IF NOT EXISTS room_state (
 	if _, err := s.db.ExecContext(ctx, schema); err != nil {
 		return fmt.Errorf("migrate schema: %w", err)
 	}
-	// Backfill newly introduced columns on pre-existing local SQLite databases.
+	// 为历史遗留的本地 SQLite 数据库增量补齐新引入的表字段。
 	migrations := []struct {
 		table, column, def string
 	}{
@@ -170,6 +178,7 @@ CREATE TABLE IF NOT EXISTS room_state (
 	return nil
 }
 
+// ensureColumn 通过 PRAGMA table_info 检查列是否存在，缺失时执行 ALTER TABLE 补列。
 func (s *Store) ensureColumn(ctx context.Context, table, column, definition string) error {
 	rows, err := s.db.QueryContext(ctx, fmt.Sprintf("PRAGMA table_info(%s)", table))
 	if err != nil {
@@ -209,10 +218,13 @@ func (s *Store) ensureColumn(ctx context.Context, table, column, definition stri
 	return nil
 }
 
+// rowScanner 统一抽象 *sql.Row 与 *sql.Rows 的列扫描能力，便于复用行解码辅助函数。
 type rowScanner interface {
+	// Scan 将当前数据库行的各列值依次解码到目标指针参数中。
 	Scan(dest ...any) error
 }
 
+// fmtTime 将非零时间戳统一格式化为 UTC RFC3339Nano 字符串；零值返回空串。
 func fmtTime(t time.Time) string {
 	if t.IsZero() {
 		return ""
@@ -220,6 +232,7 @@ func fmtTime(t time.Time) string {
 	return t.UTC().Format(time.RFC3339Nano)
 }
 
+// fmtTimePtr 将可空时间指针格式化为 UTC RFC3339Nano 字符串；空指针或零值返回空串。
 func fmtTimePtr(t *time.Time) string {
 	if t == nil || t.IsZero() {
 		return ""
@@ -227,6 +240,7 @@ func fmtTimePtr(t *time.Time) string {
 	return t.UTC().Format(time.RFC3339Nano)
 }
 
+// parseTime 解析数据库存储的 RFC3339Nano 时间文本；为空或格式异常时返回零值时间。
 func parseTime(s string) time.Time {
 	if s == "" {
 		return time.Time{}
@@ -238,6 +252,7 @@ func parseTime(s string) time.Time {
 	return t
 }
 
+// parseTimePtr 解析数据库存储的可空时间文本；为空或零值时返回 nil。
 func parseTimePtr(s string) *time.Time {
 	t := parseTime(s)
 	if t.IsZero() {
@@ -246,6 +261,7 @@ func parseTimePtr(s string) *time.Time {
 	return &t
 }
 
+// scanRoom 将单行房间查询结果解码为 room.Room 实体。
 func scanRoom(sc rowScanner) (room.Room, error) {
 	var r room.Room
 	var closed int
@@ -261,7 +277,7 @@ func scanRoom(sc rowScanner) (room.Room, error) {
 	return r, nil
 }
 
-// EnsureRoom creates a room if missing, and optionally reopens a previously closed room.
+// EnsureRoom 确保房间存在（不存在则新建）；当原主题为空时补写 topic，reopen 为真时自动重开已关闭房间。
 func (s *Store) EnsureRoom(ctx context.Context, rn room.RoomName, topic string, maxHops int, reopen bool) (room.Room, error) {
 	name := rn.String()
 	if maxHops <= 0 {
@@ -292,6 +308,7 @@ func (s *Store) EnsureRoom(ctx context.Context, rn room.RoomName, topic string, 
 	return s.GetRoom(ctx, rn)
 }
 
+// GetRoom 按规范化房间名查询单条房间记录，未找到时返回 room.ErrRoomNotFound。
 func (s *Store) GetRoom(ctx context.Context, rn room.RoomName) (room.Room, error) {
 	row := s.db.QueryRowContext(ctx, `
 		SELECT name, topic, seq, max_hops, consecutive_wakes, closed, updated_at
@@ -304,6 +321,7 @@ func (s *Store) GetRoom(ctx context.Context, rn room.RoomName) (room.Room, error
 	return r, err
 }
 
+// ListRooms 按最近更新时间倒序、名称字典序升序列出所有房间记录。
 func (s *Store) ListRooms(ctx context.Context) ([]room.Room, error) {
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT name, topic, seq, max_hops, consecutive_wakes, closed, updated_at
@@ -325,7 +343,7 @@ func (s *Store) ListRooms(ctx context.Context) ([]room.Room, error) {
 	return rooms, rows.Err()
 }
 
-// CloseRoom marks a room closed, clears all active member leases, and records a close event.
+// CloseRoom 在单事务内将房间软关闭归档、清空所有活跃成员租约并写入关房时间线事件。
 func (s *Store) CloseRoom(ctx context.Context, rn room.RoomName) (room.Room, error) {
 	name := rn.String()
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -384,7 +402,7 @@ func (s *Store) CloseRoom(ctx context.Context, rn room.RoomName) (room.Room, err
 	for _, lm := range leased {
 		exp := parseTime(lm.leaseExp)
 		if !exp.IsZero() && !exp.After(now) {
-			// Preserve the actual earlier lease expiry time instead of rewriting history to close time.
+			// 保留成员更早实际过期的租约截止时间，不篡改历史离场时间线为关房时刻。
 			if _, err := tx.ExecContext(ctx, `
 				UPDATE members SET lease_expires_at = '', left_at = ?, leave_reason = 'expired'
 				WHERE room = ? AND handle = ?
@@ -415,6 +433,7 @@ func (s *Store) CloseRoom(ctx context.Context, rn room.RoomName) (room.Room, err
 	return s.GetRoom(ctx, rn)
 }
 
+// ResumeRoom 清零房间连续唤醒计数，并在 maxHops 为正时更新 Loop Guard 熔断阈值。
 func (s *Store) ResumeRoom(ctx context.Context, rn room.RoomName, maxHops int) (room.Room, error) {
 	rm, err := s.GetRoom(ctx, rn)
 	if err != nil {

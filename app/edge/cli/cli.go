@@ -1,5 +1,8 @@
-// Package cli implements AgentAgora command-line subcommands with shared flag/output helpers
-// and graceful local fallback when invoked inside restricted sandboxes.
+// Package cli 实现 AgentAgora 命令行子命令分发、共享连接与输出参数辅助，
+// 以及在受限网络/文件沙盒下向进程内探测优雅降级的能力。
+//
+// 独占设计秘密：CLI 子命令参数解析与人机双格式（文本/JSON）渲染约定、
+// 守护进程连接与白名单环境变量自动同步策略、沙盒不可达场景下 `drivers` 进程内探测降级逻辑。
 package cli
 
 import (
@@ -20,53 +23,80 @@ import (
 	"github.com/phantom5099/AgentAgora/app/platform/paths"
 )
 
-// Daemon defines the loopback daemon operations consumed by CLI subcommands.
+// Daemon 定义 CLI 子命令依赖的本地回环守护进程窄操作集，由组合根注入具体客户端实现。
 type Daemon interface {
+	// BaseURL 返回当前连接的本地守护进程基础 HTTP 地址。
 	BaseURL() string
+	// Status 查询守护进程健康状态、运行元数据及活跃房间摘要。
 	Status(ctx context.Context) (DaemonStatus, error)
+	// Stop 向运行中的本地守护进程发送优雅停机指令。
 	Stop(ctx context.Context) error
+	// ListDrivers 请求守护进程探测全部已注册外部驱动的可用状态。
 	ListDrivers(ctx context.Context) (harness.ListDriversResponse, error)
+	// SyncEnv 将白名单宿主环境变量推送同步至守护进程并持久化。
 	SyncEnv(ctx context.Context, env map[string]string) error
+	// List 按过滤条件查询房间摘要列表。
 	List(ctx context.Context, req room.ListRequest) (room.ListResponse, error)
+	// Close 软关闭并归档指定房间。
 	Close(ctx context.Context, req room.CloseRequest) (room.CloseResponse, error)
+	// CloseInactive 批量软关闭当前零在线成员的闲置开放房间。
 	CloseInactive(ctx context.Context) (room.CloseInactiveResponse, error)
+	// Who 查询指定房间的成员在线态与驱动绑定信息。
 	Who(ctx context.Context, req room.WhoRequest) (room.WhoResponse, error)
+	// Detail 查询指定房间的完整快照（成员、黑板状态与近期消息）。
 	Detail(ctx context.Context, req room.DetailRequest) (room.DetailResponse, error)
+	// Post 向指定房间发布一条消息并获取投递回执。
 	Post(ctx context.Context, req room.PostRequest) (room.PostResponse, error)
+	// Read 按游标增量读取指定房间的消息历史。
 	Read(ctx context.Context, req room.ReadRequest) (room.ReadResponse, error)
+	// Wait 执行 L1/L2 长轮询等待新消息或房间状态事件。
 	Wait(ctx context.Context, req room.WaitRequest) (room.WaitResponse, error)
+	// Resume 重置指定房间的循环熔断计数并可选更新最大跳数。
 	Resume(ctx context.Context, req room.ResumeRequest) (room.ResumeResponse, error)
+	// Summon 触发三阶段外部会话召入并绑定到指定房间。
 	Summon(ctx context.Context, req harness.SummonRequest) (harness.SummonResponse, error)
+	// Tail 订阅本地 SSE 消息流并将每条实时消息交由 onMsg 处理。
 	Tail(ctx context.Context, roomName string, onMsg func(room.Message)) error
 }
 
-// DaemonStatus projects daemon health and room summary information for `agora status`.
+// DaemonStatus 投影守护进程健康元数据与活跃房间概览，用于 `agora status` 展示。
 type DaemonStatus struct {
-	Version     string         `json:"version"`
-	PID         int            `json:"pid"`
-	StartedAt   time.Time      `json:"started_at"`
-	DataDir     string         `json:"data_dir"`
-	RoomCount   int            `json:"room_count"`
-	OnlineCount int            `json:"online_count"`
-	Rooms       []room.Summary `json:"rooms"`
+	// Version 为守护进程当前语义化版本号。
+	Version string `json:"version"`
+	// PID 为守护进程操作系统进程号。
+	PID int `json:"pid"`
+	// StartedAt 为守护进程启动时间戳。
+	StartedAt time.Time `json:"started_at"`
+	// DataDir 为守护进程当前使用的数据目录路径。
+	DataDir string `json:"data_dir"`
+	// RoomCount 为当前未归档开放房间数量。
+	RoomCount int `json:"room_count"`
+	// OnlineCount 为全部开放房间中当前在线成员总数。
+	OnlineCount int `json:"online_count"`
+	// Rooms 为当前活跃开放房间的摘要列表。
+	Rooms []room.Summary `json:"rooms"`
 }
 
-// Hooks wires transport-level entrypoints (`serve`, `mcp`, and daemon connection factories) from cmd/agora.
+// Hooks 由组合根 app/cmd/agora 注入传输层入口（serve、mcp）及守护进程连接工厂，保持 edge 子包物理隔离。
 type Hooks struct {
+	// RunServe 启动本地回环 HTTP/SSE + Streamable HTTP MCP 守护进程。
 	RunServe func(ctx context.Context, args []string) error
-	RunMCP   func(ctx context.Context, args []string) error
-	Ensure   func(ctx context.Context, dataDir, explicitURL string, port int) (Daemon, error)
+	// RunMCP 启动 stdio 模式 MCP 服务端。
+	RunMCP func(ctx context.Context, args []string) error
+	// Ensure 发现运行中的守护进程，若未运行则自动拉起后返回可用客户端。
+	Ensure func(ctx context.Context, dataDir, explicitURL string, port int) (Daemon, error)
+	// Discover 仅探测已运行的守护进程（不触发自动拉起），不可达时返回错误。
 	Discover func(ctx context.Context, dataDir, explicitURL string) (Daemon, error)
 }
 
-// Run dispatches CLI arguments to the matching subcommand.
+// Run 绑定操作系统中断信号并分发 CLI 命令行参数至对应子命令。
 func Run(args []string, hooks Hooks) error {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 	return RunContext(ctx, args, hooks)
 }
 
-// RunContext dispatches CLI arguments under caller-managed context cancellation.
+// RunContext 在调用方托管的 ctx 取消边界下解析并执行对应的 CLI 子命令。
 func RunContext(ctx context.Context, args []string, hooks Hooks) error {
 	if len(args) == 0 {
 		printUsage()
@@ -119,6 +149,7 @@ func RunContext(ctx context.Context, args []string, hooks Hooks) error {
 	}
 }
 
+// printUsage 向标准输出打印 AgentAgora CLI 帮助摘要与子命令列表。
 func printUsage() {
 	fmt.Printf(`AgentAgora (%s) — Local cross-harness collaboration room
 
@@ -148,12 +179,17 @@ Room & inspection commands:
 `, paths.Version)
 }
 
+// commonOpts 聚合各 CLI 子命令共享的数据目录、显式守护地址与 JSON 输出选项。
 type commonOpts struct {
+	// dataDir 为用户通过 --data-dir 覆盖的本地数据目录路径。
 	dataDir string
-	url     string
+	// url 为用户通过 --url 指定的显式守护进程 HTTP 地址。
+	url string
+	// jsonOut 为 true 时以原始 JSON 行格式输出子命令结果。
 	jsonOut bool
 }
 
+// bindCommon 向指定 FlagSet 绑定共享标志（--data-dir、--url 及可选的 --json）。
 func bindCommon(fs *flag.FlagSet, withJSON bool) *commonOpts {
 	c := &commonOpts{}
 	fs.StringVar(&c.dataDir, "data-dir", "", "Override local data directory (default ~/.agentagora)")
@@ -164,10 +200,12 @@ func bindCommon(fs *flag.FlagSet, withJSON bool) *commonOpts {
 	return c
 }
 
+// resolveDataDir 按统一优先级解析本次命令生效的数据目录路径。
 func (c *commonOpts) resolveDataDir() (string, error) {
 	return paths.ResolveDataDir(c.dataDir)
 }
 
+// connect 确保本地守护进程可用并建立连接，同时尽力同步当前进程的白名单宿主环境变量。
 func (c *commonOpts) connect(ctx context.Context, hooks Hooks) (Daemon, string, error) {
 	dir, err := c.resolveDataDir()
 	if err != nil {
@@ -181,10 +219,12 @@ func (c *commonOpts) connect(ctx context.Context, hooks Hooks) (Daemon, string, 
 	return d, dir, nil
 }
 
+// encodeJSON 将任意响应载荷以标准 JSON 格式编码写入标准输出。
 func encodeJSON(v any) error {
 	return json.NewEncoder(os.Stdout).Encode(v)
 }
 
+// cmdListen 实现 `agora listen` 子命令，通过长轮询实现零 Token 占用的 L2 后台唤醒监听。
 func cmdListen(ctx context.Context, args []string, hooks Hooks) error {
 	fs := flag.NewFlagSet("listen", flag.ContinueOnError)
 	roomFlag := fs.String("room", "", "Room name (required)")
@@ -285,6 +325,7 @@ func cmdListen(ctx context.Context, args []string, hooks Hooks) error {
 	}
 }
 
+// printListenBatch 将 `agora listen` 收到的唤醒消息批次格式化输出，并对超长正文按 UTF-8 边界截断提示。
 func printListenBatch(resp room.WaitResponse) {
 	const maxBodyChars = 1500
 	fmt.Printf("[AgentAgora] #%s — %d new message(s) (cursor=%d)\n", resp.Room, len(resp.Messages), resp.NextCursor)
@@ -313,6 +354,8 @@ func printListenBatch(resp room.WaitResponse) {
 	}
 }
 
+// cmdDrivers 实现 `agora drivers` 子命令：优先经守护进程探测驱动，
+// 未指定 --url 且处于受限沙盒连不上守护进程时优雅降级为进程内本地探测。
 func cmdDrivers(ctx context.Context, args []string, hooks Hooks) error {
 	fs := flag.NewFlagSet("drivers", flag.ContinueOnError)
 	cm := bindCommon(fs, true)
@@ -325,7 +368,7 @@ func cmdDrivers(ctx context.Context, args []string, hooks Hooks) error {
 		return err
 	}
 
-	// Prefer live daemon probe; degrade cleanly to in-process probe inside network/FS sandboxes only when no explicit --url was requested.
+	// 优先走在线守护进程探测；仅当未显式指定 --url 时，在受限网络/文件沙盒内降级为进程内探测。
 	var resp harness.ListDriversResponse
 	localFallback := false
 	if d, derr := hooks.Discover(ctx, dir, cm.url); derr == nil {
@@ -373,6 +416,7 @@ func cmdDrivers(ctx context.Context, args []string, hooks Hooks) error {
 	return nil
 }
 
+// cmdEnvSync 实现 `agora env-sync` 子命令，支持一次性或 --sidecar 周期性同步白名单宿主环境变量。
 func cmdEnvSync(ctx context.Context, args []string, hooks Hooks) error {
 	fs := flag.NewFlagSet("env-sync", flag.ContinueOnError)
 	sidecarFlag := fs.Bool("sidecar", false, "Run continuously as a host-managed sidecar, syncing ambient env periodically")
@@ -392,7 +436,7 @@ func cmdEnvSync(ctx context.Context, args []string, hooks Hooks) error {
 		if len(env) == 0 {
 			return 0, nil
 		}
-		// Persist directly to ambient_env.json AND push to running daemon if reachable.
+		// 先原子落盘至 ambient_env.json，再向运行中的本地守护进程推送同步。
 		if err := harness.PersistAmbientEnv(dir, env); err != nil {
 			return 0, err
 		}
@@ -438,6 +482,7 @@ func cmdEnvSync(ctx context.Context, args []string, hooks Hooks) error {
 	}
 }
 
+// cmdSummon 实现 `agora summon` 子命令，调用守护进程将外部 Harness 新会话召入房间。
 func cmdSummon(ctx context.Context, args []string, hooks Hooks) error {
 	fs := flag.NewFlagSet("summon", flag.ContinueOnError)
 	roomFlag := fs.String("room", "", "Room name (required)")
@@ -497,6 +542,7 @@ func cmdSummon(ctx context.Context, args []string, hooks Hooks) error {
 	return nil
 }
 
+// cmdRooms 实现 `agora rooms` / `agora list` 子命令，列出满足筛选条件的房间摘要。
 func cmdRooms(ctx context.Context, args []string, hooks Hooks) error {
 	fs := flag.NewFlagSet("rooms", flag.ContinueOnError)
 	includeEmpty := fs.Bool("all", false, "Include empty open rooms")
@@ -547,6 +593,7 @@ func cmdRooms(ctx context.Context, args []string, hooks Hooks) error {
 	return nil
 }
 
+// cmdWho 实现 `agora who` 子命令，展示目标房间的成员在线态、唤醒策略与外部会话绑定详情。
 func cmdWho(ctx context.Context, args []string, hooks Hooks) error {
 	fs := flag.NewFlagSet("who", flag.ContinueOnError)
 	roomFlag := fs.String("room", "", "Room name")
@@ -587,6 +634,7 @@ func cmdWho(ctx context.Context, args []string, hooks Hooks) error {
 	return nil
 }
 
+// cmdDetail 实现 `agora detail` 子命令，输出房间的完整状态、黑板键统计及近期消息列表。
 func cmdDetail(ctx context.Context, args []string, hooks Hooks) error {
 	fs := flag.NewFlagSet("detail", flag.ContinueOnError)
 	roomFlag := fs.String("room", "", "Room name")
@@ -627,6 +675,7 @@ func cmdDetail(ctx context.Context, args []string, hooks Hooks) error {
 	return nil
 }
 
+// cmdPost 实现 `agora post` 子命令，向指定房间发送消息并打印投递回执与循环熔断告警。
 func cmdPost(ctx context.Context, args []string, hooks Hooks) error {
 	fs := flag.NewFlagSet("post", flag.ContinueOnError)
 	roomFlag := fs.String("room", "", "Room name (required)")
@@ -676,6 +725,7 @@ func cmdPost(ctx context.Context, args []string, hooks Hooks) error {
 	return nil
 }
 
+// cmdRead 实现 `agora read` 子命令，按指定游标与上限拉取并展示房间历史消息。
 func cmdRead(ctx context.Context, args []string, hooks Hooks) error {
 	fs := flag.NewFlagSet("read", flag.ContinueOnError)
 	roomFlag := fs.String("room", "", "Room name")
@@ -721,6 +771,7 @@ func cmdRead(ctx context.Context, args []string, hooks Hooks) error {
 	return nil
 }
 
+// cmdTail 实现 `agora tail` 子命令，经 SSE 实时订阅并流式打印单房间或全房间消息。
 func cmdTail(ctx context.Context, args []string, hooks Hooks) error {
 	fs := flag.NewFlagSet("tail", flag.ContinueOnError)
 	roomFlag := fs.String("room", "", "Optional room name (omit to tail all rooms)")
@@ -749,6 +800,7 @@ func cmdTail(ctx context.Context, args []string, hooks Hooks) error {
 	return err
 }
 
+// printMessageLine 以单行时间轴格式向标准输出打印单条房间消息及其引用指针列表。
 func printMessageLine(m room.Message) {
 	ts := m.CreatedAt.Local().Format("15:04:05")
 	hTag := ""
@@ -761,6 +813,7 @@ func printMessageLine(m room.Message) {
 	}
 }
 
+// cmdClose 实现 `agora close` 子命令，支持软关闭指定房间或通过 --all-inactive 批量归档闲置房间。
 func cmdClose(ctx context.Context, args []string, hooks Hooks) error {
 	fs := flag.NewFlagSet("close", flag.ContinueOnError)
 	allInactive := fs.Bool("all-inactive", false, "Close all open rooms that currently have 0 online members")
@@ -812,6 +865,7 @@ func cmdClose(ctx context.Context, args []string, hooks Hooks) error {
 	return nil
 }
 
+// cmdResume 实现 `agora resume` 子命令，解除房间循环熔断暂停状态并可选调整最大跳数。
 func cmdResume(ctx context.Context, args []string, hooks Hooks) error {
 	fs := flag.NewFlagSet("resume", flag.ContinueOnError)
 	maxHops := fs.Int("max-hops", 0, "Optional new max_hops limit")
@@ -835,6 +889,7 @@ func cmdResume(ctx context.Context, args []string, hooks Hooks) error {
 	return nil
 }
 
+// cmdStatus 实现 `agora status` 子命令，探查本地守护进程存活状态并输出活跃房间概览。
 func cmdStatus(ctx context.Context, args []string, hooks Hooks) error {
 	fs := flag.NewFlagSet("status", flag.ContinueOnError)
 	cm := bindCommon(fs, true)
@@ -878,6 +933,7 @@ func cmdStatus(ctx context.Context, args []string, hooks Hooks) error {
 	return nil
 }
 
+// cmdStop 实现 `agora stop` 子命令，向运行中的本地守护进程发送优雅停机请求。
 func cmdStop(ctx context.Context, args []string, hooks Hooks) error {
 	fs := flag.NewFlagSet("stop", flag.ContinueOnError)
 	cm := bindCommon(fs, true)
@@ -912,6 +968,7 @@ func cmdStop(ctx context.Context, args []string, hooks Hooks) error {
 	return nil
 }
 
+// truncateUTF8Prefix 按最大字节数截取字符串前缀，并向前对齐至合法 UTF-8 字符边界避免截断乱码。
 func truncateUTF8Prefix(s string, maxBytes int) string {
 	if len(s) <= maxBytes {
 		return s

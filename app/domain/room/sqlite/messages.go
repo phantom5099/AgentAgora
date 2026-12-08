@@ -1,3 +1,4 @@
+// 本文件实现房间消息持久化、投递回执更新、增量/分页读取以及成员阅读与投递游标推进的 SQLite 存储操作。
 package sqlite
 
 import (
@@ -12,6 +13,7 @@ import (
 	"github.com/phantom5099/AgentAgora/app/domain/room"
 )
 
+// scanMessage 将单行消息查询结果解码为 room.Message，并反序列化 mentions、refs 与 receipts JSON 字段。
 func scanMessage(sc rowScanner) (room.Message, error) {
 	var m room.Message
 	var mentionsJSON, refsJSON, receiptsJSON, createdAt string
@@ -42,6 +44,7 @@ func scanMessage(sc rowScanner) (room.Message, error) {
 	return m, nil
 }
 
+// PostMessage 在单事务内确保房间与发送者存在、推进房间单调序号、执行 Loop Guard 判定、写入消息并刷新发送者游标与租约。
 func (s *Store) PostMessage(ctx context.Context, in room.PostInput) (room.Message, room.Room, bool, error) {
 	rn := in.Room.String()
 	h := in.Handle.String()
@@ -174,6 +177,7 @@ func (s *Store) PostMessage(ctx context.Context, in room.PostInput) (room.Messag
 	return msg, rm, suppressed, nil
 }
 
+// UpdateMessageReceipts 将消息投递与唤醒处置回执序列化写回指定消息记录的 receipts_json 列。
 func (s *Store) UpdateMessageReceipts(ctx context.Context, rn room.RoomName, seq int64, receipts []room.DeliveryReceipt) error {
 	if len(receipts) == 0 {
 		return nil
@@ -188,6 +192,7 @@ func (s *Store) UpdateMessageReceipts(ctx context.Context, rn room.RoomName, seq
 	return err
 }
 
+// ReadMessages 读取房内序号严格大于 afterSeq 的增量消息，同时返回房间最新序号及是否受 limit 截断标志。
 func (s *Store) ReadMessages(ctx context.Context, rn room.RoomName, afterSeq int64, limit int) ([]room.Message, int64, bool, error) {
 	rm, err := s.GetRoom(ctx, rn)
 	if err != nil {
@@ -227,6 +232,7 @@ func (s *Store) ReadMessages(ctx context.Context, rn room.RoomName, afterSeq int
 	return msgs, rm.Seq, hasMore, nil
 }
 
+// RecentMessages 倒序拉取近期消息（支持 beforeSeq 向上翻页）并反转为序号升序返回，同时报告是否还有更早历史。
 func (s *Store) RecentMessages(ctx context.Context, rn room.RoomName, beforeSeq int64, limit int) ([]room.Message, bool, error) {
 	if limit <= 0 {
 		limit = 15
@@ -272,6 +278,7 @@ func (s *Store) RecentMessages(ctx context.Context, rn room.RoomName, beforeSeq 
 	return msgs, hasMore, nil
 }
 
+// RecentGlobalMessages 跨所有未关闭房间按全局写入顺序拉取近期消息，反转为时间正序供 Firehose 视图消费。
 func (s *Store) RecentGlobalMessages(ctx context.Context, limit int) ([]room.Message, error) {
 	if limit <= 0 {
 		limit = 50
@@ -306,6 +313,7 @@ func (s *Store) RecentGlobalMessages(ctx context.Context, limit int) ([]room.Mes
 	return msgs, nil
 }
 
+// AdvanceCursor 单调推进成员的 read_seq（delivered 为真时同步推进 last_delivered_seq）并刷新活跃租约。
 func (s *Store) AdvanceCursor(ctx context.Context, rn room.RoomName, h room.Handle, seq int64, delivered bool) error {
 	now := time.Now().UTC()
 	nowStr := fmtTime(now)

@@ -1,3 +1,4 @@
+// 本文件实现按 (room, handle) 维度串行执行、单飞合并与冷却限流的 L3 自动唤醒调度器。
 package harness
 
 import (
@@ -10,82 +11,128 @@ import (
 	"time"
 )
 
-// wakeParams carries the external session metadata required to execute an L3 wake turn.
+// wakeParams 封装执行单次 L3 外部会话唤醒所需的目标与上下文参数。
 type wakeParams struct {
-	Driver            string
-	Room              string
-	Handle            string
+	// Driver 为目标成员绑定的规范驱动名。
+	Driver string
+	// Room 为触发唤醒的规范化房间名。
+	Room string
+	// Handle 为目标成员的规范化句柄名。
+	Handle string
+	// ExternalSessionID 为外部宿主会话的唯一标识，用于恢复对应对话。
 	ExternalSessionID string
-	CWD               string
-	Sender            string
-	Seq               int64
-	Meta              map[string]string
+	// CWD 为目标成员的工作目录。
+	CWD string
+	// Sender 为最近一条触发消息的发送者句柄。
+	Sender string
+	// Seq 为当前触发唤醒的最新消息序号。
+	Seq int64
+	// Meta 为成员绑定的驱动扩展元数据（如 base_url、model）。
+	Meta map[string]string
 }
 
-// wakeExecutor isolates single-flight coalescing from concrete OS/HTTP process execution in tests.
+// wakeExecutor 隔离单飞调度逻辑与具体的子进程/HTTP 唤醒执行，便于测试替身注入。
 type wakeExecutor interface {
+	// wake 在给定上下文内同步执行一次目标外部会话唤醒。
 	wake(ctx context.Context, p wakeParams) error
 }
 
-// TargetCheckSnapshot holds the room/member state re-verified right before an L3 wake fires.
+// TargetCheckSnapshot 保存 L3 唤醒实际触发前实时复核得到的房间与成员状态快照。
 type TargetCheckSnapshot struct {
-	Waiting           bool
-	LoopGuardPaused   bool
-	Closed            bool
-	Driver            string
+	// Waiting 表示目标成员当前已有活跃的 L1/L2 等待器，无需重复 L3 唤醒。
+	Waiting bool
+	// LoopGuardPaused 表示所在房间因触发循环熔断已暂停自动唤醒。
+	LoopGuardPaused bool
+	// Closed 表示所在房间已归档关闭。
+	Closed bool
+	// Driver 为目标成员当前绑定的驱动名。
+	Driver string
+	// ExternalSessionID 为目标成员当前绑定的外部会话 ID。
 	ExternalSessionID string
-	WakePolicy        string
-	CWD               string
-	DriverMeta        map[string]string
-	ReadSeq           int64
+	// WakePolicy 为成员唤醒策略（仅 "auto" 允许自动执行 L3 唤醒）。
+	WakePolicy string
+	// CWD 为目标成员登记的工作目录。
+	CWD string
+	// DriverMeta 为目标成员绑定的驱动扩展元数据。
+	DriverMeta map[string]string
+	// ReadSeq 为目标成员当前已读消息游标，用于跳过已读过时唤醒。
+	ReadSeq int64
 }
 
-// wakeInspector fetches live target state so stale or already-read wakes are skipped cleanly.
+// wakeInspector 查询目标成员实时状态，使唤醒前可跳过已读、等待中或已关闭的过时触发。
 type wakeInspector func(ctx context.Context, room, handle string) (TargetCheckSnapshot, error)
 
-// ActiveWake describes an in-flight L3 wakeup turn for live UI inspection.
+// ActiveWake 描述当前正在执行中的单条 L3 唤醒任务，用于前端实时状态展示。
 type ActiveWake struct {
-	Room      string `json:"room"`
-	Handle    string `json:"handle"`
-	TargetSeq int64  `json:"target_seq"`
-	Coalesced bool   `json:"coalesced"`
+	// Room 为正在唤醒的房间名。
+	Room string `json:"room"`
+	// Handle 为正在被唤醒的目标成员句柄。
+	Handle string `json:"handle"`
+	// TargetSeq 为本轮唤醒追踪到的最新目标消息序号。
+	TargetSeq int64 `json:"target_seq"`
+	// Coalesced 表示运行期间是否合并了后续新消息，结束后需追加复核轮次。
+	Coalesced bool `json:"coalesced"`
 }
 
+// memberFlight 记录单个 (room, handle) 的单飞唤醒状态与冷却时间，所有字段均受 waker.mu 保护。
 type memberFlight struct {
-	room       string
-	handle     string
-	running    bool
-	dirty      bool
+	// room 为归属房间名。
+	room string
+	// handle 为归属成员句柄。
+	handle string
+	// running 表示当前是否已有在途执行协程负责该成员。
+	running bool
+	// dirty 表示在途执行期间收到了新的唤醒触发，当前轮次结束后需再次检查。
+	dirty bool
+	// lastSender 为最近一次触发该成员唤醒的发送者句柄。
 	lastSender string
-	lastSeq    int64
+	// lastSeq 为合并记录到的最高消息序号。
+	lastSeq int64
+	// lastRunEnd 为上一轮唤醒执行结束时间，用于计算冷却等待窗口。
 	lastRunEnd time.Time
 }
 
+// pendingWake 表示待由调度协程派发执行协程的成员唤醒项。
 type pendingWake struct {
-	room   string
+	// room 为目标房间名。
+	room string
+	// handle 为目标成员句柄。
 	handle string
-	key    string
+	// key 为对应 waker.flights 的复合键（"room/handle"）。
+	key string
 }
 
-// waker coordinates single-flight, coalesced L3 wakeups per (room, handle).
+// waker 按 (room, handle) 维度协调单飞合并、冷却节流与优雅停机的 L3 自动唤醒调度器。
 type waker struct {
-	exec       wakeExecutor
-	inspect    wakeInspector
-	cancel     context.CancelFunc
+	// exec 执行实际驱动层 L3 唤醒调用。
+	exec wakeExecutor
+	// inspect 在每轮执行前向房间域复核成员最新状态。
+	inspect wakeInspector
+	// cancel 取消内部后台上下文，通知调度循环与全部在途唤醒退出。
+	cancel context.CancelFunc
+	// dispatchCh 容量为 1 的信号通道，用于非阻塞唤醒调度协程消费 pending 队列。
 	dispatchCh chan struct{}
-	wg         sync.WaitGroup
+	// wg 追踪调度协程与所有运行中的成员唤醒协程，确保 close 完整回收。
+	wg sync.WaitGroup
 
-	cooldown   time.Duration
+	// cooldown 为同一成员连续两轮唤醒之间的最小冷却间隔。
+	cooldown time.Duration
+	// runTimeout 为单轮 L3 外部唤醒调用的硬超时上界。
 	runTimeout time.Duration
 
-	mu       sync.Mutex
+	// mu 保护下方 onChange、closed、pending 与 flights 的并发读写；持锁期间禁做阻塞 I/O。
+	mu sync.Mutex
+	// onChange 为唤醒状态变化时的非阻塞观察者回调，固定在释放 mu 后调用。
 	onChange func(room string)
-	closed   bool
-	pending  []pendingWake
-	flights  map[string]*memberFlight
+	// closed 标记调度器已关闭，关闭后拒绝接纳新的唤醒触发。
+	closed bool
+	// pending 暂存已入队但尚未派生工作协程的唤醒项。
+	pending []pendingWake
+	// flights 按 "room/handle" 索引每个成员的单飞状态槽位，超阈值时惰性清理并重建缩容。
+	flights map[string]*memberFlight
 }
 
-// newWaker creates a single-flight L3 wakeup coordinator bound to parentCtx.
+// newWaker 创建绑定到 parentCtx 生命周期的单飞 L3 唤醒调度器并启动后台分发循环。
 func newWaker(parentCtx context.Context, exec wakeExecutor, inspect wakeInspector) *waker {
 	bgCtx, cancel := context.WithCancel(parentCtx)
 	w := &waker{
@@ -105,7 +152,7 @@ func newWaker(parentCtx context.Context, exec wakeExecutor, inspect wakeInspecto
 	return w
 }
 
-// close cancels the waker lifecycle and waits for dispatch and in-flight worker goroutines to exit.
+// close 标记调度器关闭、取消后台上下文，并阻塞等待分发协程与全部在途唤醒协程退出。
 func (w *waker) close() {
 	w.mu.Lock()
 	w.closed = true
@@ -114,14 +161,14 @@ func (w *waker) close() {
 	w.wg.Wait()
 }
 
-// setOnChange registers a non-blocking observer notified outside w.mu whenever a wake flight starts or finishes.
+// setOnChange 注册唤醒状态变化观察者，回调始终在释放 w.mu 后触发。
 func (w *waker) setOnChange(fn func(room string)) {
 	w.mu.Lock()
 	w.onChange = fn
 	w.mu.Unlock()
 }
 
-// activeWakes returns a deterministic snapshot of currently running L3 wakes (filtered by room when non-empty).
+// activeWakes 返回当前运行中的 L3 唤醒确定性快照；当 room 非空时仅返回对应房间记录。
 func (w *waker) activeWakes(room string) []ActiveWake {
 	filter := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(room), "#"))
 	w.mu.Lock()
@@ -150,6 +197,7 @@ func (w *waker) activeWakes(room string) []ActiveWake {
 	return out
 }
 
+// notifyChange 在锁外读取并触发 onChange 回调，通知订阅方刷新指定房间的实时唤醒视图。
 func (w *waker) notifyChange(room string) {
 	w.mu.Lock()
 	fn := w.onChange
@@ -159,8 +207,8 @@ func (w *waker) notifyChange(room string) {
 	}
 }
 
-// trigger schedules or coalesces an L3 wake, returning ("waking_l3"|"coalesced_l3", true),
-// or ("", false) when the waker is already shut down.
+// trigger 调度或合并一次 L3 唤醒：新派发返回 ("waking_l3", true)，
+// 合并到在途任务返回 ("coalesced_l3", true)，调度器已关闭时返回 ("", false)。
 func (w *waker) trigger(room, handle, sender string, seq int64) (string, bool) {
 	key := room + "/" + handle
 	w.mu.Lock()
@@ -219,6 +267,7 @@ func (w *waker) trigger(room, handle, sender string, seq int64) (string, bool) {
 	return "waking_l3", true
 }
 
+// dispatchLoop 监听后台取消与派发信号，将 pending 中的成员唤醒任务逐一派发到独立协程执行。
 func (w *waker) dispatchLoop(bgCtx context.Context) {
 	for {
 		select {
@@ -251,6 +300,7 @@ func (w *waker) dispatchLoop(bgCtx context.Context) {
 	}
 }
 
+// runLoop 负责单个成员的单飞执行循环：遵守冷却窗口、复核实时状态、执行唤醒并在合并标记置位时续跑。
 func (w *waker) runLoop(bgCtx context.Context, room, handle, key string) {
 	for {
 		w.mu.Lock()
@@ -302,6 +352,7 @@ func (w *waker) runLoop(bgCtx context.Context, room, handle, key string) {
 	}
 }
 
+// execOneWake 在单轮 runTimeout 硬超时约束下调用底层执行器完成一次 L3 唤醒。
 func (w *waker) execOneWake(bgCtx context.Context, snap TargetCheckSnapshot, room, handle, sender string, seq int64) error {
 	runCtx, cancel := context.WithTimeout(bgCtx, w.runTimeout)
 	defer cancel()
@@ -317,6 +368,7 @@ func (w *waker) execOneWake(bgCtx context.Context, snap TargetCheckSnapshot, roo
 	})
 }
 
+// finishFlight 将指定成员的单飞槽位复位为空闲，并在原先处于运行态时通知观察者。
 func (w *waker) finishFlight(key string) {
 	var notifyRoom string
 	w.mu.Lock()
@@ -333,6 +385,7 @@ func (w *waker) finishFlight(key string) {
 	}
 }
 
+// shouldRun 通过 wakeInspector 复核目标实时状态，过滤已取消、正在等待、已暂停、已关房或已读的无效唤醒。
 func (w *waker) shouldRun(ctx context.Context, room, handle string, targetSeq int64) (TargetCheckSnapshot, bool) {
 	if ctx.Err() != nil || w.inspect == nil {
 		return TargetCheckSnapshot{}, false

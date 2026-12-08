@@ -1,3 +1,9 @@
+// 本文件实现协同房间领域核心服务 Service，编排持久化存储、内存等待器、实时在线态推导与事件流广播。
+//
+// 独占设计秘密：
+//   - 实时在线态推导与超时租约离场回填口径（waiting / busy / active / offline）；
+//   - Wait 双检注册（checkQueued -> addWaiter -> checkQueued）与关房全量唤醒联动；
+//   - 闲置房间归档判定、消息投递回执拼装与 L3 外部唤醒派发协调。
 package room
 
 import (
@@ -13,63 +19,90 @@ import (
 	"github.com/phantom5099/AgentAgora/app/platform/paths"
 )
 
-// Waiter tracks an active blocking L1 (room_wait) or L2 (agora listen) listener.
+// Waiter 记录一个处于阻塞等待中的 L1（room_wait）或 L2（agora listen）监听器。
 type Waiter struct {
-	ID     uint64
-	Room   RoomName
+	// ID 为服务内单调递增的等待器唯一编号，用作 waiters 映射主键。
+	ID uint64
+	// Room 为等待器订阅的规范化房间名。
+	Room RoomName
+	// Handle 为等待器所属成员的规范化句柄。
 	Handle Handle
+	// Filter 为唤醒过滤模式（"mentions" 或 "all"）。
 	Filter string
-	Ch     chan struct{}
+	// Ch 为容量为 1 的非阻塞唤醒信号通道，收到信号或关房广播时解除阻塞。
+	Ch chan struct{}
 }
 
-// SyncNotice signals a non-message room mutation so UI subscribers can debounce-refresh snapshots.
+// SyncNotice 表示非消息类的房间状态变更提示，供 UI 订阅者去抖刷新快照。
 type SyncNotice struct {
-	Room   string `json:"room"`
+	// Room 为发生状态变更的房间名称。
+	Room string `json:"room"`
+	// Reason 为变更类别标识（如 "room"、"member"、"waiter"、"state"）。
 	Reason string `json:"reason"`
 }
 
-// StreamEvent is a sealed sum type emitted over SubscribeTail (either MessageEvent or SyncEvent).
+// StreamEvent 是经 SubscribeTail 推送的闭合联合事件接口（仅允许 MessageEvent 或 SyncEvent 实现）。
 type StreamEvent interface {
+	// EventRoom 返回该事件所属的房间名称，供订阅过滤使用。
 	EventRoom() string
+	// isStreamEvent 为包内未导出闭合标记方法，防止外部包扩展未知事件变体。
 	isStreamEvent()
 }
 
-// MessageEvent carries a live persisted room message over SubscribeTail.
+// MessageEvent 封装经 SubscribeTail 实时广播的已持久化房间消息。
 type MessageEvent struct {
+	// Message 为刚落库并附带回执的房间消息快照。
 	Message Message
 }
 
+// EventRoom 返回消息所属的房间名称。
 func (e MessageEvent) EventRoom() string { return e.Message.Room }
-func (MessageEvent) isStreamEvent()      {}
 
-// SyncEvent carries a lightweight room mutation notice over SubscribeTail.
+// isStreamEvent 标记 MessageEvent 为合法的 StreamEvent 闭合变体。
+func (MessageEvent) isStreamEvent() {}
+
+// SyncEvent 封装经 SubscribeTail 广播的轻量级房间状态变更通知。
 type SyncEvent struct {
+	// Notice 为携带房间名与变更类别的同步提示载荷。
 	Notice SyncNotice
 }
 
+// EventRoom 返回状态同步通知所属的房间名称。
 func (e SyncEvent) EventRoom() string { return e.Notice.Room }
-func (SyncEvent) isStreamEvent()      {}
 
-// TailSub receives real-time room stream events for CLI tail or SSE streams.
+// isStreamEvent 标记 SyncEvent 为合法的 StreamEvent 闭合变体。
+func (SyncEvent) isStreamEvent() {}
+
+// TailSub 表示一个面向 CLI tail 或 SSE 流的实时房间事件订阅句柄。
 type TailSub struct {
-	ID   uint64
+	// ID 为订阅句柄唯一编号，用于取消订阅时从 tailSubs 映射摘除。
+	ID uint64
+	// Room 为过滤的目标房间名；零值表示订阅全部房间的事件。
 	Room RoomName
-	Ch   chan StreamEvent
+	// Ch 为带缓冲的事件推送通道，慢消费者溢出时采用非阻塞丢弃以避免阻塞写路径。
+	Ch chan StreamEvent
 }
 
-// Service coordinates durable room storage with live waiters, presence, and SSE tail streams.
+// Service 协调房间持久化存储、内存等待器、实时在线态推导与 SSE 尾流广播。
 type Service struct {
-	store     Store
+	// store 为底层持久化存储接口（生产环境注入 room/sqlite）。
+	store Store
+	// startedAt 记录服务启动的 UTC 时间，供运行态查询与健康诊断使用。
 	startedAt time.Time
 
-	mu       sync.RWMutex
-	waker    WakeDispatcher
-	waiters  map[RoomName]map[uint64]*Waiter
+	// mu 保护 waker、waiters 与 tailSubs 的并发读写；持锁期间严禁执行任何 I/O 或阻塞操作。
+	mu sync.RWMutex
+	// waker 为可选的 L3 自动唤醒派发器，由组合根在启动时注入（受 mu 保护）。
+	waker WakeDispatcher
+	// waiters 按房间与等待器 ID 索引当前阻塞中的 L1/L2 等待器（受 mu 保护）。
+	waiters map[RoomName]map[uint64]*Waiter
+	// tailSubs 按订阅 ID 索引当前活跃的 CLI/SSE 实时事件订阅者（受 mu 保护）。
 	tailSubs map[uint64]*TailSub
-	nextID   atomic.Uint64
+	// nextID 为等待器与事件订阅分配无锁单调递增编号。
+	nextID atomic.Uint64
 }
 
-// NewService constructs a concrete room domain service backed by st.
+// NewService 使用给定持久化存储构造具体的房间领域服务实例。
 func NewService(st Store) *Service {
 	return &Service{
 		store:     st,
@@ -79,21 +112,24 @@ func NewService(st Store) *Service {
 	}
 }
 
-// SetWakeDispatcher wires the optional L3 wake dispatcher at process assembly time.
+// SetWakeDispatcher 在进程装配阶段注入可选的 L3 自动唤醒派发器。
 func (s *Service) SetWakeDispatcher(d WakeDispatcher) {
 	s.mu.Lock()
 	s.waker = d
 	s.mu.Unlock()
 }
 
+// wakeDispatcher 在读锁保护下读取当前已装配的 L3 唤醒派发器。
 func (s *Service) wakeDispatcher() WakeDispatcher {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.waker
 }
 
+// StartedAt 返回房间服务的启动 UTC 时间戳。
 func (s *Service) StartedAt() time.Time { return s.startedAt }
 
+// isWaiting 检查指定房间与成员当前是否至少持有一个活跃的 L1/L2 等待器。
 func (s *Service) isWaiting(rn RoomName, h Handle) bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -105,6 +141,7 @@ func (s *Service) isWaiting(rn RoomName, h Handle) bool {
 	return false
 }
 
+// computePresence 结合内存等待器状态、租约截止时间与投递/发言游标推导成员实时在线态。
 func (s *Service) computePresence(m Member, now time.Time) Presence {
 	if rn, rerr := ParseRoomName(m.Room); rerr == nil {
 		if h, herr := ParseHandle(m.Handle); herr == nil && s.isWaiting(rn, h) {
@@ -120,6 +157,7 @@ func (s *Service) computePresence(m Member, now time.Time) Presence {
 	return PresenceActive
 }
 
+// enrichMembers 为成员列表填充实时推导的 Presence，并对已过期但未落库离场的成员回填离场时间与原因。
 func (s *Service) enrichMembers(members []Member) []Member {
 	now := time.Now().UTC()
 	out := make([]Member, len(members))
@@ -135,6 +173,7 @@ func (s *Service) enrichMembers(members []Member) []Member {
 	return out
 }
 
+// toBrief 将完整成员实体裁剪为用于列表与等待提示的精简摘要。
 func toBrief(m Member) MemberBrief {
 	return MemberBrief{
 		Handle:   m.Handle,
@@ -145,7 +184,7 @@ func toBrief(m Member) MemberBrief {
 	}
 }
 
-// List returns active collaboration rooms filtered by lifecycle and workspace criteria.
+// List 按关闭状态、在线人数、空房策略与工作区路径过滤条件返回协同房间概要列表。
 func (s *Service) List(ctx context.Context, req ListRequest) (ListResponse, error) {
 	rooms, err := s.store.ListRooms(ctx)
 	if err != nil {
@@ -219,7 +258,7 @@ func (s *Service) List(ctx context.Context, req ListRequest) (ListResponse, erro
 	return ListResponse{DaemonVersion: paths.Version, Rooms: summaries}, nil
 }
 
-// Join enters or creates/reopens a room and returns a cold-start context snapshot.
+// Join 加入、新建或重开房间，并返回包含同伴列表、黑板状态与近期历史消息的冷启动快照。
 func (s *Service) Join(ctx context.Context, req JoinRequest) (JoinResponse, error) {
 	rn, err := ParseRoomName(req.Room)
 	if err != nil {
@@ -301,7 +340,7 @@ func (s *Service) Join(ctx context.Context, req JoinRequest) (JoinResponse, erro
 	}, nil
 }
 
-// Leave marks a member offline cleanly.
+// Leave 将指定成员标记为主动离场离线，并广播成员变更通知。
 func (s *Service) Leave(ctx context.Context, req LeaveRequest) (LeaveResponse, error) {
 	rn, err := ParseRoomName(req.Room)
 	if err != nil {
@@ -318,7 +357,7 @@ func (s *Service) Leave(ctx context.Context, req LeaveRequest) (LeaveResponse, e
 	return LeaveResponse{Room: rn.String(), Handle: h.String()}, nil
 }
 
-// Close archives a room non-destructively: marks all members offline and wakes blocked waiters.
+// Close 非破坏性地归档关闭房间：清理成员在线租约、广播唤醒所有挂起等待器并推送房间变更通知。
 func (s *Service) Close(ctx context.Context, req CloseRequest) (CloseResponse, error) {
 	rn, err := ParseRoomName(req.Room)
 	if err != nil {
@@ -336,7 +375,7 @@ func (s *Service) Close(ctx context.Context, req CloseRequest) (CloseResponse, e
 	}, nil
 }
 
-// CloseInactive archives every open room that currently has zero online members.
+// CloseInactive 批量归档当前所有零在线成员的开放房间，并唤醒可能残留的等待器。
 func (s *Service) CloseInactive(ctx context.Context, _ CloseInactiveRequest) (CloseInactiveResponse, error) {
 	rooms, err := s.store.ListRooms(ctx)
 	if err != nil {
@@ -379,7 +418,7 @@ func (s *Service) CloseInactive(ctx context.Context, _ CloseInactiveRequest) (Cl
 	}, nil
 }
 
-// DisconnectSession marks all memberships bound to a closed MCP session offline.
+// DisconnectSession 将绑定到已关闭 MCP 会话的所有成员标记为断线离线，并通知受影响房间刷新。
 func (s *Service) DisconnectSession(ctx context.Context, sessionID string) error {
 	rooms, err := s.store.DisconnectSession(ctx, sessionID)
 	if err != nil {
@@ -391,7 +430,7 @@ func (s *Service) DisconnectSession(ctx context.Context, sessionID string) error
 	return nil
 }
 
-// Who returns live room membership and presence state.
+// Who 查询房间当前成员列表及实时推导的在线态（默认过滤离线成员）。
 func (s *Service) Who(ctx context.Context, req WhoRequest) (WhoResponse, error) {
 	rn, err := ParseRoomName(req.Room)
 	if err != nil {
@@ -420,7 +459,7 @@ func (s *Service) Who(ctx context.Context, req WhoRequest) (WhoResponse, error) 
 	}, nil
 }
 
-// Detail returns a complete read-only room snapshot for inspection and Web UI views.
+// Detail 返回房间的完整只读快照（元数据、成员、黑板、分页消息与对齐事件），供详情接口与 Web 控制台使用。
 func (s *Service) Detail(ctx context.Context, req DetailRequest) (DetailResponse, error) {
 	rn, err := ParseRoomName(req.Room)
 	if err != nil {
@@ -487,7 +526,7 @@ func (s *Service) Detail(ctx context.Context, req DetailRequest) (DetailResponse
 	}, nil
 }
 
-// RecentFeed returns recent cross-room messages across open rooms for global Firehose initial views.
+// RecentFeed 返回所有开放房间的近期跨房消息，用于全局 Firehose 视图首屏加载。
 func (s *Service) RecentFeed(ctx context.Context, limit int) (FeedResponse, error) {
 	msgs, err := s.store.RecentGlobalMessages(ctx, limit)
 	if err != nil {
@@ -502,7 +541,7 @@ func (s *Service) RecentFeed(ctx context.Context, limit int) (FeedResponse, erro
 	}, nil
 }
 
-// Post persists a message, wakes matching L1/L2 waiters or delegates to WakeDispatcher, and returns receipts.
+// Post 持久化房内消息，唤醒匹配的 L1/L2 等待器或按需委派 WakeDispatcher 执行 L3 唤醒，并持久化投递回执。
 func (s *Service) Post(ctx context.Context, req PostRequest) (PostResponse, error) {
 	rn, err := ParseRoomName(req.Room)
 	if err != nil {
@@ -663,7 +702,7 @@ func (s *Service) Post(ctx context.Context, req PostRequest) (PostResponse, erro
 			}
 		}
 
-		// Record any non-mentioned filter=all waiters that this message also woke.
+		// 补充记录未被显式提及、但以 filter=all 订阅而被本消息一并唤醒的等待者。
 		extraWoken := make([]string, 0)
 		for wh := range wokenSet {
 			if _, listed := targetSet[wh]; !listed {
@@ -706,7 +745,7 @@ func (s *Service) Post(ctx context.Context, req PostRequest) (PostResponse, erro
 	}, nil
 }
 
-// Read incrementally reads room messages after a sequence cursor and advances read state.
+// Read 增量拉取指定游标之后的新消息，并在提供成员句柄时推进其阅读游标或续约租约。
 func (s *Service) Read(ctx context.Context, req ReadRequest) (ReadResponse, error) {
 	rn, err := ParseRoomName(req.Room)
 	if err != nil {
@@ -769,7 +808,7 @@ func (s *Service) Read(ctx context.Context, req ReadRequest) (ReadResponse, erro
 	}, nil
 }
 
-// Wait blocks using check-register-recheck until a matching message arrives, the room closes, or timeout elapses.
+// Wait 采用“先查—注册—复查”双检顺序阻塞等待匹配消息、房间关闭或超时返回，消除竞态漏唤醒窗口。
 func (s *Service) Wait(ctx context.Context, req WaitRequest) (WaitResponse, error) {
 	rn, err := ParseRoomName(req.Room)
 	if err != nil {
@@ -891,7 +930,7 @@ func (s *Service) Wait(ctx context.Context, req WaitRequest) (WaitResponse, erro
 			cleanCtx, cancelClean := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 			defer cancelClean()
 			if rNow, rerr := s.store.GetRoom(cleanCtx, rn); rerr == nil && !rNow.Closed {
-				// Only refresh lease if member has not explicitly left or disconnected while waiting.
+				// 仅在成员等待期间未主动离场或断线时才续约租约，避免复活已离线成员。
 				if mNow, merr := s.store.GetMember(cleanCtx, rn, handle); merr == nil && mNow.LeaseExpiresAt != nil {
 					_ = s.store.TouchMember(cleanCtx, rn, handle)
 				}
@@ -900,7 +939,7 @@ func (s *Service) Wait(ctx context.Context, req WaitRequest) (WaitResponse, erro
 		s.notifySync(rn, "waiter")
 	}()
 
-	// Re-check queued messages and room-close state after waiter registration to close TOCTOU windows.
+	// 注册等待器后立即复查已入队消息与关房状态，封堵检查与注册之间的 TOCTOU 竞态窗口。
 	if resp, ok, err := checkQueued(); err != nil {
 		return WaitResponse{}, err
 	} else if ok {
@@ -982,7 +1021,7 @@ func (s *Service) Wait(ctx context.Context, req WaitRequest) (WaitResponse, erro
 	}
 }
 
-// State reads, writes (with optional optimistic version lock), or deletes blackboard entries.
+// State 读取、写入（支持可选乐观锁版本校验）或删除房间共享黑板条目。
 func (s *Service) State(ctx context.Context, req StateRequest) (StateResponse, error) {
 	rn, err := ParseRoomName(req.Room)
 	if err != nil {
@@ -1038,7 +1077,7 @@ func (s *Service) State(ctx context.Context, req StateRequest) (StateResponse, e
 	}
 }
 
-// Resume resets loop guard state for a room.
+// Resume 清零房间的 Loop Guard 连续唤醒计数，解除熔断并按需更新最大唤醒阈值。
 func (s *Service) Resume(ctx context.Context, req ResumeRequest) (ResumeResponse, error) {
 	rn, err := ParseRoomName(req.Room)
 	if err != nil {
@@ -1052,9 +1091,9 @@ func (s *Service) Resume(ctx context.Context, req ResumeRequest) (ResumeResponse
 	return ResumeResponse{Room: rm}, nil
 }
 
-// --- Summon & L3 Wake Coordination Primitives (consumed via narrow port in cmd/agora) ---
+// --- 召唤与 L3 唤醒协同原语（由 cmd/agora 通过窄接口桥接给 harness 域） ---
 
-// CheckSummonTarget validates room/handle invariants before any external spawn side effects run.
+// CheckSummonTarget 在执行任何外部拉起副作用前，预检房间熔断状态与目标句柄占用冲突。
 func (s *Service) CheckSummonTarget(ctx context.Context, roomName, handle string) (string, string, error) {
 	rn, err := ParseRoomName(roomName)
 	if err != nil {
@@ -1083,7 +1122,7 @@ func (s *Service) CheckSummonTarget(ctx context.Context, roomName, handle string
 	return rn.String(), h.String(), nil
 }
 
-// StageSummon pre-registers an offline pending member and appends the handoff message atomically.
+// StageSummon 原子预注册无活跃租约的待入房成员，并追加初始任务交接消息。
 func (s *Service) StageSummon(ctx context.Context, p StageSummonParams) (SummonStaging, Message, error) {
 	rn, err := ParseRoomName(p.Room)
 	if err != nil {
@@ -1127,7 +1166,7 @@ func (s *Service) StageSummon(ctx context.Context, p StageSummonParams) (SummonS
 	return st, msg, nil
 }
 
-// RollbackSummon cleans up pre-registration and orphan handoff message if synchronous startup fails before handshake.
+// RollbackSummon 在召唤同步启动窗口失败且目标尚未入房握手前，回滚预注册成员与孤儿交接消息。
 func (s *Service) RollbackSummon(ctx context.Context, st SummonStaging) error {
 	if err := s.store.RollbackSummon(ctx, st); err != nil {
 		return err
@@ -1136,7 +1175,7 @@ func (s *Service) RollbackSummon(ctx context.Context, st SummonStaging) error {
 	return nil
 }
 
-// BindMemberDriver updates driver/session binding metadata on an existing member.
+// BindMemberDriver 更新既有成员绑定的 L3 驱动名、外部会话 ID、唤醒策略与扩展元数据。
 func (s *Service) BindMemberDriver(ctx context.Context, roomName, handle, drv, extSessionID, wakePolicy string, meta map[string]string) error {
 	rn, err := ParseRoomName(roomName)
 	if err != nil {
@@ -1161,7 +1200,7 @@ func (s *Service) BindMemberDriver(ctx context.Context, roomName, handle, drv, e
 	return nil
 }
 
-// InspectWakeMember fetches live room, member, and waiter status in a single domain call.
+// InspectWakeMember 在单次领域调用中聚合返回目标房间、成员记录与 L1/L2 等待器状态快照。
 func (s *Service) InspectWakeMember(ctx context.Context, roomName, handle string) (WakeMemberSnapshot, error) {
 	rn, err := ParseRoomName(roomName)
 	if err != nil {
@@ -1186,8 +1225,8 @@ func (s *Service) InspectWakeMember(ctx context.Context, roomName, handle string
 	}, nil
 }
 
-// SubscribeTail registers a live message/sync subscriber for CLI tail or SSE streaming.
-// Passing zero RoomName subscribes to all rooms.
+// SubscribeTail 注册实时消息与同步通知订阅句柄，供 CLI tail 或 SSE 推送消费。
+// 传入零值 RoomName 时订阅全部房间的事件。
 func (s *Service) SubscribeTail(rn RoomName) (*TailSub, func()) {
 	sub := &TailSub{
 		ID:   s.nextID.Add(1),
@@ -1205,7 +1244,7 @@ func (s *Service) SubscribeTail(rn RoomName) (*TailSub, func()) {
 	return sub, cancel
 }
 
-// NotifySync broadcasts a lightweight state-change notice from an external domain callback (e.g. Waker).
+// NotifySync 供外部领域回调（如 L3 Waker）广播轻量级房间状态变更通知。
 func (s *Service) NotifySync(rawRoom, reason string) {
 	rn, err := ParseRoomName(rawRoom)
 	if err != nil {
@@ -1214,14 +1253,17 @@ func (s *Service) NotifySync(rawRoom, reason string) {
 	s.notifySync(rn, reason)
 }
 
+// notifySync 向指定房间的尾流订阅者发送轻量级状态同步通知。
 func (s *Service) notifySync(rn RoomName, reason string) {
 	s.broadcastEvent(SyncEvent{Notice: SyncNotice{Room: rn.String(), Reason: reason}})
 }
 
+// broadcastTail 将新落库的消息封装为 MessageEvent 并广播给匹配的尾流订阅者。
 func (s *Service) broadcastTail(msg Message) {
 	s.broadcastEvent(MessageEvent{Message: msg})
 }
 
+// broadcastEvent 在读锁保护下非阻塞投递事件至所有匹配房间（或全房订阅）的尾流通道。
 func (s *Service) broadcastEvent(ev StreamEvent) {
 	evRoom := ev.EventRoom()
 	s.mu.RLock()
@@ -1236,6 +1278,7 @@ func (s *Service) broadcastEvent(ev StreamEvent) {
 	}
 }
 
+// onlinePeers 返回房内除 excludeHandle 外所有当前在线成员的精简摘要。
 func (s *Service) onlinePeers(ctx context.Context, rn RoomName, excludeHandle Handle) ([]MemberBrief, error) {
 	raw, err := s.store.ListMembers(ctx, rn)
 	if err != nil {
@@ -1252,6 +1295,7 @@ func (s *Service) onlinePeers(ctx context.Context, rn RoomName, excludeHandle Ha
 	return out, nil
 }
 
+// addWaiter 在写锁保护下将阻塞等待器登记到对应房间的等待表。
 func (s *Service) addWaiter(w *Waiter) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1261,6 +1305,7 @@ func (s *Service) addWaiter(w *Waiter) {
 	s.waiters[w.Room][w.ID] = w
 }
 
+// removeWaiter 从房间等待表移除已结束的等待器，并在子映射为空时删除顶层房间键以防内存滞留。
 func (s *Service) removeWaiter(w *Waiter) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1272,6 +1317,7 @@ func (s *Service) removeWaiter(w *Waiter) {
 	}
 }
 
+// wakeMatchingWaiters 向房内所有匹配消息唤醒条件的等待器发送非阻塞信号，并返回被唤醒句柄集合。
 func (s *Service) wakeMatchingWaiters(rn RoomName, msg Message) map[string]struct{} {
 	woken := make(map[string]struct{})
 	s.mu.RLock()
@@ -1289,6 +1335,7 @@ func (s *Service) wakeMatchingWaiters(rn RoomName, msg Message) map[string]struc
 	return woken
 }
 
+// allFilterWaiterHandles 收集房内除发送者外所有以 filter=all 挂起的等待者句柄并排序去重。
 func (s *Service) allFilterWaiterHandles(rn RoomName, excludeSender Handle) []string {
 	s.mu.RLock()
 	seen := make(map[string]struct{})
@@ -1306,6 +1353,7 @@ func (s *Service) allFilterWaiterHandles(rn RoomName, excludeSender Handle) []st
 	return out
 }
 
+// notifyAllRoomWaiters 向指定房间内全部挂起等待器发送非阻塞信号（用于关房时立即解除等待）。
 func (s *Service) notifyAllRoomWaiters(rn RoomName) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -1317,6 +1365,7 @@ func (s *Service) notifyAllRoomWaiters(rn RoomName) {
 	}
 }
 
+// resolveTargets 将消息的 Mentions 展开并去重为具体目标句柄列表，其中 "all" 展开为除发送者外的全部成员。
 func resolveTargets(msg Message, members []Member) []string {
 	if len(msg.Mentions) == 0 {
 		return nil
@@ -1344,6 +1393,7 @@ func resolveTargets(msg Message, members []Member) []string {
 	return targets
 }
 
+// messageTriggersWaiter 判断单条消息按唤醒标志、发送者排除与过滤模式是否应触发指定等待者。
 func messageTriggersWaiter(msg Message, handle, filter string) bool {
 	if !msg.Wake || msg.SenderHandle == handle {
 		return false

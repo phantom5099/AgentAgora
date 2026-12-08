@@ -1,3 +1,4 @@
+// 本文件实现房间成员生命周期、会话断线清理、驱动绑定元数据以及召唤预注册/回滚的 SQLite 存储操作。
 package sqlite
 
 import (
@@ -14,6 +15,7 @@ import (
 	"github.com/phantom5099/AgentAgora/app/domain/room"
 )
 
+// scanMember 将单行成员查询结果解码为 room.Member，包含驱动元数据 JSON 与可空时间戳反序列化。
 func scanMember(sc rowScanner) (room.Member, error) {
 	var m room.Member
 	var metaJSON, lastSeenAt, leaseExp, leftAt string
@@ -36,6 +38,7 @@ func scanMember(sc rowScanner) (room.Member, error) {
 	return m, nil
 }
 
+// mergeMeta 将新传入的非空驱动扩展元数据合并覆盖至原有元数据，并序列化为 JSON 字符串。
 func mergeMeta(base, extra map[string]string) (string, error) {
 	merged := make(map[string]string)
 	maps.Copy(merged, base)
@@ -51,6 +54,7 @@ func mergeMeta(base, extra map[string]string) (string, error) {
 	return string(raw), nil
 }
 
+// pickNonEmpty 优先返回非空的新值 val，为空时保留原有值 fallback。
 func pickNonEmpty(val, fallback string) string {
 	if val != "" {
 		return val
@@ -58,6 +62,7 @@ func pickNonEmpty(val, fallback string) string {
 	return fallback
 }
 
+// resolveWakePolicy 计算生效的唤醒策略字符串：显式传入 override 时优先使用，否则沿用既有策略（默认 manual）。
 func resolveWakePolicy(override *room.WakePolicy, existing string) string {
 	if override != nil {
 		return override.String()
@@ -68,7 +73,7 @@ func resolveWakePolicy(override *room.WakePolicy, existing string) string {
 	return room.WakePolicyManual.String()
 }
 
-// JoinMember enters or refreshes a real participant's lease in a room, reopening the room if closed.
+// JoinMember 在房内新建或续约真实参与者的在线租约；若房间已关闭则自动重开，遇到同名活跃会话冲突时返回 room.ErrHandleInUse。
 func (s *Store) JoinMember(ctx context.Context, in room.JoinInput, isWaiting func(rn room.RoomName, h room.Handle) bool) (room.Room, room.Member, error) {
 	rn := in.Room
 	h := in.Handle
@@ -152,6 +157,7 @@ func (s *Store) JoinMember(ctx context.Context, in room.JoinInput, isWaiting fun
 	return rm, member, err
 }
 
+// GetMember 查询房内指定句柄的成员记录，未找到时返回 room.ErrMemberNotFound。
 func (s *Store) GetMember(ctx context.Context, rn room.RoomName, h room.Handle) (room.Member, error) {
 	row := s.db.QueryRowContext(ctx, `
 		SELECT room, handle, session_id, harness, driver, external_session_id, wake_policy, driver_meta_json,
@@ -167,6 +173,7 @@ func (s *Store) GetMember(ctx context.Context, rn room.RoomName, h room.Handle) 
 	return m, err
 }
 
+// ListMembers 按句柄字典序升序列出房内全部成员记录。
 func (s *Store) ListMembers(ctx context.Context, rn room.RoomName) ([]room.Member, error) {
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT room, handle, session_id, harness, driver, external_session_id, wake_policy, driver_meta_json,
@@ -191,6 +198,7 @@ func (s *Store) ListMembers(ctx context.Context, rn room.RoomName) ([]room.Membe
 	return out, rows.Err()
 }
 
+// TouchMember 刷新成员最后活跃时间与在线租约截止时间，并清除旧的离场标记。
 func (s *Store) TouchMember(ctx context.Context, rn room.RoomName, h room.Handle) error {
 	now := time.Now().UTC()
 	_, err := s.db.ExecContext(ctx, `
@@ -200,6 +208,7 @@ func (s *Store) TouchMember(ctx context.Context, rn room.RoomName, h room.Handle
 	return err
 }
 
+// LeaveMember 在事务内将仍持租约的成员标记为主动离场、清空租约并写入 left 生命周期事件；已离线或不存在时幂等返回。
 func (s *Store) LeaveMember(ctx context.Context, rn room.RoomName, h room.Handle) error {
 	roomStr := rn.String()
 	handleStr := h.String()
@@ -245,6 +254,7 @@ func (s *Store) LeaveMember(ctx context.Context, rn room.RoomName, h room.Handle
 	return tx.Commit()
 }
 
+// DisconnectSession 在单事务内将绑定至指定会话 ID 的全部活跃成员置为离线并补记断线或过期因果，返回受影响的房间列表。
 func (s *Store) DisconnectSession(ctx context.Context, sessionID string) ([]room.RoomName, error) {
 	if strings.TrimSpace(sessionID) == "" {
 		return nil, nil
@@ -332,6 +342,7 @@ func (s *Store) DisconnectSession(ctx context.Context, sessionID string) ([]room
 	return rooms, nil
 }
 
+// ListMemberEvents 按消息序号区间查询房内成员离场与关房事件，并反转为按时间正序返回。
 func (s *Store) ListMemberEvents(ctx context.Context, rn room.RoomName, minSeq, maxSeq int64, limit int) ([]room.MemberEvent, error) {
 	if limit <= 0 {
 		limit = 200
@@ -374,6 +385,7 @@ func (s *Store) ListMemberEvents(ctx context.Context, rn room.RoomName, minSeq, 
 	return events, nil
 }
 
+// SetMemberDriverBinding 为既有成员合并更新 L3 驱动名称、外部会话 ID、唤醒策略与扩展元数据。
 func (s *Store) SetMemberDriverBinding(ctx context.Context, rn room.RoomName, h room.Handle, drv, extSessionID string, wakePolicy *room.WakePolicy, meta map[string]string) error {
 	existing, err := s.GetMember(ctx, rn, h)
 	if err != nil {
@@ -394,8 +406,8 @@ func (s *Store) SetMemberDriverBinding(ctx context.Context, rn room.RoomName, h 
 	return err
 }
 
-// StageSummon pre-registers a summoned peer in pending/offline state (no fake active lease)
-// and appends the initial handoff message in a single SQLite transaction.
+// StageSummon 在单个 SQLite 事务内预注册无活跃租约的待入房目标成员（不授予假在线态），
+// 并写入初始任务交接消息与发起者游标更新，返回供同步启动失败时撤销的回滚快照。
 func (s *Store) StageSummon(ctx context.Context, in room.StagedSummonInput) (room.SummonStaging, room.Message, error) {
 	rn := in.Room
 	h := in.Handle
@@ -442,7 +454,7 @@ func (s *Store) StageSummon(ctx context.Context, in room.StagedSummonInput) (roo
 	summary := "summoned via " + drv
 
 	if prev == nil {
-		// Pending summoned members start with empty lease_expires_at until real MCP room_join.
+		// 预注册成员保持 lease_expires_at 为空，直到被召入会话真正调用 MCP room_join 后才获得在线租约。
 		metaJSON, merr := mergeMeta(nil, in.DriverMeta)
 		if merr != nil {
 			return room.SummonStaging{}, room.Message{}, merr
@@ -548,7 +560,7 @@ func (s *Store) StageSummon(ctx context.Context, in room.StagedSummonInput) (roo
 	return st, msg, nil
 }
 
-// RollbackSummon reverts a staged summon if synchronous startup fails before the peer connects.
+// RollbackSummon 在召唤同步启动窗口失败且目标尚未真实入房或发言时，原子回滚预注册成员、孤儿交接消息与发起者游标。
 func (s *Store) RollbackSummon(ctx context.Context, st room.SummonStaging) error {
 	rn := st.Room()
 	h := st.Handle()
@@ -566,7 +578,7 @@ func (s *Store) RollbackSummon(ctx context.Context, st room.SummonStaging) error
 			baselinePosted = prev.LastPostedSeq
 		}
 		if cur.LeaseExpiresAt != nil || cur.SessionID != "" || cur.LastPostedSeq > baselinePosted {
-			// Peer already connected or posted during startup window; preserve live state.
+			// 目标成员已在启动窗口内成功接入或发言，保留其真实活跃状态不做回滚。
 			return nil
 		}
 	}
