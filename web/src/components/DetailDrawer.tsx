@@ -1,5 +1,12 @@
 import { useState } from 'preact/hooks';
-import type { ActiveWake, Member, Message, Room, StateEntry } from '../api/types';
+import {
+  assertNever,
+  type ActiveWake,
+  type Member,
+  type Message,
+  type Room,
+  type StateEntry,
+} from '../api/types';
 import {
   formatFullDateTime,
   formatHarnessLabel,
@@ -10,29 +17,46 @@ import {
   shortenPath,
 } from '../logic/format';
 import { renderMarkdown, tryPrettyJSON } from '../logic/markdown';
-import { buildTopology, type TopologyEdge } from '../logic/topology';
+import { buildTopology, type TopologyEdge, type TopologyNode } from '../logic/topology';
 import { CloseIcon } from './Icons';
+import { useTransientCopiedKey } from './MessageParts';
 
 export type DetailTab = 'members' | 'blackboard';
 
+type ArchiveActionState =
+  | { readonly kind: 'idle' }
+  | { readonly kind: 'confirming' }
+  | { readonly kind: 'submitting' }
+  | { readonly kind: 'failed'; readonly error: string };
+
 interface DetailDrawerProps {
-  room: Room;
-  members: Member[];
-  stateEntries: StateEntry[];
-  messages: Message[];
-  activeWakes: ActiveWake[];
-  activeTab: DetailTab;
-  edgeFilter: { from: string; to: string } | null;
-  onChangeTab: (tab: DetailTab) => void;
-  onSelectEdge: (edge: { from: string; to: string } | null) => void;
-  onArchiveRoom: () => Promise<void>;
-  onClose: () => void;
+  readonly room: Room;
+  readonly members: readonly Member[];
+  readonly stateEntries: readonly StateEntry[];
+  readonly messages: readonly Message[];
+  readonly activeWakes: readonly ActiveWake[];
+  readonly activeTab: DetailTab;
+  readonly edgeFilter: { readonly from: string; readonly to: string } | null;
+  readonly onChangeTab: (tab: DetailTab) => void;
+  readonly onSelectEdge: (edge: { readonly from: string; readonly to: string } | null) => void;
+  readonly onArchiveRoom: () => Promise<void>;
+  readonly onClose: () => void;
 }
 
-function nodeDotColor(status: string): string {
-  if (status === 'busy' || status === 'waking_l3') return 'var(--status-busy)';
-  if (status === 'waiting' || status === 'active') return 'var(--status-online)';
-  return 'transparent';
+function nodeDotColor(status: TopologyNode['status']): string {
+  switch (status) {
+    case 'busy':
+    case 'waking_l3':
+      return 'var(--status-busy)';
+    case 'waiting':
+    case 'active':
+      return 'var(--status-online)';
+    case 'pending':
+    case 'offline':
+      return 'transparent';
+    default:
+      return assertNever(status);
+  }
 }
 
 export function DetailDrawer({
@@ -54,10 +78,8 @@ export function DetailDrawer({
     return first ? new Set([first]) : new Set();
   });
   const [rawKeys, setRawKeys] = useState<Set<string>>(new Set());
-  const [copiedKey, setCopiedKey] = useState('');
-  const [confirmArchive, setConfirmArchive] = useState(false);
-  const [archiving, setArchiving] = useState(false);
-  const [archiveErr, setArchiveErr] = useState('');
+  const { copiedKey, copyText } = useTransientCopiedKey();
+  const [archiveState, setArchiveState] = useState<ArchiveActionState>({ kind: 'idle' });
 
   const wakeByHandle = new Map(activeWakes.map((w) => [w.handle, w]));
   const topo = buildTopology(members, messages, activeWakes);
@@ -81,31 +103,17 @@ export function DetailDrawer({
     });
   };
 
-  const copyValue = (key: string, text: string) => {
-    if (navigator.clipboard) {
-      void navigator.clipboard
-        .writeText(text)
-        .then(() => {
-          setCopiedKey(key);
-          setTimeout(() => setCopiedKey((cur) => (cur === key ? '' : cur)), 1500);
-        })
-        .catch(() => {
-          // Ignore clipboard permission errors in restricted contexts.
-        });
-    }
-  };
-
   const doArchive = async () => {
-    if (archiving) return;
-    setArchiving(true);
-    setArchiveErr('');
+    if (archiveState.kind === 'submitting') return;
+    setArchiveState({ kind: 'submitting' });
     try {
       await onArchiveRoom();
-      setConfirmArchive(false);
+      setArchiveState({ kind: 'idle' });
     } catch (err) {
-      setArchiveErr(err instanceof Error ? err.message : '归档失败');
-    } finally {
-      setArchiving(false);
+      setArchiveState({
+        kind: 'failed',
+        error: err instanceof Error ? err.message : '归档失败',
+      });
     }
   };
 
@@ -282,6 +290,7 @@ export function DetailDrawer({
                   const st = memberStatusView(m, wakeByHandle.get(m.handle));
                   const harnessLabel = formatHarnessLabel(m.handle, m.harness);
                   const isOpen = expandedMembers.has(m.handle);
+                  const exitSuffix = st.kind === 'offline' && st.exitTime ? ` · ${st.exitTime}` : '';
 
                   return (
                     <div class="member-item" key={m.handle}>
@@ -306,7 +315,7 @@ export function DetailDrawer({
                           }
                         >
                           {st.label}
-                          {st.exitTime ? ` · ${st.exitTime}` : ''} {isOpen ? '▾' : '▸'}
+                          {exitSuffix} {isOpen ? '▾' : '▸'}
                         </span>
                       </button>
 
@@ -359,7 +368,9 @@ export function DetailDrawer({
               </div>
             )}
 
-            {archiveErr ? <div class="inline-error">{archiveErr}</div> : null}
+            {archiveState.kind === 'failed' ? (
+              <div class="inline-error">{archiveState.error}</div>
+            ) : null}
           </div>
 
           <div class="drawer-footer">
@@ -367,29 +378,30 @@ export function DetailDrawer({
               连续唤醒 {room.consecutive_wakes} / {room.max_hops} 轮
             </span>
             {!room.closed ? (
-              confirmArchive ? (
+              archiveState.kind === 'confirming' || archiveState.kind === 'submitting' ? (
                 <div style="display:flex;gap:6px">
                   <button
                     type="button"
                     class="archive-btn"
-                    onClick={() => setConfirmArchive(false)}
+                    disabled={archiveState.kind === 'submitting'}
+                    onClick={() => setArchiveState({ kind: 'idle' })}
                   >
                     取消
                   </button>
                   <button
                     type="button"
                     class="archive-btn danger"
-                    disabled={archiving}
+                    disabled={archiveState.kind === 'submitting'}
                     onClick={() => void doArchive()}
                   >
-                    {archiving ? '归档中…' : '确认归档'}
+                    {archiveState.kind === 'submitting' ? '归档中…' : '确认归档'}
                   </button>
                 </div>
               ) : (
                 <button
                   type="button"
                   class="archive-btn"
-                  onClick={() => setConfirmArchive(true)}
+                  onClick={() => setArchiveState({ kind: 'confirming' })}
                 >
                   归档此房间
                 </button>
@@ -455,7 +467,7 @@ export function DetailDrawer({
                           <button
                             type="button"
                             class="link-btn"
-                            onClick={() => copyValue(entry.key, entry.value)}
+                            onClick={() => copyText(entry.key, entry.value)}
                           >
                             {copiedKey === entry.key ? '已复制' : '复制'}
                           </button>

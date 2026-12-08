@@ -1,3 +1,4 @@
+// 本文件实现房间消息持久化、投递回执更新、增量/分页读取以及成员阅读与投递游标推进的 SQLite 存储操作。
 package sqlite
 
 import (
@@ -7,12 +8,12 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/phantom5099/AgentAgora/app/domain/room"
 )
 
+// scanMessage 将单行消息查询结果解码为 room.Message，并反序列化 mentions、refs 与 receipts JSON 字段。
 func scanMessage(sc rowScanner) (room.Message, error) {
 	var m room.Message
 	var mentionsJSON, refsJSON, receiptsJSON, createdAt string
@@ -23,42 +24,43 @@ func scanMessage(sc rowScanner) (room.Message, error) {
 	); err != nil {
 		return room.Message{}, err
 	}
-	_ = json.Unmarshal([]byte(mentionsJSON), &m.Mentions)
-	_ = json.Unmarshal([]byte(refsJSON), &m.Refs)
+	if mentionsJSON != "" && mentionsJSON != "[]" {
+		if err := json.Unmarshal([]byte(mentionsJSON), &m.Mentions); err != nil {
+			return room.Message{}, fmt.Errorf("decode mentions_json for #%s seq %d: %w", m.Room, m.Seq, err)
+		}
+	}
+	if refsJSON != "" && refsJSON != "[]" {
+		if err := json.Unmarshal([]byte(refsJSON), &m.Refs); err != nil {
+			return room.Message{}, fmt.Errorf("decode refs_json for #%s seq %d: %w", m.Room, m.Seq, err)
+		}
+	}
 	if receiptsJSON != "" && receiptsJSON != "[]" {
-		_ = json.Unmarshal([]byte(receiptsJSON), &m.Receipts)
+		if err := json.Unmarshal([]byte(receiptsJSON), &m.Receipts); err != nil {
+			return room.Message{}, fmt.Errorf("decode receipts_json for #%s seq %d: %w", m.Room, m.Seq, err)
+		}
 	}
 	m.Wake = wake != 0
 	m.CreatedAt = parseTime(createdAt)
 	return m, nil
 }
 
-func (s *Store) PostMessage(ctx context.Context, req room.PostRequest) (room.Message, room.Room, bool, error) {
-	rn, err := room.NormalizeRoom(req.Room)
-	if err != nil {
-		return room.Message{}, room.Room{}, false, err
-	}
-	h, err := room.NormalizeHandle(req.Handle)
-	if err != nil {
-		return room.Message{}, room.Room{}, false, err
-	}
-	body := strings.TrimSpace(req.Body)
-	if body == "" {
-		return room.Message{}, room.Room{}, false, fmt.Errorf("%w: message body cannot be empty", room.ErrInvalidArgument)
-	}
+// PostMessage 在单事务内确保房间与发送者存在、推进房间单调序号、执行 Loop Guard 判定、写入消息并刷新发送者游标与租约。
+func (s *Store) PostMessage(ctx context.Context, in room.PostInput) (room.Message, room.Room, bool, error) {
+	rn := in.Room.String()
+	h := in.Handle.String()
 
-	wake := true
-	if req.Wake != nil {
-		wake = *req.Wake
+	mentionsJSON, err := json.Marshal(in.Mentions)
+	if err != nil {
+		return room.Message{}, room.Room{}, false, fmt.Errorf("encode mentions_json: %w", err)
 	}
-
-	mentions := room.ParseMentions(body, req.Mentions, h)
-	mentionsJSON, _ := json.Marshal(mentions)
-	refs := req.Refs
+	refs := in.Refs
 	if refs == nil {
 		refs = []room.Ref{}
 	}
-	refsJSON, _ := json.Marshal(refs)
+	refsJSON, err := json.Marshal(refs)
+	if err != nil {
+		return room.Message{}, room.Room{}, false, fmt.Errorf("encode refs_json: %w", err)
+	}
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -88,7 +90,7 @@ func (s *Store) PostMessage(ctx context.Context, req room.PostRequest) (room.Mes
 	rm.Closed = false
 	rm.UpdatedAt = now
 
-	senderHarness := req.Harness
+	senderHarness := in.Harness
 	var existingHarness string
 	err = tx.QueryRowContext(ctx, `SELECT harness FROM members WHERE room = ? AND handle = ?`, rn, h).Scan(&existingHarness)
 	switch {
@@ -99,7 +101,7 @@ func (s *Store) PostMessage(ctx context.Context, req room.PostRequest) (room.Mes
 				read_seq, last_delivered_seq, last_posted_seq,
 				last_seen_at, lease_expires_at
 			) VALUES (?, ?, ?, ?, '', '', ?, 0, 0, ?, ?)
-		`, rn, h, req.SessionID, senderHarness, rm.Seq, nowStr, fmtTime(now.Add(room.DefaultLease)))
+		`, rn, h, in.SessionID, senderHarness, rm.Seq, nowStr, fmtTime(now.Add(room.DefaultLease)))
 		if err != nil {
 			return room.Message{}, room.Room{}, false, err
 		}
@@ -109,14 +111,14 @@ func (s *Store) PostMessage(ctx context.Context, req room.PostRequest) (room.Mes
 		senderHarness = existingHarness
 	}
 
-	if req.ResetLoopGuard {
+	if in.ResetLoopGuard {
 		rm.ConsecutiveWakes = 0
 	}
 
 	rm.Seq++
 	suppressed := false
-	effectiveWake := wake
-	if wake {
+	effectiveWake := in.Wake
+	if in.Wake {
 		if rm.IsLoopGuardPaused() {
 			effectiveWake = false
 			suppressed = true
@@ -143,7 +145,7 @@ func (s *Store) PostMessage(ctx context.Context, req room.PostRequest) (room.Mes
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO messages (room, seq, sender_handle, sender_harness, body, mentions_json, refs_json, wake, created_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`, rn, rm.Seq, h, senderHarness, body, string(mentionsJSON), string(refsJSON), wakeInt, nowStr); err != nil {
+	`, rn, rm.Seq, h, senderHarness, in.Body, string(mentionsJSON), string(refsJSON), wakeInt, nowStr); err != nil {
 		return room.Message{}, room.Room{}, false, err
 	}
 
@@ -166,8 +168,8 @@ func (s *Store) PostMessage(ctx context.Context, req room.PostRequest) (room.Mes
 		Room:          rn,
 		SenderHandle:  h,
 		SenderHarness: senderHarness,
-		Body:          body,
-		Mentions:      mentions,
+		Body:          in.Body,
+		Mentions:      in.Mentions,
 		Refs:          refs,
 		Wake:          effectiveWake,
 		CreatedAt:     now,
@@ -175,7 +177,8 @@ func (s *Store) PostMessage(ctx context.Context, req room.PostRequest) (room.Mes
 	return msg, rm, suppressed, nil
 }
 
-func (s *Store) UpdateMessageReceipts(ctx context.Context, roomName string, seq int64, receipts []room.DeliveryReceipt) error {
+// UpdateMessageReceipts 将消息投递与唤醒处置回执序列化写回指定消息记录的 receipts_json 列。
+func (s *Store) UpdateMessageReceipts(ctx context.Context, rn room.RoomName, seq int64, receipts []room.DeliveryReceipt) error {
 	if len(receipts) == 0 {
 		return nil
 	}
@@ -185,15 +188,12 @@ func (s *Store) UpdateMessageReceipts(ctx context.Context, roomName string, seq 
 	}
 	_, err = s.db.ExecContext(ctx, `
 		UPDATE messages SET receipts_json = ? WHERE room = ? AND seq = ?
-	`, string(raw), roomName, seq)
+	`, string(raw), rn.String(), seq)
 	return err
 }
 
-func (s *Store) ReadMessages(ctx context.Context, roomName string, afterSeq int64, limit int) ([]room.Message, int64, bool, error) {
-	rn, err := room.NormalizeRoom(roomName)
-	if err != nil {
-		return nil, 0, false, err
-	}
+// ReadMessages 读取房内序号严格大于 afterSeq 的增量消息，同时返回房间最新序号及是否受 limit 截断标志。
+func (s *Store) ReadMessages(ctx context.Context, rn room.RoomName, afterSeq int64, limit int) ([]room.Message, int64, bool, error) {
 	rm, err := s.GetRoom(ctx, rn)
 	if err != nil {
 		return nil, 0, false, err
@@ -208,7 +208,7 @@ func (s *Store) ReadMessages(ctx context.Context, roomName string, afterSeq int6
 		SELECT seq, room, sender_handle, sender_harness, body, mentions_json, refs_json, receipts_json, wake, created_at
 		FROM messages WHERE room = ? AND seq > ?
 		ORDER BY seq ASC LIMIT ?
-	`, rn, afterSeq, limit+1)
+	`, rn.String(), afterSeq, limit+1)
 	if err != nil {
 		return nil, rm.Seq, false, err
 	}
@@ -232,7 +232,8 @@ func (s *Store) ReadMessages(ctx context.Context, roomName string, afterSeq int6
 	return msgs, rm.Seq, hasMore, nil
 }
 
-func (s *Store) RecentMessages(ctx context.Context, roomName string, beforeSeq int64, limit int) ([]room.Message, bool, error) {
+// RecentMessages 倒序拉取近期消息（支持 beforeSeq 向上翻页）并反转为序号升序返回，同时报告是否还有更早历史。
+func (s *Store) RecentMessages(ctx context.Context, rn room.RoomName, beforeSeq int64, limit int) ([]room.Message, bool, error) {
 	if limit <= 0 {
 		limit = 15
 	} else if limit > 200 {
@@ -246,12 +247,12 @@ func (s *Store) RecentMessages(ctx context.Context, roomName string, beforeSeq i
 		rows, err = s.db.QueryContext(ctx, `
 			SELECT seq, room, sender_handle, sender_harness, body, mentions_json, refs_json, receipts_json, wake, created_at
 			FROM messages WHERE room = ? AND seq < ? ORDER BY seq DESC LIMIT ?
-		`, roomName, beforeSeq, limit+1)
+		`, rn.String(), beforeSeq, limit+1)
 	} else {
 		rows, err = s.db.QueryContext(ctx, `
 			SELECT seq, room, sender_handle, sender_harness, body, mentions_json, refs_json, receipts_json, wake, created_at
 			FROM messages WHERE room = ? ORDER BY seq DESC LIMIT ?
-		`, roomName, limit+1)
+		`, rn.String(), limit+1)
 	}
 	if err != nil {
 		return nil, false, err
@@ -277,6 +278,7 @@ func (s *Store) RecentMessages(ctx context.Context, roomName string, beforeSeq i
 	return msgs, hasMore, nil
 }
 
+// RecentGlobalMessages 跨所有未关闭房间按全局写入顺序拉取近期消息，反转为时间正序供 Firehose 视图消费。
 func (s *Store) RecentGlobalMessages(ctx context.Context, limit int) ([]room.Message, error) {
 	if limit <= 0 {
 		limit = 50
@@ -311,7 +313,8 @@ func (s *Store) RecentGlobalMessages(ctx context.Context, limit int) ([]room.Mes
 	return msgs, nil
 }
 
-func (s *Store) AdvanceCursor(ctx context.Context, roomName, handle string, seq int64, delivered bool) error {
+// AdvanceCursor 单调推进成员的 read_seq（delivered 为真时同步推进 last_delivered_seq）并刷新活跃租约。
+func (s *Store) AdvanceCursor(ctx context.Context, rn room.RoomName, h room.Handle, seq int64, delivered bool) error {
 	now := time.Now().UTC()
 	nowStr := fmtTime(now)
 	expStr := fmtTime(now.Add(room.DefaultLease))
@@ -322,7 +325,7 @@ func (s *Store) AdvanceCursor(ctx context.Context, roomName, handle string, seq 
 				last_delivered_seq = CASE WHEN last_delivered_seq < ? THEN ? ELSE last_delivered_seq END,
 				last_seen_at = ?, lease_expires_at = ?, left_at = '', leave_reason = ''
 			WHERE room = ? AND handle = ?
-		`, seq, seq, seq, seq, nowStr, expStr, roomName, handle)
+		`, seq, seq, seq, seq, nowStr, expStr, rn.String(), h.String())
 		return err
 	}
 	_, err := s.db.ExecContext(ctx, `
@@ -330,6 +333,6 @@ func (s *Store) AdvanceCursor(ctx context.Context, roomName, handle string, seq 
 		SET read_seq = CASE WHEN read_seq < ? THEN ? ELSE read_seq END,
 			last_seen_at = ?, lease_expires_at = ?, left_at = '', leave_reason = ''
 		WHERE room = ? AND handle = ?
-	`, seq, seq, nowStr, expStr, roomName, handle)
+	`, seq, seq, nowStr, expStr, rn.String(), h.String())
 	return err
 }

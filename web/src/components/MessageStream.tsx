@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
-import type { ActiveWake, Member, MemberEvent, Message, Ref, Room } from '../api/types';
+import type { ActiveWake, Member, MemberEvent, Message, Room } from '../api/types';
 import {
   avatarLetter,
   avatarToneClass,
@@ -11,7 +11,7 @@ import {
   formatMemberEventText,
   formatReadWatermark,
   isLoopGuardPaused,
-  isSafeHttpUrl,
+  isSummonMessage,
   normalizeHandleInput,
   shouldFoldBody,
   summarizeWakeReceipts,
@@ -19,28 +19,29 @@ import {
 } from '../logic/format';
 import { renderMarkdown } from '../logic/markdown';
 import { messageMatchesEdge } from '../logic/topology';
-import { BoltIcon, CommitIcon, FileIcon, LinkIcon, PaperclipIcon, WarnIcon } from './Icons';
+import { PaperclipIcon, WarnIcon } from './Icons';
+import { RefStrip, useTransientCopiedKey, WakeReceiptsBar } from './MessageParts';
 
 interface MessageStreamProps {
-  room: Room;
-  members: Member[];
-  messages: Message[];
-  events: MemberEvent[];
-  activeWakes: ActiveWake[];
-  hasMoreHistory: boolean;
-  loadingMore: boolean;
-  loadMoreError: string;
-  detailOpen: boolean;
-  edgeFilter: { from: string; to: string } | null;
-  onToggleDetail: () => void;
-  onClearEdgeFilter: () => void;
-  onLoadMore: () => Promise<void>;
-  onResumeRoom: () => Promise<void>;
-  onSendMessage: (payload: {
-    handle: string;
-    body: string;
-    wake: boolean;
-    resetLoopGuard: boolean;
+  readonly room: Room;
+  readonly members: readonly Member[];
+  readonly messages: readonly Message[];
+  readonly events: readonly MemberEvent[];
+  readonly activeWakes: readonly ActiveWake[];
+  readonly hasMoreHistory: boolean;
+  readonly loadingMore: boolean;
+  readonly loadMoreError: string;
+  readonly detailOpen: boolean;
+  readonly edgeFilter: { readonly from: string; readonly to: string } | null;
+  readonly onToggleDetail: () => void;
+  readonly onClearEdgeFilter: () => void;
+  readonly onLoadMore: () => Promise<boolean>;
+  readonly onResumeRoom: () => Promise<void>;
+  readonly onSendMessage: (payload: {
+    readonly handle: string;
+    readonly body: string;
+    readonly wake: boolean;
+    readonly resetLoopGuard: boolean;
   }) => Promise<void>;
 }
 
@@ -51,16 +52,9 @@ function loadSavedHandle(): string {
     const saved = localStorage.getItem(HUMAN_HANDLE_KEY);
     if (saved && saved.trim()) return saved.trim();
   } catch {
-    // Ignore storage restriction.
+    return 'human';
   }
   return 'human';
-}
-
-function refIcon(kind: string) {
-  const k = kind.toLowerCase();
-  if (k === 'commit' || k === 'pr') return <CommitIcon />;
-  if (k === 'url' || k === 'link') return <LinkIcon />;
-  return <FileIcon />;
 }
 
 export function MessageStream({
@@ -83,7 +77,7 @@ export function MessageStream({
   const paused = isLoopGuardPaused(room);
   const [expandedBodies, setExpandedBodies] = useState<Set<number>>(new Set());
   const [expandedRefs, setExpandedRefs] = useState<Set<number>>(new Set());
-  const [copiedKey, setCopiedKey] = useState<string>('');
+  const { copiedKey, copyText } = useTransientCopiedKey();
 
   // Composer state
   const [composerOpen, setComposerOpen] = useState(paused);
@@ -97,8 +91,21 @@ export function MessageStream({
 
   const scrollRef = useRef<HTMLDivElement>(null);
   const stickToBottomRef = useRef(true);
-  const prevRoomRef = useRef(room.name);
-  const prevLastSeqRef = useRef(messages[messages.length - 1]?.seq ?? 0);
+  const activeRoomRef = useRef(room.name);
+  const loadMoreRafRef = useRef<number | null>(null);
+
+  const cancelPendingRaf = () => {
+    if (loadMoreRafRef.current !== null) {
+      window.cancelAnimationFrame(loadMoreRafRef.current);
+      loadMoreRafRef.current = null;
+    }
+  };
+
+  useEffect(() => {
+    return () => {
+      cancelPendingRaf();
+    };
+  }, []);
 
   useEffect(() => {
     if (paused) {
@@ -110,12 +117,15 @@ export function MessageStream({
   }, [paused, room.name]);
 
   useEffect(() => {
-    if (prevRoomRef.current !== room.name) {
-      prevRoomRef.current = room.name;
+    if (activeRoomRef.current !== room.name) {
+      activeRoomRef.current = room.name;
+      cancelPendingRaf();
       setExpandedBodies(new Set());
       setExpandedRefs(new Set());
       setDraft('');
       setSendErr('');
+      setSending(false);
+      setResuming(false);
       setComposerOpen(isLoopGuardPaused(room));
       stickToBottomRef.current = true;
     }
@@ -123,13 +133,9 @@ export function MessageStream({
 
   useEffect(() => {
     const el = scrollRef.current;
-    const latestSeq = messages[messages.length - 1]?.seq ?? 0;
-    if (el && (stickToBottomRef.current || latestSeq > prevLastSeqRef.current)) {
-      if (stickToBottomRef.current) {
-        el.scrollTop = el.scrollHeight;
-      }
+    if (el && stickToBottomRef.current) {
+      el.scrollTop = el.scrollHeight;
     }
-    prevLastSeqRef.current = latestSeq;
   }, [messages, events.length, room.name]);
 
   const handleScroll = () => {
@@ -140,30 +146,22 @@ export function MessageStream({
   };
 
   const handleLoadMoreClick = async () => {
+    const originRoom = room.name;
     const el = scrollRef.current;
     const prevHeight = el?.scrollHeight ?? 0;
     stickToBottomRef.current = false;
-    await onLoadMore();
-    requestAnimationFrame(() => {
-      if (el) {
-        const delta = el.scrollHeight - prevHeight;
-        if (delta > 0) el.scrollTop += delta;
+    const loaded = await onLoadMore();
+    if (!loaded || activeRoomRef.current !== originRoom) return;
+    cancelPendingRaf();
+    loadMoreRafRef.current = window.requestAnimationFrame(() => {
+      loadMoreRafRef.current = null;
+      if (activeRoomRef.current !== originRoom) return;
+      const curEl = scrollRef.current;
+      if (curEl) {
+        const delta = curEl.scrollHeight - prevHeight;
+        if (delta > 0) curEl.scrollTop += delta;
       }
     });
-  };
-
-  const copyText = (key: string, text: string) => {
-    if (navigator.clipboard) {
-      void navigator.clipboard
-        .writeText(text)
-        .then(() => {
-          setCopiedKey(key);
-          setTimeout(() => setCopiedKey((cur) => (cur === key ? '' : cur)), 1500);
-        })
-        .catch(() => {
-          // Ignore clipboard permission errors in restricted contexts.
-        });
-    }
   };
 
   const insertMention = (target: string) => {
@@ -172,6 +170,7 @@ export function MessageStream({
   };
 
   const submitMessage = async () => {
+    const originRoom = room.name;
     const body = draft.trim();
     const normHandle = normalizeHandleInput(handle) || 'human';
     if (!body || sending) return;
@@ -187,35 +186,49 @@ export function MessageStream({
       try {
         localStorage.setItem(HUMAN_HANDLE_KEY, normHandle);
       } catch {
-        // Ignore storage failure.
+        // Ignore storage restriction when persisting handle preference.
+        void 0;
       }
-      setDraft('');
-      stickToBottomRef.current = true;
+      if (activeRoomRef.current === originRoom) {
+        setDraft('');
+        stickToBottomRef.current = true;
+      }
     } catch (err) {
-      setSendErr(err instanceof Error ? err.message : '发送失败');
+      if (activeRoomRef.current === originRoom) {
+        setSendErr(err instanceof Error ? err.message : '发送失败');
+      }
     } finally {
-      setSending(false);
+      if (activeRoomRef.current === originRoom) {
+        setSending(false);
+      }
     }
   };
 
   const handleResume = async () => {
+    const originRoom = room.name;
     if (resuming) return;
     setResuming(true);
     setSendErr('');
     try {
       await onResumeRoom();
     } catch (err) {
-      setSendErr(err instanceof Error ? err.message : '恢复失败');
+      if (activeRoomRef.current === originRoom) {
+        setSendErr(err instanceof Error ? err.message : '恢复失败');
+      }
     } finally {
-      setResuming(false);
+      if (activeRoomRef.current === originRoom) {
+        setResuming(false);
+      }
     }
   };
 
-  const timelineItems: TimelineItem[] = edgeFilter
-    ? messages
-        .filter((m) => messageMatchesEdge(m, edgeFilter))
-        .map((m) => ({ kind: 'message' as const, key: `msg-${m.seq}`, message: m }))
-    : buildRoomTimeline(messages, events, members, hasMoreHistory);
+  const timelineItems: TimelineItem[] = buildRoomTimeline(
+    messages,
+    events,
+    members,
+    hasMoreHistory,
+    edgeFilter ? (m) => messageMatchesEdge(m, edgeFilter) : undefined,
+  );
 
   const avatarMembers = members
     .filter((m) => m.presence !== 'offline')
@@ -223,40 +236,6 @@ export function MessageStream({
     .slice(0, 3);
 
   const readWatermark = formatReadWatermark(members, room.seq);
-
-  const renderRefStrip = (msgSeq: number, ref: Ref, idx: number) => {
-    const key = `${msgSeq}-${idx}`;
-    const isUrl = (ref.kind.toLowerCase() === 'url' || ref.kind.toLowerCase() === 'link') && isSafeHttpUrl(ref.target);
-    if (isUrl) {
-      return (
-        <a
-          key={key}
-          class="ref-strip"
-          href={ref.target}
-          target="_blank"
-          rel="noopener noreferrer"
-        >
-          {refIcon(ref.kind)}
-          <span class="ref-path">{ref.target}</span>
-          {ref.note ? <span class="ref-note">{ref.note}</span> : null}
-        </a>
-      );
-    }
-    return (
-      <button
-        type="button"
-        key={key}
-        class="ref-strip"
-        title="点击复制路径"
-        onClick={() => copyText(key, ref.target)}
-      >
-        {refIcon(ref.kind)}
-        <span class="ref-path">{ref.target}</span>
-        {ref.note ? <span class="ref-note">{ref.note}</span> : null}
-        {copiedKey === key ? <span class="ref-copied">已复制</span> : null}
-      </button>
-    );
-  };
 
   const mentionCandidates = members
     .map((m) => m.handle)
@@ -381,10 +360,9 @@ export function MessageStream({
               const harnessLabel = formatHarnessLabel(msg.sender_handle, msg.sender_harness);
               const { foldable, lineCount } = shouldFoldBody(msg.body);
               const bodyExpanded = expandedBodies.has(msg.seq);
-              const refs = msg.refs ?? [];
-              const refsCollapsed = refs.length >= 3 && !expandedRefs.has(msg.seq);
-              const isSummonHandoff =
-                msg.sender_handle === 'summon' && msg.sender_harness === 'system';
+              const refsCollapsed = msg.refs.length >= 3 && !expandedRefs.has(msg.seq);
+              const firstRef = msg.refs[0];
+              const isSummonHandoff = isSummonMessage(msg);
               const wakeSummary = summarizeWakeReceipts(msg);
 
               return (
@@ -397,7 +375,7 @@ export function MessageStream({
                       <div class="msg-head-left">
                         <span class="sender-name">{msg.sender_handle}</span>
                         {harnessLabel ? <span class="sender-harness">{harnessLabel}</span> : null}
-                        {msg.mentions && msg.mentions.length > 0 ? (
+                        {msg.mentions.length > 0 ? (
                           <span class="route-arrow">
                             →{' '}
                             <span class="route-target">
@@ -438,9 +416,9 @@ export function MessageStream({
                       </button>
                     ) : null}
 
-                    {refs.length > 0 ? (
+                    {msg.refs.length > 0 ? (
                       <div class="refs-group">
-                        {refsCollapsed ? (
+                        {refsCollapsed && firstRef ? (
                           <button
                             type="button"
                             class="ref-strip"
@@ -450,15 +428,25 @@ export function MessageStream({
                           >
                             <PaperclipIcon />
                             <span>
-                              附带 <strong>{refs.length} 处代码引用</strong>
+                              附带 <strong>{msg.refs.length} 处代码引用</strong>
                             </span>
-                            <span class="ref-note">{refs[0].target} 等</span>
+                            <span class="ref-note">{firstRef.target} 等</span>
                             <span>▸</span>
                           </button>
                         ) : (
                           <>
-                            {refs.map((ref, idx) => renderRefStrip(msg.seq, ref, idx))}
-                            {refs.length >= 3 ? (
+                            {msg.refs.map((refItem, idx) => {
+                              const copyId = `${msg.seq}-${idx}`;
+                              return (
+                                <RefStrip
+                                  key={copyId}
+                                  refItem={refItem}
+                                  copied={copiedKey === copyId}
+                                  onCopy={(target) => copyText(copyId, target)}
+                                />
+                              );
+                            })}
+                            {msg.refs.length >= 3 ? (
                               <button
                                 type="button"
                                 class="expand-link"
@@ -478,21 +466,7 @@ export function MessageStream({
                       </div>
                     ) : null}
 
-                    {wakeSummary.segments.length > 0 ? (
-                      <div class="wake-strip">
-                        {wakeSummary.segments.map((seg, idx) => (
-                          <span
-                            key={`${seg.kind}-${idx}`}
-                            class={`wake-seg wake-${seg.tone}`}
-                            title={seg.title}
-                          >
-                            {idx > 0 ? <span class="wake-sep">·</span> : null}
-                            {seg.tone === 'woken' && idx === 0 ? <BoltIcon /> : null}
-                            <span>{seg.text}</span>
-                          </span>
-                        ))}
-                      </div>
-                    ) : null}
+                    <WakeReceiptsBar segments={wakeSummary.segments} />
                   </div>
                 </article>
               );
@@ -541,7 +515,7 @@ export function MessageStream({
                   class="handle-input"
                   value={handle}
                   aria-label="发言者名称"
-                  onInput={(e) => setHandle((e.target as HTMLInputElement).value)}
+                  onInput={(e) => setHandle(e.currentTarget.value)}
                 />
                 <span>身份介入</span>
               </div>
@@ -567,7 +541,7 @@ export function MessageStream({
               value={draft}
               placeholder={`向 #${room.name} 发送消息…（Ctrl+Enter 发送）`}
               autoFocus
-              onInput={(e) => setDraft((e.target as HTMLTextAreaElement).value)}
+              onInput={(e) => setDraft(e.currentTarget.value)}
               onKeyDown={(e) => {
                 if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
                   e.preventDefault();
@@ -584,7 +558,7 @@ export function MessageStream({
                   <input
                     type="checkbox"
                     checked={wakePeers}
-                    onChange={(e) => setWakePeers((e.target as HTMLInputElement).checked)}
+                    onChange={(e) => setWakePeers(e.currentTarget.checked)}
                   />
                   <span>唤醒被提及成员</span>
                 </label>
@@ -593,7 +567,7 @@ export function MessageStream({
                     <input
                       type="checkbox"
                       checked={resetGuard}
-                      onChange={(e) => setResetGuard((e.target as HTMLInputElement).checked)}
+                      onChange={(e) => setResetGuard(e.currentTarget.checked)}
                     />
                     <span>同时重置循环熔断计数</span>
                   </label>

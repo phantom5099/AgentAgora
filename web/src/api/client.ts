@@ -1,3 +1,14 @@
+import {
+  parseApiErrorMessage,
+  parseListDriversResponse,
+  parseListRoomsResponse,
+  parseMessageFrame,
+  parsePostMessageResponse,
+  parseRecentMessagesResponse,
+  parseRoomDetailResponse,
+  parseRoomEnvelope,
+  parseSyncEventFrame,
+} from './parse';
 import type {
   ListDriversResponse,
   ListRoomsResponse,
@@ -20,19 +31,55 @@ export class ApiError extends Error {
   }
 }
 
-async function requestJSON<T>(url: string, init?: RequestInit): Promise<T> {
+export function isAbortError(err: unknown): boolean {
+  if (err instanceof DOMException) {
+    return err.name === 'AbortError';
+  }
+  if (err instanceof Error) {
+    return err.name === 'AbortError';
+  }
+  return false;
+}
+
+function withOptionalSignal(signal?: AbortSignal): RequestInit | undefined {
+  return signal !== undefined ? { signal } : undefined;
+}
+
+async function requestJSON<T>(
+  url: string,
+  parser: (raw: unknown) => T,
+  init?: RequestInit,
+): Promise<T> {
   const res = await fetch(url, init);
   if (!res.ok) {
     let msg = `HTTP ${res.status}`;
     try {
-      const data = (await res.json()) as { error?: string };
-      if (data?.error) msg = data.error;
-    } catch {
-      // Fallback to HTTP status line when response is not JSON.
+      const rawErr: unknown = await res.json();
+      const parsedMsg = parseApiErrorMessage(rawErr);
+      if (parsedMsg) msg = parsedMsg;
+    } catch (err) {
+      if (isAbortError(err)) throw err;
+      msg = `HTTP ${res.status}`;
     }
     throw new ApiError(res.status, msg);
   }
-  return (await res.json()) as T;
+  const payload: unknown = await res.json();
+  return parser(payload);
+}
+
+function postJSON<T>(
+  url: string,
+  body: unknown,
+  parser: (raw: unknown) => T,
+  signal?: AbortSignal,
+): Promise<T> {
+  const init: RequestInit = {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+    ...(signal !== undefined ? { signal } : {}),
+  };
+  return requestJSON(url, parser, init);
 }
 
 export function fetchRooms(
@@ -44,7 +91,7 @@ export function fetchRooms(
   if (opts.includeClosed) q.set('include_closed', '1');
   if (opts.workspace) q.set('workspace', opts.workspace);
   const qs = q.toString();
-  return requestJSON<ListRoomsResponse>(`/api/v1/rooms${qs ? `?${qs}` : ''}`, { signal });
+  return requestJSON(`/api/v1/rooms${qs ? `?${qs}` : ''}`, parseListRoomsResponse, withOptionalSignal(signal));
 }
 
 export function fetchRoomDetail(
@@ -56,52 +103,48 @@ export function fetchRoomDetail(
   if (opts.limit && opts.limit > 0) q.set('limit', String(opts.limit));
   if (opts.beforeSeq && opts.beforeSeq > 0) q.set('before_seq', String(opts.beforeSeq));
   const qs = q.toString();
-  return requestJSON<RoomDetailResponse>(
+  return requestJSON(
     `/api/v1/rooms/${encodeURIComponent(roomName)}${qs ? `?${qs}` : ''}`,
-    { signal },
+    parseRoomDetailResponse,
+    withOptionalSignal(signal),
   );
 }
 
 export function fetchDrivers(signal?: AbortSignal): Promise<ListDriversResponse> {
-  return requestJSON<ListDriversResponse>('/api/v1/drivers', { signal });
+  return requestJSON('/api/v1/drivers', parseListDriversResponse, withOptionalSignal(signal));
 }
 
 export function fetchRecentMessages(
   limit = 60,
   signal?: AbortSignal,
 ): Promise<RecentMessagesResponse> {
-  return requestJSON<RecentMessagesResponse>(`/api/v1/messages?limit=${limit}`, { signal });
+  return requestJSON(
+    `/api/v1/messages?limit=${limit}`,
+    parseRecentMessagesResponse,
+    withOptionalSignal(signal),
+  );
 }
 
-export function postRoomMessage(req: PostMessageRequest): Promise<PostMessageResponse> {
-  return requestJSON<PostMessageResponse>('/api/v1/rooms/post', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(req),
-  });
+export function postRoomMessage(
+  req: PostMessageRequest,
+  signal?: AbortSignal,
+): Promise<PostMessageResponse> {
+  return postJSON('/api/v1/rooms/post', req, parsePostMessageResponse, signal);
 }
 
-export function resumeRoom(room: string): Promise<{ room: Room }> {
-  return requestJSON<{ room: Room }>('/api/v1/rooms/resume', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ room }),
-  });
+export function resumeRoom(room: string, signal?: AbortSignal): Promise<{ readonly room: Room }> {
+  return postJSON('/api/v1/rooms/resume', { room }, parseRoomEnvelope, signal);
 }
 
-export function closeRoom(room: string): Promise<{ room: Room }> {
-  return requestJSON<{ room: Room }>('/api/v1/rooms/close', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ room }),
-  });
+export function closeRoom(room: string, signal?: AbortSignal): Promise<{ readonly room: Room }> {
+  return postJSON('/api/v1/rooms/close', { room }, parseRoomEnvelope, signal);
 }
 
 export interface GlobalStreamHandlers {
-  onMessage: (msg: Message) => void;
-  onSync: (ev: SyncEvent) => void;
-  onOpen: () => void;
-  onError: () => void;
+  readonly onMessage: (msg: Message) => void;
+  readonly onSync: (ev: SyncEvent) => void;
+  readonly onOpen: () => void;
+  readonly onError: () => void;
 }
 
 /**
@@ -115,15 +158,16 @@ export function subscribeGlobalEvents(handlers: GlobalStreamHandlers): () => voi
   let retryDelayMs = 1000;
 
   const onSyncEvent = (ev: Event) => {
-    const data = (ev as MessageEvent<string>).data;
-    if (!data) return;
+    if (!(ev instanceof MessageEvent) || typeof ev.data !== 'string' || !ev.data) return;
+    let raw: unknown;
     try {
-      const parsed = JSON.parse(data) as SyncEvent;
-      if (parsed && typeof parsed.room === 'string') {
-        handlers.onSync(parsed);
-      }
+      raw = JSON.parse(ev.data);
     } catch {
-      // Ignore malformed sync frames.
+      return;
+    }
+    const parsed = parseSyncEventFrame(raw);
+    if (parsed) {
+      handlers.onSync(parsed);
     }
   };
 
@@ -150,14 +194,16 @@ export function subscribeGlobalEvents(handlers: GlobalStreamHandlers): () => voi
     };
 
     current.onmessage = (ev) => {
-      if (!ev.data) return;
+      if (typeof ev.data !== 'string' || !ev.data) return;
+      let raw: unknown;
       try {
-        const msg = JSON.parse(ev.data) as Message;
-        if (msg && typeof msg.room === 'string' && typeof msg.seq === 'number') {
-          handlers.onMessage(msg);
-        }
+        raw = JSON.parse(ev.data);
       } catch {
-        // Ignore malformed frames.
+        return;
+      }
+      const msg = parseMessageFrame(raw);
+      if (msg) {
+        handlers.onMessage(msg);
       }
     };
 

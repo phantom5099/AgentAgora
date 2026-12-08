@@ -35,13 +35,14 @@ app/cmd/agora ──► app/edge/{cli,httpapi,mcp} ──► app/domain/{room,ha
 1. **原子域零横向耦合**：`domain/room` 与 `domain/harness` **严禁互相 import**。`room` 仅通过自身单方法接口 `WakeDispatcher` 请求唤醒处置，不拆读任何驱动内部字段；`harness` 仅通过自身窄接口 `RoomPort` 执行三阶段预注册/回滚，由 `cmd/agora` 桥接装配。
 2. **接入面物理隔离**：`edge/cli`、`edge/httpapi`、`edge/mcp` 三者**严禁互相 import**，统一在 `cmd/agora` 注入。
 3. **存储实现隐藏**：`domain/room/sqlite` 仅允许被组合根 `app/cmd/*`（及 `*_test.go`）import，上层业务与接入面只面向 `*room.Service` 编程。
-4. **禁建无归属共享包**：禁止创建 `model`、`models`、`common`、`shared`、`util`、`utils`、`orchestrator` 目录或包；每个类型归属唯一领域包。
+4. **禁建无归属共享包**：禁止创建 `model`、`models`、`common`、`shared`、`util`、`utils`、`helper`、`helpers`、`misc`、`orchestrator` 目录或包；每个类型归属唯一领域包。
+5. **消除上游特判下游**：通用编排/调度层严禁直接 `import` 具体子实现或子驱动并用 `switch`/`if` 硬编码特判具体类型；跨子域扩展统一经消费方窄接口并在组合根 `app/cmd/agora/main.go` 装配。
 
 ---
 
 ## 3. 接口准则与最小样板原则
 
-1. **生产方返回具体结构体，消费方按需声明窄接口**：所有 `New*` / `Open` 构造函数一律返回具体结构体指针。仅当存在**双传输实现切换**（如 `mcp.RoomBackend` 同时对接进程内 `*room.Service` 与回环 `*httpapi.Client`）、**跨层依赖倒置**（`room.Store`、`room.WakeDispatcher`、`harness.RoomPort`）或**外部进程执行替身**（`harness.WakeExecutor`）时，才在消费方定义最小方法集接口。
+1. **生产方返回具体结构体，消费方按需声明窄接口**：所有 `New*` / `Open` 构造函数一律返回具体结构体指针。仅当存在**双传输实现切换**（如 `mcp.RoomBackend` 同时对接进程内 `*room.Service` 与回环 `*httpapi.Client`）、**跨层依赖倒置**（`room.Store`、`room.WakeDispatcher`、`harness.RoomPort`）或**包内外部进程执行替身**（`harness.wakeExecutor`）时，才在消费方定义最小方法集接口。
 2. **禁止手写透传样板**：`edge/httpapi` 服务端路由与客户端调用统一复用泛型编解码辅助函数 `handlePost[Req, Resp]` / `callPost[Req, Resp]`；`edge/cli` 统一复用 `commonOpts` 处理目录、守护发现、环境同步与 JSON 输出。
 3. **MCP 工具契约强制要求**：`edge/mcp` 中每个工具必须显式声明 `ToolAnnotations`（`DestructiveHint: false`、`OpenWorldHint: false`，只读工具设 `ReadOnlyHint: true`），并保留共享连接下的多 `handle` 歧义拦截。
 
@@ -55,7 +56,36 @@ app/cmd/agora ──► app/edge/{cli,httpapi,mcp} ──► app/domain/{room,ha
 
 ---
 
-## 5. 资源、Context、Defer、内存安全与错误链路规范（6 维 20 条）
+## 5. 防 AI 创可贴开发机械死锁（Go 专版）
+
+Go 的结构体零值静默补全、缺少原生闭合和类型、`type X string` 允许任意外部强转，以及首字母大写即全仓导出且逃过部分 `unused` 扫描，使其成为 AI 局部打补丁与跨包拼胶水的高危语言。以下五条为 Go 代码硬约束：
+
+1. **闭合状态建模、封杀 `(nil, nil)` 与封死零值开关**：
+   - 互斥生命周期或业务载荷严禁在单一 `struct` 内堆叠多个互斥 `bool` 标志与可空指针拼盘；采用含未导出标记方法的闭合接口（Sealed Interface：`type Outcome interface { isOutcome() }`，仅同包有限具名变体实现）或职责正交的独立阶段类型。
+   - **严禁返回 `(nil, nil)` 幽灵三态**：凡返回 `(*T, error)` 的函数，当 `err == nil` 时指针必须非空；“未找到”等可预期空结果必须返回具名领域哨兵错误（如 `ErrRoomNotFound`、`ErrMemberNotFound`）或闭合结果值，根除下游盲目 `if ptr == nil` 创可贴。
+   - **封死零值静默塞开关**：核心领域实体与内部状态结构体禁止跨包以不完整字面量 `Entity{A: 1}` 依赖零值拼凑，应隐藏字段或强制经全参 `New*` 构造函数初始化，使新增关键字段在所有构造点显式触发编译决策。
+   - **枚举与闭合接口穷举无兜底**：强类型枚举与闭合接口的 `switch` 须经 `exhaustive` 门禁强制穷举，严禁写吞掉未知枚举值的普通 `default:`（语法要求返回时，仅允许在列齐全部已知分支后于 `default:` 显式返回未识别协议错误或在内部不变量处 `panic("unreachable")`）。
+2. **系统边界真铅封（`Parse, don't validate`）**：
+   - 跨边界不可信输入（房间名、成员 `@handle`、驱动名、路径、URL、端口、令牌等）在入口一次性解析为真铅封值对象；内部核心函数拒收未经解析的裸原语，下游信任类型不变量，严禁在深层函数开头重复堆砌 `if strings.TrimSpace(s) == ""` 等防御性创可贴。
+   - **必须用未导出字段 `struct`，严禁用 `type X string` 假铅封**：铅封值对象须定义为包裹未导出小写字段的小包 `struct { val string }`，仅暴露 `Parse*(raw string) (T, error)` 与只读访问器，从编译期阻断外部 `RoomName("raw")` 强转与 `RoomName{"raw"}` 字面量伪造；所在包保持短小纯粹，防止大胖包内部直接篡改小写字段。
+   - **敏感凭据强制脱敏**：令牌、密钥等敏感类型必须重写 `String()`、`GoString()` 与 `MarshalJSON()` 固定返回 `"[REDACTED]"`。
+3. **零容忍静态门禁、结构化判错与僵尸清零**：
+   - 必须通过 `go vet ./app/...` 与 `.golangci.yml` 零警告门禁（要求覆盖 `errcheck` 禁 `_ = fallible()` 丢错、`nilerr` 禁 `if err != nil { return nil }` 反向吞错、`errorlint` 强制 `%w` 与 `errors.Is`/`errors.As`、`exhaustive`、`unused`、`ineffassign`、`contextcheck`、`govet` 含 `copylocks`；若 `.golangci.yml` 尚缺项须列为防线缺口补齐）。
+   - **严禁用 `strings.Contains(err.Error(), ...)` 字符串匹配打脆弱补丁**；生产请求与守护路径严禁用 `panic` 处理外部输入或运行时 I/O 错误；严禁无底层 OS/Syscall 硬理由添加 `//nolint`。
+   - 修改或重构后，失去真实生产调用方的旧函数、`V2` 绕路包装、废弃结构体字段/接口方法与未用导出必须当场连根删除。
+4. **单向无环 DAG 与短小包边界**：
+   - 严格受 `app/arch_test.go` 静态 AST 检查约束；跨模块细节优先通过 `internal/` 收缩可见性，避免千行大包内跨文件隐式共享私有字段。
+5. **深模块窄门、最小导出与独占设计秘密清单（Owned Secrets）**：
+   - **工序可见性物理封死**：领域包严禁将物理存储分片、中间加工步骤（`GetGlobalX`/`MergeX`/`ParseRawX`）或内部编排子部件（如 `harness` 的 `registry`/`waker`/`preparedSpawn`）首字母大写导出，一律降为包内小写私有；严禁导出包级可变 `var` 切片/映射；包外仅暴露面向消费方业务意图的单一深入口（如 `room.Service.CloseInactive`、`room.Service.InspectWakeMember`、`harness.ProbeLocalDrivers`、`harness.PersistAmbientEnv`），优先通过消费方窄接口倒推方法语义。
+   - **禁同包连调接力**：调用方严禁在同一函数内对同一外部领域包连续调用 `>= 2` 个细粒度查询/变更方法并在本地手写领域过滤或拼接；跨域正交编排（如 `httpapi` 并行聚合 `room.Detail` 与 `harness.ActiveWakes`）不受此限。
+   - **各领域包严禁外泄的独占设计秘密清单**：
+     - `domain/room`：成员租约与在线态（`waiting`/`busy`/`active`/`offline`）推导、“闲置可归档房间”的判定口径、房间软关闭与 Waiter 唤醒联动、黑板乐观锁版本校验、消息回执持久化与成员退出因果时间线。
+     - `domain/harness`：声明式 `drivers.json` 与内置驱动合并/别名解析、白名单宿主环境变量前缀与脱敏落盘、三阶段 `Summon` 预检/自启/回滚编排、单飞合并 L3 `Waker` 冷却与去重策略。
+     - `platform/{paths,proc}`：数据目录解析优先级、同目录随机临时文件原子替换（含 Windows 重试）与脱离父 Job Object 的无窗口子进程启动细节。
+
+---
+
+## 6. 资源、Context、Defer、内存安全与错误链路规范（6 维 20 条）
 
 ### 维度一：`context.Context` 传播与取消边界
 1. **首参全链路透传**：所有涉及网络（含 `net.Dialer.DialContext`）、SQL、子进程或阻塞等待的函数首参必须为 `ctx context.Context` 并向下游原样透传，严禁在调用链中途替换为 `context.Background()`，且不为纯内存无阻塞函数强加无用 `ctx` 形参。
@@ -91,7 +121,7 @@ app/cmd/agora ──► app/edge/{cli,httpapi,mcp} ──► app/domain/{room,ha
 
 ---
 
-## 6. 改动落点与验证命令
+## 7. 改动落点与验证命令
 
 | 你想做什么 | 去哪里 |
 | --- | --- |
@@ -108,9 +138,10 @@ app/cmd/agora ──► app/edge/{cli,httpapi,mcp} ──► app/domain/{room,ha
 go test -count=1 -v ./app/domain/room/...
 go test -count=1 -v ./app/domain/harness/...
 
-# 静态门禁 + 架构守卫 + 全量后端验证 + 单二进制构建
+# 静态门禁 + 架构守卫 + 全量与竞态后端验证 + 单二进制构建
 golangci-lint run ./app/...
 go vet ./app/...
 go test -count=1 -v ./app/...
+go test -race -count=1 ./app/...
 go build -o agora.exe ./app/cmd/agora
 ```

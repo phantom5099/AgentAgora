@@ -1,3 +1,4 @@
+import { isValidElement, type ComponentChildren } from 'preact';
 import { describe, expect, it } from 'vitest';
 import type { Member, MemberEvent, Message, RoomDetailResponse, RoomSummary } from '../api/types';
 import {
@@ -8,7 +9,10 @@ import {
   isLoopGuardPaused,
   isPendingSummon,
   isSafeHttpUrl,
+  isSummonMessage,
   memberStatusView,
+  mergeFirehoseDesc,
+  mergeOlderRoomPage,
   mergeRoomDetailSnapshot,
   roomSubtitle,
   shouldFoldBody,
@@ -38,10 +42,39 @@ function makeMessage(seq: number, overrides: Partial<Message> = {}): Message {
     room: 'demo',
     sender_handle: 'codex',
     body: `msg-${seq}`,
+    mentions: [],
+    refs: [],
+    receipts: [],
     wake: true,
     created_at: '2026-12-07T00:00:00Z',
     ...overrides,
   };
+}
+
+function collectVNodes(children: ComponentChildren): { tags: string[]; hrefs: string[] } {
+  const tags: string[] = [];
+  const hrefs: string[] = [];
+  const walk = (node: ComponentChildren): void => {
+    if (Array.isArray(node)) {
+      for (const item of node) walk(item);
+      return;
+    }
+    if (!isValidElement(node)) return;
+    if (typeof node.type === 'string') {
+      tags.push(node.type.toLowerCase());
+    }
+    const props = node.props as Record<string, unknown>;
+    const href = props['href'];
+    if (typeof href === 'string') {
+      hrefs.push(href);
+    }
+    const nested = props['children'] as ComponentChildren | undefined;
+    if (nested !== undefined) {
+      walk(nested);
+    }
+  };
+  walk(children);
+  return { tags, hrefs };
 }
 
 describe('member state machine and pending-summon guard', () => {
@@ -97,6 +130,8 @@ describe('harness deduplication, pagination merge, and formatting', () => {
     expect(formatHarnessLabel('human', 'web')).not.toBe('');
     expect(formatHarnessLabel('guest', 'manual')).not.toBe('');
     expect(formatHarnessLabel('summon', 'system')).not.toBe('');
+    expect(isSummonMessage({ sender_handle: 'summon', sender_harness: 'system' })).toBe(true);
+    expect(isSummonMessage({ sender_handle: 'codex', sender_harness: 'codex' })).toBe(false);
   });
 
   it('prevents ghost has_more_history when a room loaded from seq 1 grows beyond page limit', () => {
@@ -114,7 +149,9 @@ describe('harness deduplication, pagination merge, and formatting', () => {
       members: [],
       state: [],
       recent_messages: initialMsgs,
-      // Backend omits false via omitempty -> undefined on initial full load
+      events: [],
+      active_wakes: [],
+      has_more_history: false,
     };
     const state1 = mergeRoomDetailSnapshot(null, initialResp, false);
     expect(state1.has_more_history).toBe(false);
@@ -125,11 +162,13 @@ describe('harness deduplication, pagination merge, and formatting', () => {
       members: [],
       state: [],
       recent_messages: Array.from({ length: 50 }, (_, i) => makeMessage(i + 2)),
+      events: [],
+      active_wakes: [],
       has_more_history: true,
     };
     const state2 = mergeRoomDetailSnapshot(state1, refreshResp, true);
     expect(state2.recent_messages).toHaveLength(51);
-    expect(state2.recent_messages[0].seq).toBe(1);
+    expect(state2.recent_messages[0]?.seq).toBe(1);
     expect(state2.has_more_history).toBe(false);
 
     // Cold load starting at seq 11 must preserve has_more_history: true across silent refresh.
@@ -140,6 +179,8 @@ describe('harness deduplication, pagination merge, and formatting', () => {
         members: [],
         state: [],
         recent_messages: Array.from({ length: 50 }, (_, i) => makeMessage(i + 11)),
+        events: [],
+        active_wakes: [],
         has_more_history: true,
       },
       false,
@@ -147,6 +188,30 @@ describe('harness deduplication, pagination merge, and formatting', () => {
     expect(partialCold.has_more_history).toBe(true);
     const partialSilent = mergeRoomDetailSnapshot(partialCold, refreshResp, true);
     expect(partialSilent.has_more_history).toBe(true);
+
+    // Loading older page starting at seq 1 clears has_more_history cleanly.
+    const olderPage: RoomDetailResponse = {
+      room: { ...baseRoom, seq: 60 },
+      members: [],
+      state: [],
+      recent_messages: Array.from({ length: 10 }, (_, i) => makeMessage(i + 1)),
+      events: [],
+      active_wakes: [],
+      has_more_history: false,
+    };
+    const mergedOlder = mergeOlderRoomPage(partialCold, olderPage);
+    expect(mergedOlder.recent_messages[0]?.seq).toBe(1);
+    expect(mergedOlder.has_more_history).toBe(false);
+  });
+
+  it('deduplicates and caps firehose messages in descending timestamp/seq order', () => {
+    const m1 = makeMessage(1, { room: 'a', created_at: '2026-12-07T01:00:00Z' });
+    const m2 = makeMessage(2, { room: 'b', created_at: '2026-12-07T02:00:00Z' });
+    const m3 = makeMessage(3, { room: 'a', created_at: '2026-12-07T03:00:00Z' });
+    const m2Updated = makeMessage(2, { room: 'b', body: 'updated', created_at: '2026-12-07T02:00:00Z' });
+    const merged = mergeFirehoseDesc([m1, m2], [m3, m2Updated], 2);
+    expect(merged.map((m) => `${m.room}#${m.seq}`)).toEqual(['a#3', 'b#2']);
+    expect(merged[1]?.body).toBe('updated');
   });
 
   it('falls back room subtitle to normalized workspace basename when topic is absent', () => {
@@ -166,6 +231,7 @@ describe('harness deduplication, pagination merge, and formatting', () => {
         online_members: [],
         workspaces: ['C:\\work\\alpha'],
         closed: false,
+        loop_guard_paused: false,
         last_activity_at: '2026-12-07T00:00:00Z',
       },
       {
@@ -174,6 +240,7 @@ describe('harness deduplication, pagination merge, and formatting', () => {
         online_members: [],
         workspaces: ['C:\\work\\beta'],
         closed: false,
+        loop_guard_paused: false,
         last_activity_at: '2026-12-07T00:00:00Z',
       },
     ];
@@ -206,7 +273,7 @@ describe('harness deduplication, pagination merge, and formatting', () => {
 });
 
 describe('markdown parser safety and termination, JSON detection, routing, and topology', () => {
-  it('terminates cleanly on malformed/empty markdown markers without infinite loops', () => {
+  it('terminates on malformed markers and emits zero script tags or unsafe hrefs in rendered VNodes', () => {
     const adversarial = [
       '```go main.go\nfmt.Println("ok")\n```',
       '``` inline fenced ```',
@@ -219,12 +286,20 @@ describe('markdown parser safety and termination, JSON detection, routing, and t
       '* ',
       '1. ',
       '>',
-      '<script>alert(1)</script> [click](javascript:alert(1))',
+      '<script>alert(1)</script> [click](javascript:alert(1)) [ok](https://example.com/safe) [data](data:text/html,boom)',
     ];
     for (const input of adversarial) {
       const nodes = renderMarkdown(input);
-      expect(Array.isArray(nodes)).toBe(true);
+      const { tags, hrefs } = collectVNodes(nodes);
+      expect(tags).not.toContain('script');
+      for (const href of hrefs) {
+        expect(isSafeHttpUrl(href)).toBe(true);
+      }
     }
+    const linkCheck = collectVNodes(
+      renderMarkdown('[bad](javascript:alert(1)) and [good](https://example.com/a)'),
+    );
+    expect(linkCheck.hrefs).toEqual(['https://example.com/a']);
   });
 
   it('blocks unsafe URL schemes and allows only http/https', () => {
@@ -239,9 +314,11 @@ describe('markdown parser safety and termination, JSON detection, routing, and t
     expect(tryPrettyJSON('# Markdown heading')).toBeNull();
   });
 
-  it('round-trips query deep links cleanly', () => {
+  it('round-trips valid query deep links and rejects malformed room slugs at routing boundary', () => {
     expect(parseRoute('?room=%23Auth-Refactor')).toEqual({ view: 'room', room: 'auth-refactor' });
     expect(parseRoute('?view=firehose&room=demo')).toEqual({ view: 'firehose', room: 'demo' });
+    expect(parseRoute('?room=bad%20room!')).toEqual({ view: 'room', room: '' });
+    expect(parseRoute('?room=../escape')).toEqual({ view: 'room', room: '' });
     expect(buildRouteQuery({ view: 'room', room: 'web-ui-design' })).toBe('?room=web-ui-design');
     expect(buildRouteQuery({ view: 'firehose', room: '' })).toBe('?view=firehose');
   });
@@ -250,26 +327,26 @@ describe('markdown parser safety and termination, JSON detection, routing, and t
     const sixMembers = ['a', 'b', 'c', 'd', 'e', 'f'].map((h) =>
       makeMember({ handle: h, presence: 'active' }),
     );
-    const messages: Message[] = [
-      makeMessage(1, { sender_handle: 'a', mentions: ['b'] }),
-      makeMessage(2, { sender_handle: 'b', mentions: ['all'] }),
-    ];
+    const m1 = makeMessage(1, { sender_handle: 'a', mentions: ['b'] });
+    const m2 = makeMessage(2, { sender_handle: 'b', mentions: ['all'] });
+    const messages: Message[] = [m1, m2];
     const graph = buildTopology(sixMembers, messages);
     expect(graph.nodes).toHaveLength(6);
     expect(graph.edges.find((e) => e.from === 'a' && e.to === 'b')?.count).toBe(1);
     expect(graph.edges.find((e) => e.from === 'b' && e.to === 'f')?.count).toBe(1);
     for (let i = 0; i < graph.nodes.length; i += 1) {
+      const ni = graph.nodes[i];
+      if (!ni) continue;
       for (let j = i + 1; j < graph.nodes.length; j += 1) {
-        const dist = Math.hypot(
-          graph.nodes[i].x - graph.nodes[j].x,
-          graph.nodes[i].y - graph.nodes[j].y,
-        );
+        const nj = graph.nodes[j];
+        if (!nj) continue;
+        const dist = Math.hypot(ni.x - nj.x, ni.y - nj.y);
         expect(dist).toBeGreaterThan(50);
       }
     }
-    expect(messageMatchesEdge(messages[0], { from: 'a', to: 'b' })).toBe(true);
-    expect(messageMatchesEdge(messages[1], { from: 'b', to: 'f' })).toBe(true);
-    expect(messageMatchesEdge(messages[0], { from: 'b', to: 'a' })).toBe(false);
+    expect(messageMatchesEdge(m1, { from: 'a', to: 'b' })).toBe(true);
+    expect(messageMatchesEdge(m2, { from: 'b', to: 'f' })).toBe(true);
+    expect(messageMatchesEdge(m1, { from: 'b', to: 'a' })).toBe(false);
   });
 });
 
@@ -288,10 +365,10 @@ describe('wake receipt projection and room exit timeline interleaving', () => {
     );
     expect(mixed.showFyiTag).toBe(false);
     expect(mixed.segments.map((s) => s.kind)).toEqual(['woken', 'woken_all', 'waking_l3', 'offline']);
-    expect(mixed.segments[0].tone).toBe('woken');
-    expect(mixed.segments[0].handles).toEqual(['agy-arch']);
-    expect(mixed.segments[1].handles).toEqual(['observer']);
-    expect(mixed.segments[3].tone).toBe('muted');
+    expect(mixed.segments[0]?.tone).toBe('woken');
+    expect(mixed.segments[0]?.handles).toEqual(['agy-arch']);
+    expect(mixed.segments[1]?.handles).toEqual(['observer']);
+    expect(mixed.segments[3]?.tone).toBe('muted');
 
     // Loop-guard suppressed message has wake=false persisted, but must NOT display FYI tag.
     const suppressed = summarizeWakeReceipts(
@@ -302,7 +379,7 @@ describe('wake receipt projection and room exit timeline interleaving', () => {
     );
     expect(suppressed.showFyiTag).toBe(false);
     expect(suppressed.segments).toHaveLength(1);
-    expect(suppressed.segments[0].tone).toBe('warn');
+    expect(suppressed.segments[0]?.tone).toBe('warn');
 
     // Summon handoff has wake=false persisted, but must show summoned outcome without FYI tag.
     const summoned = summarizeWakeReceipts(
@@ -313,7 +390,7 @@ describe('wake receipt projection and room exit timeline interleaving', () => {
     );
     expect(summoned.showFyiTag).toBe(false);
     expect(summoned.segments).toHaveLength(1);
-    expect(summoned.segments[0].tone).toBe('woken');
+    expect(summoned.segments[0]?.tone).toBe('woken');
 
     // Explicit wake=false message shows FYI tag and omits redundant no_wake footer segments.
     const fyi = summarizeWakeReceipts(
@@ -355,7 +432,6 @@ describe('wake receipt projection and room exit timeline interleaving', () => {
       },
     ];
     const members: Member[] = [
-      // Expired between seq 10 and seq 11
       makeMember({
         handle: 'codex',
         presence: 'offline',
@@ -363,7 +439,6 @@ describe('wake receipt projection and room exit timeline interleaving', () => {
         left_at: '2026-12-07T05:15:00Z',
         leave_reason: 'expired',
       }),
-      // Expired BEFORE loaded page window (must be hidden while hasMoreHistory=true)
       makeMember({
         handle: 'ancient',
         presence: 'offline',
@@ -371,7 +446,6 @@ describe('wake receipt projection and room exit timeline interleaving', () => {
         left_at: '2026-12-07T03:15:00Z',
         leave_reason: 'expired',
       }),
-      // Already covered by persisted event #2 (must not duplicate)
       makeMember({
         handle: 'bob',
         presence: 'offline',
@@ -388,7 +462,6 @@ describe('wake receipt projection and room exit timeline interleaving', () => {
       ),
     ).toEqual(['m:10', 'e:bob:left', 'e:codex:expired', 'm:11']);
 
-    // Once full history is loaded (hasMoreHistory=false), older events become visible in order.
     const fullWindow = buildRoomTimeline(msgs, events, members, false);
     expect(
       fullWindow.map((it) =>
@@ -407,7 +480,9 @@ describe('wake receipt projection and room exit timeline interleaving', () => {
     });
     const st = memberStatusView(leftMem, undefined, Date.parse('2026-12-07T06:00:00Z'));
     expect(st.kind).toBe('offline');
-    expect(st.exitTime).toBeTruthy();
+    if (st.kind === 'offline') {
+      expect(st.exitTime).toBeTruthy();
+    }
 
     const emptyPrev: RoomDetailResponse = {
       room: {
@@ -422,6 +497,7 @@ describe('wake receipt projection and room exit timeline interleaving', () => {
       state: [],
       recent_messages: [],
       events: [],
+      active_wakes: [],
       has_more_history: false,
     };
     const burstResp: RoomDetailResponse = {
@@ -444,7 +520,6 @@ describe('wake receipt projection and room exit timeline interleaving', () => {
     expect(merged.has_more_history).toBe(true);
     expect(merged.events).toHaveLength(1);
 
-    // Path A: Reconnect across >1 page gap resets to authoritative contiguous window instead of stitching a silent gap.
     const smallPrev: RoomDetailResponse = {
       ...emptyPrev,
       room: { ...emptyPrev.room, seq: 5 },
@@ -458,11 +533,10 @@ describe('wake receipt projection and room exit timeline interleaving', () => {
       has_more_history: true,
     };
     const afterGap = mergeRoomDetailSnapshot(smallPrev, gapResp, true);
-    expect(afterGap.recent_messages[0].seq).toBe(16);
+    expect(afterGap.recent_messages[0]?.seq).toBe(16);
     expect(afterGap.recent_messages).toHaveLength(50);
     expect(afterGap.has_more_history).toBe(true);
 
-    // Path B: SSE message racing ahead of empty-room reconnect snapshot preserves has_more_history=true.
     const sseRacedPrev: RoomDetailResponse = {
       ...emptyPrev,
       room: { ...emptyPrev.room, seq: 61 },
@@ -476,10 +550,9 @@ describe('wake receipt projection and room exit timeline interleaving', () => {
       has_more_history: true,
     };
     const afterRace = mergeRoomDetailSnapshot(sseRacedPrev, raceResp, true);
-    expect(afterRace.recent_messages[0].seq).toBe(12);
+    expect(afterRace.recent_messages[0]?.seq).toBe(12);
     expect(afterRace.has_more_history).toBe(true);
 
-    // Path C: RollbackSummon deletes orphan handoff message #6; silent refresh must clear it.
     const withStaged: RoomDetailResponse = {
       ...smallPrev,
       room: { ...smallPrev.room, seq: 6 },
@@ -488,7 +561,6 @@ describe('wake receipt projection and room exit timeline interleaving', () => {
     const afterRollback = mergeRoomDetailSnapshot(withStaged, smallPrev, true);
     expect(afterRollback.recent_messages.map((m) => m.seq)).toEqual([1, 2, 3, 4, 5]);
 
-    // Driver-bound unposted member who already left/expired must NOT be treated as pending-summon.
     const exitedUnposted = makeMember({
       handle: 'http-peer',
       presence: 'offline',
@@ -500,5 +572,20 @@ describe('wake receipt projection and room exit timeline interleaving', () => {
     });
     expect(isPendingSummon(exitedUnposted)).toBe(false);
     expect(memberStatusView(exitedUnposted).kind).toBe('offline');
+  });
+
+  it('applies optional messageFilter inside buildRoomTimeline in chronological order without unrelated events', () => {
+    const msgs = [
+      makeMessage(3, { sender_handle: 'alice', mentions: ['bob'] }),
+      makeMessage(1, { sender_handle: 'alice', mentions: ['bob'] }),
+      makeMessage(2, { sender_handle: 'carol', mentions: ['alice'] }),
+    ];
+    const events: MemberEvent[] = [
+      { id: 1, room: 'dev', handle: 'carol', kind: 'left', after_seq: 2, created_at: '2026-12-07T00:05:00Z' },
+    ];
+    const items = buildRoomTimeline(msgs, events, [], false, (m) =>
+      messageMatchesEdge(m, { from: 'alice', to: 'bob' }),
+    );
+    expect(items.map((it) => it.key)).toEqual(['msg-1', 'msg-3']);
   });
 });

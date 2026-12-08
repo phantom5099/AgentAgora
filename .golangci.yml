@@ -10,9 +10,14 @@ linters:
     - errcheck
     - errorlint
     - nilerr
+    - nilnil
     - errname
     - bodyclose
     - contextcheck
+    - noctx
+    - exhaustive
+    - nolintlint
+    - forbidigo
     - copyloopvar
     - staticcheck
     - govet
@@ -24,6 +29,15 @@ linters:
     - gocritic
     - whitespace
   settings:
+    exhaustive:
+      default-signifies-exhaustive: false
+    nolintlint:
+      require-explanation: true
+      require-specific: true
+    forbidigo:
+      forbid:
+        - pattern: '^strings\.Contains\(.*\.Error\(\)'
+          msg: "use errors.Is / errors.As instead of matching err.Error() strings"
     revive:
       rules:
         - name: context-as-argument
@@ -41,12 +55,18 @@ linters:
     generated: lax
     paths:
       - node_modules
-      - web
+      - web/node_modules
+      - web/dist
     rules:
       - path: _test\.go
         linters:
           - gocritic
           - revive
+          - forbidigo
+          - noctx
+      - path: app/platform/proc/proc\.go
+        linters:
+          - noctx
 
 formatters:
   enable:

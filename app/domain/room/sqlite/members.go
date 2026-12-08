@@ -1,3 +1,4 @@
+// 本文件实现房间成员生命周期、会话断线清理、驱动绑定元数据以及召唤预注册/回滚的 SQLite 存储操作。
 package sqlite
 
 import (
@@ -14,6 +15,7 @@ import (
 	"github.com/phantom5099/AgentAgora/app/domain/room"
 )
 
+// scanMember 将单行成员查询结果解码为 room.Member，包含驱动元数据 JSON 与可空时间戳反序列化。
 func scanMember(sc rowScanner) (room.Member, error) {
 	var m room.Member
 	var metaJSON, lastSeenAt, leaseExp, leftAt string
@@ -26,7 +28,9 @@ func scanMember(sc rowScanner) (room.Member, error) {
 		return room.Member{}, err
 	}
 	if metaJSON != "" && metaJSON != "{}" {
-		_ = json.Unmarshal([]byte(metaJSON), &m.DriverMeta)
+		if err := json.Unmarshal([]byte(metaJSON), &m.DriverMeta); err != nil {
+			return room.Member{}, fmt.Errorf("decode driver_meta_json for @%s in #%s: %w", m.Handle, m.Room, err)
+		}
 	}
 	m.LastSeenAt = parseTime(lastSeenAt)
 	m.LeaseExpiresAt = parseTimePtr(leaseExp)
@@ -34,7 +38,8 @@ func scanMember(sc rowScanner) (room.Member, error) {
 	return m, nil
 }
 
-func mergeMeta(base, extra map[string]string) string {
+// mergeMeta 将新传入的非空驱动扩展元数据合并覆盖至原有元数据，并序列化为 JSON 字符串。
+func mergeMeta(base, extra map[string]string) (string, error) {
 	merged := make(map[string]string)
 	maps.Copy(merged, base)
 	for k, v := range extra {
@@ -42,10 +47,14 @@ func mergeMeta(base, extra map[string]string) string {
 			merged[k] = v
 		}
 	}
-	raw, _ := json.Marshal(merged)
-	return string(raw)
+	raw, err := json.Marshal(merged)
+	if err != nil {
+		return "", fmt.Errorf("encode driver_meta_json: %w", err)
+	}
+	return string(raw), nil
 }
 
+// pickNonEmpty 优先返回非空的新值 val，为空时保留原有值 fallback。
 func pickNonEmpty(val, fallback string) string {
 	if val != "" {
 		return val
@@ -53,27 +62,34 @@ func pickNonEmpty(val, fallback string) string {
 	return fallback
 }
 
-// JoinMember enters or refreshes a real participant's lease in a room, reopening the room if closed.
-func (s *Store) JoinMember(ctx context.Context, req room.JoinRequest, isWaiting func(room, handle string) bool) (room.Room, room.Member, error) {
-	rn, err := room.NormalizeRoom(req.Room)
-	if err != nil {
-		return room.Room{}, room.Member{}, err
+// resolveWakePolicy 计算生效的唤醒策略字符串：显式传入 override 时优先使用，否则沿用既有策略（默认 manual）。
+func resolveWakePolicy(override *room.WakePolicy, existing string) string {
+	if override != nil {
+		return override.String()
 	}
-	h, err := room.NormalizeHandle(req.Handle)
-	if err != nil {
-		return room.Room{}, room.Member{}, err
+	if existing == room.WakePolicyAuto.String() {
+		return room.WakePolicyAuto.String()
 	}
+	return room.WakePolicyManual.String()
+}
 
-	rm, err := s.EnsureRoom(ctx, rn, req.Topic, req.MaxHops, true)
+// JoinMember 在房内新建或续约真实参与者的在线租约；若房间已关闭则自动重开，遇到同名活跃会话冲突时返回 room.ErrHandleInUse。
+func (s *Store) JoinMember(ctx context.Context, in room.JoinInput, isWaiting func(rn room.RoomName, h room.Handle) bool) (room.Room, room.Member, error) {
+	rn := in.Room
+	h := in.Handle
+	roomStr := rn.String()
+	handleStr := h.String()
+
+	rm, err := s.EnsureRoom(ctx, rn, in.Topic, in.MaxHops, true)
 	if err != nil {
 		return room.Room{}, room.Member{}, err
 	}
-	if req.MaxHops > 0 && req.MaxHops != rm.MaxHops {
+	if in.MaxHops > 0 && in.MaxHops != rm.MaxHops {
 		if _, err := s.db.ExecContext(ctx, `UPDATE rooms SET max_hops = ?, updated_at = ? WHERE name = ?`,
-			req.MaxHops, fmtTime(time.Now().UTC()), rn); err != nil {
+			in.MaxHops, fmtTime(time.Now().UTC()), roomStr); err != nil {
 			return room.Room{}, room.Member{}, err
 		}
-		rm.MaxHops = req.MaxHops
+		rm.MaxHops = in.MaxHops
 	}
 
 	now := time.Now().UTC()
@@ -86,15 +102,18 @@ func (s *Store) JoinMember(ctx context.Context, req room.JoinRequest, isWaiting 
 
 	if err == nil {
 		stillLive := (existing.LeaseExpiresAt != nil && existing.LeaseExpiresAt.After(now)) || (isWaiting != nil && isWaiting(rn, h))
-		if stillLive && !req.Force && req.SessionID != "" && existing.SessionID != "" && existing.SessionID != req.SessionID {
+		if stillLive && !in.Force && in.SessionID != "" && existing.SessionID != "" && existing.SessionID != in.SessionID {
 			return room.Room{}, room.Member{}, fmt.Errorf("%w: handle %q is already active in room %q (harness=%q, cwd=%q); pick another handle or pass force=true",
-				room.ErrHandleInUse, h, rn, existing.Harness, existing.CWD)
+				room.ErrHandleInUse, handleStr, roomStr, existing.Harness, existing.CWD)
 		}
 
-		drv := pickNonEmpty(strings.ToLower(strings.TrimSpace(req.Driver)), existing.Driver)
-		extSID := pickNonEmpty(strings.TrimSpace(req.ExternalSessionID), existing.ExternalSessionID)
-		wakePol := room.NormalizeWakePolicy(req.WakePolicy, existing.WakePolicy)
-		metaJSON := mergeMeta(existing.DriverMeta, req.DriverMeta)
+		drv := pickNonEmpty(in.Driver, existing.Driver)
+		extSID := pickNonEmpty(in.ExternalSessionID, existing.ExternalSessionID)
+		wakePol := resolveWakePolicy(in.WakePolicy, existing.WakePolicy)
+		metaJSON, merr := mergeMeta(existing.DriverMeta, in.DriverMeta)
+		if merr != nil {
+			return room.Room{}, room.Member{}, merr
+		}
 
 		_, err = s.db.ExecContext(ctx, `
 			UPDATE members
@@ -102,18 +121,19 @@ func (s *Store) JoinMember(ctx context.Context, req room.JoinRequest, isWaiting 
 				cwd = ?, summary = ?,
 				last_seen_at = ?, lease_expires_at = ?, left_at = '', leave_reason = ''
 			WHERE room = ? AND handle = ?
-		`, pickNonEmpty(req.SessionID, existing.SessionID), pickNonEmpty(req.Harness, existing.Harness),
+		`, pickNonEmpty(in.SessionID, existing.SessionID), pickNonEmpty(in.Harness, existing.Harness),
 			drv, extSID, wakePol, metaJSON,
-			pickNonEmpty(req.CWD, existing.CWD), pickNonEmpty(req.Summary, existing.Summary),
-			fmtTime(now), fmtTime(leaseExp), rn, h)
+			pickNonEmpty(in.CWD, existing.CWD), pickNonEmpty(in.Summary, existing.Summary),
+			fmtTime(now), fmtTime(leaseExp), roomStr, handleStr)
 		if err != nil {
 			return room.Room{}, room.Member{}, err
 		}
 	} else {
-		drv := strings.ToLower(strings.TrimSpace(req.Driver))
-		extSID := strings.TrimSpace(req.ExternalSessionID)
-		wakePol := room.NormalizeWakePolicy(req.WakePolicy, "manual")
-		metaJSON := mergeMeta(nil, req.DriverMeta)
+		wakePol := resolveWakePolicy(in.WakePolicy, "")
+		metaJSON, merr := mergeMeta(nil, in.DriverMeta)
+		if merr != nil {
+			return room.Room{}, room.Member{}, merr
+		}
 
 		_, err = s.db.ExecContext(ctx, `
 			INSERT INTO members (
@@ -122,29 +142,30 @@ func (s *Store) JoinMember(ctx context.Context, req room.JoinRequest, isWaiting 
 				read_seq, last_delivered_seq, last_posted_seq,
 				last_seen_at, lease_expires_at
 			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?)
-		`, rn, h, req.SessionID, req.Harness, drv, extSID, wakePol, metaJSON,
-			req.CWD, req.Summary,
+		`, roomStr, handleStr, in.SessionID, in.Harness, in.Driver, in.ExternalSessionID, wakePol, metaJSON,
+			in.CWD, in.Summary,
 			rm.Seq, fmtTime(now), fmtTime(leaseExp))
 		if err != nil {
 			return room.Room{}, room.Member{}, err
 		}
 	}
 
-	if _, err := s.db.ExecContext(ctx, `UPDATE rooms SET updated_at = ? WHERE name = ?`, fmtTime(now), rn); err != nil {
+	if _, err := s.db.ExecContext(ctx, `UPDATE rooms SET updated_at = ? WHERE name = ?`, fmtTime(now), roomStr); err != nil {
 		return room.Room{}, room.Member{}, err
 	}
 	member, err := s.GetMember(ctx, rn, h)
 	return rm, member, err
 }
 
-func (s *Store) GetMember(ctx context.Context, roomName, handle string) (room.Member, error) {
+// GetMember 查询房内指定句柄的成员记录，未找到时返回 room.ErrMemberNotFound。
+func (s *Store) GetMember(ctx context.Context, rn room.RoomName, h room.Handle) (room.Member, error) {
 	row := s.db.QueryRowContext(ctx, `
 		SELECT room, handle, session_id, harness, driver, external_session_id, wake_policy, driver_meta_json,
 			cwd, summary,
 			read_seq, last_delivered_seq, last_posted_seq,
 			last_seen_at, lease_expires_at, left_at, leave_reason
 		FROM members WHERE room = ? AND handle = ?
-	`, roomName, handle)
+	`, rn.String(), h.String())
 	m, err := scanMember(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return room.Member{}, room.ErrMemberNotFound
@@ -152,14 +173,15 @@ func (s *Store) GetMember(ctx context.Context, roomName, handle string) (room.Me
 	return m, err
 }
 
-func (s *Store) ListMembers(ctx context.Context, roomName string) ([]room.Member, error) {
+// ListMembers 按句柄字典序升序列出房内全部成员记录。
+func (s *Store) ListMembers(ctx context.Context, rn room.RoomName) ([]room.Member, error) {
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT room, handle, session_id, harness, driver, external_session_id, wake_policy, driver_meta_json,
 			cwd, summary,
 			read_seq, last_delivered_seq, last_posted_seq,
 			last_seen_at, lease_expires_at, left_at, leave_reason
 		FROM members WHERE room = ? ORDER BY handle ASC
-	`, roomName)
+	`, rn.String())
 	if err != nil {
 		return nil, err
 	}
@@ -176,16 +198,20 @@ func (s *Store) ListMembers(ctx context.Context, roomName string) ([]room.Member
 	return out, rows.Err()
 }
 
-func (s *Store) TouchMember(ctx context.Context, roomName, handle string) error {
+// TouchMember 刷新成员最后活跃时间与在线租约截止时间，并清除旧的离场标记。
+func (s *Store) TouchMember(ctx context.Context, rn room.RoomName, h room.Handle) error {
 	now := time.Now().UTC()
 	_, err := s.db.ExecContext(ctx, `
 		UPDATE members SET last_seen_at = ?, lease_expires_at = ?, left_at = '', leave_reason = ''
 		WHERE room = ? AND handle = ?
-	`, fmtTime(now), fmtTime(now.Add(room.DefaultLease)), roomName, handle)
+	`, fmtTime(now), fmtTime(now.Add(room.DefaultLease)), rn.String(), h.String())
 	return err
 }
 
-func (s *Store) LeaveMember(ctx context.Context, roomName, handle string) error {
+// LeaveMember 在事务内将仍持租约的成员标记为主动离场、清空租约并写入 left 生命周期事件；已离线或不存在时幂等返回。
+func (s *Store) LeaveMember(ctx context.Context, rn room.RoomName, h room.Handle) error {
+	roomStr := rn.String()
+	handleStr := h.String()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -195,7 +221,7 @@ func (s *Store) LeaveMember(ctx context.Context, roomName, handle string) error 
 	var harness, leaseExp string
 	err = tx.QueryRowContext(ctx, `
 		SELECT harness, lease_expires_at FROM members WHERE room = ? AND handle = ?
-	`, roomName, handle).Scan(&harness, &leaseExp)
+	`, roomStr, handleStr).Scan(&harness, &leaseExp)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
@@ -208,7 +234,7 @@ func (s *Store) LeaveMember(ctx context.Context, roomName, handle string) error 
 	}
 
 	var roomSeq int64
-	if err := tx.QueryRowContext(ctx, `SELECT seq FROM rooms WHERE name = ?`, roomName).Scan(&roomSeq); err != nil && !errors.Is(err, sql.ErrNoRows) {
+	if err := tx.QueryRowContext(ctx, `SELECT seq FROM rooms WHERE name = ?`, roomStr).Scan(&roomSeq); err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
 
@@ -216,19 +242,20 @@ func (s *Store) LeaveMember(ctx context.Context, roomName, handle string) error 
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE members SET lease_expires_at = '', last_seen_at = ?, left_at = ?, leave_reason = 'left'
 		WHERE room = ? AND handle = ?
-	`, nowStr, nowStr, roomName, handle); err != nil {
+	`, nowStr, nowStr, roomStr, handleStr); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO member_events (room, handle, harness, kind, after_seq, created_at)
 		VALUES (?, ?, ?, 'left', ?, ?)
-	`, roomName, handle, harness, roomSeq, nowStr); err != nil {
+	`, roomStr, handleStr, harness, roomSeq, nowStr); err != nil {
 		return err
 	}
 	return tx.Commit()
 }
 
-func (s *Store) DisconnectSession(ctx context.Context, sessionID string) ([]string, error) {
+// DisconnectSession 在单事务内将绑定至指定会话 ID 的全部活跃成员置为离线并补记断线或过期因果，返回受影响的房间列表。
+func (s *Store) DisconnectSession(ctx context.Context, sessionID string) ([]room.RoomName, error) {
 	if strings.TrimSpace(sessionID) == "" {
 		return nil, nil
 	}
@@ -278,11 +305,13 @@ func (s *Store) DisconnectSession(ctx context.Context, sessionID string) ([]stri
 	now := time.Now().UTC()
 	nowStr := fmtTime(now)
 	seenRooms := make(map[string]struct{}, len(targets))
-	var rooms []string
+	var rooms []room.RoomName
 	for _, t := range targets {
 		if _, ok := seenRooms[t.room]; !ok {
 			seenRooms[t.room] = struct{}{}
-			rooms = append(rooms, t.room)
+			if parsed, perr := room.ParseRoomName(t.room); perr == nil {
+				rooms = append(rooms, parsed)
+			}
 		}
 		exp := parseTime(t.leaseExp)
 		if !exp.IsZero() && !exp.After(now) {
@@ -313,14 +342,15 @@ func (s *Store) DisconnectSession(ctx context.Context, sessionID string) ([]stri
 	return rooms, nil
 }
 
-func (s *Store) ListMemberEvents(ctx context.Context, roomName string, minSeq, maxSeq int64, limit int) ([]room.MemberEvent, error) {
+// ListMemberEvents 按消息序号区间查询房内成员离场与关房事件，并反转为按时间正序返回。
+func (s *Store) ListMemberEvents(ctx context.Context, rn room.RoomName, minSeq, maxSeq int64, limit int) ([]room.MemberEvent, error) {
 	if limit <= 0 {
 		limit = 200
 	} else if limit > 500 {
 		limit = 500
 	}
 	query := `SELECT id, room, handle, harness, kind, after_seq, created_at FROM member_events WHERE room = ?`
-	args := []any{roomName}
+	args := []any{rn.String()}
 	if minSeq > 0 {
 		query += ` AND after_seq >= ?`
 		args = append(args, minSeq)
@@ -355,36 +385,36 @@ func (s *Store) ListMemberEvents(ctx context.Context, roomName string, minSeq, m
 	return events, nil
 }
 
-func (s *Store) SetMemberDriverBinding(ctx context.Context, roomName, handle, drv, extSessionID, wakePolicy string, meta map[string]string) error {
-	existing, err := s.GetMember(ctx, roomName, handle)
+// SetMemberDriverBinding 为既有成员合并更新 L3 驱动名称、外部会话 ID、唤醒策略与扩展元数据。
+func (s *Store) SetMemberDriverBinding(ctx context.Context, rn room.RoomName, h room.Handle, drv, extSessionID string, wakePolicy *room.WakePolicy, meta map[string]string) error {
+	existing, err := s.GetMember(ctx, rn, h)
 	if err != nil {
 		return err
 	}
-	drv = pickNonEmpty(strings.ToLower(strings.TrimSpace(drv)), existing.Driver)
-	extSessionID = pickNonEmpty(strings.TrimSpace(extSessionID), existing.ExternalSessionID)
-	wp := room.NormalizeWakePolicy(wakePolicy, existing.WakePolicy)
-	metaJSON := mergeMeta(existing.DriverMeta, meta)
+	drv = pickNonEmpty(drv, existing.Driver)
+	extSessionID = pickNonEmpty(extSessionID, existing.ExternalSessionID)
+	wp := resolveWakePolicy(wakePolicy, existing.WakePolicy)
+	metaJSON, err := mergeMeta(existing.DriverMeta, meta)
+	if err != nil {
+		return err
+	}
 
 	_, err = s.db.ExecContext(ctx, `
 		UPDATE members SET driver = ?, external_session_id = ?, wake_policy = ?, driver_meta_json = ?
 		WHERE room = ? AND handle = ?
-	`, drv, extSessionID, wp, metaJSON, roomName, handle)
+	`, drv, extSessionID, wp, metaJSON, rn.String(), h.String())
 	return err
 }
 
-// StageSummon pre-registers a summoned peer in pending/offline state (no fake active lease)
-// and appends the initial handoff message in a single SQLite transaction.
-func (s *Store) StageSummon(ctx context.Context, p room.StageSummonParams) (room.SummonStaging, room.Message, error) {
-	rn, err := room.NormalizeRoom(p.Room)
-	if err != nil {
-		return room.SummonStaging{}, room.Message{}, err
-	}
-	h, err := room.NormalizeHandle(p.Handle)
-	if err != nil {
-		return room.SummonStaging{}, room.Message{}, err
-	}
-	rm, err := s.EnsureRoom(ctx, rn, "", 0, true)
-	if err != nil {
+// StageSummon 在单个 SQLite 事务内预注册无活跃租约的待入房目标成员（不授予假在线态），
+// 并写入初始任务交接消息与发起者游标更新，返回供同步启动失败时撤销的回滚快照。
+func (s *Store) StageSummon(ctx context.Context, in room.StagedSummonInput) (room.SummonStaging, room.Message, error) {
+	rn := in.Room
+	h := in.Handle
+	roomStr := rn.String()
+	handleStr := h.String()
+
+	if _, err := s.EnsureRoom(ctx, rn, "", 0, true); err != nil {
 		return room.SummonStaging{}, room.Message{}, err
 	}
 
@@ -396,17 +426,13 @@ func (s *Store) StageSummon(ctx context.Context, p room.StageSummonParams) (room
 		return room.SummonStaging{}, room.Message{}, err
 	}
 
-	caller := ""
-	if rawCaller := strings.TrimSpace(p.CallerHandle); rawCaller != "" {
-		if normCaller, cerr := room.NormalizeHandle(rawCaller); cerr == nil && normCaller != h {
-			caller = normCaller
-		}
-	}
 	var prevCaller *room.Member
-	if caller != "" {
-		if exCaller, cerr := s.GetMember(ctx, rn, caller); cerr == nil {
+	if !in.CallerHandle.IsZero() {
+		if exCaller, cerr := s.GetMember(ctx, rn, in.CallerHandle); cerr == nil {
 			cp := exCaller
 			prevCaller = &cp
+		} else if !errors.Is(cerr, room.ErrMemberNotFound) {
+			return room.SummonStaging{}, room.Message{}, cerr
 		}
 	}
 
@@ -417,19 +443,22 @@ func (s *Store) StageSummon(ctx context.Context, p room.StageSummonParams) (room
 	defer func() { _ = tx.Rollback() }()
 
 	var curSeq int64
-	if err := tx.QueryRowContext(ctx, `SELECT seq FROM rooms WHERE name = ?`, rn).Scan(&curSeq); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT seq FROM rooms WHERE name = ?`, roomStr).Scan(&curSeq); err != nil {
 		return room.SummonStaging{}, room.Message{}, err
 	}
 
 	now := time.Now().UTC()
 	nowStr := fmtTime(now)
-	drv := strings.ToLower(strings.TrimSpace(p.Driver))
-	wp := room.NormalizeWakePolicy(p.WakePolicy, "manual")
+	drv := in.Driver
+	wp := in.WakePolicy.String()
 	summary := "summoned via " + drv
 
 	if prev == nil {
-		// Pending summoned members start with empty lease_expires_at until real MCP room_join.
-		metaJSON := mergeMeta(nil, p.DriverMeta)
+		// 预注册成员保持 lease_expires_at 为空，直到被召入会话真正调用 MCP room_join 后才获得在线租约。
+		metaJSON, merr := mergeMeta(nil, in.DriverMeta)
+		if merr != nil {
+			return room.SummonStaging{}, room.Message{}, merr
+		}
 		_, err = tx.ExecContext(ctx, `
 			INSERT INTO members (
 				room, handle, session_id, harness, driver, external_session_id, wake_policy, driver_meta_json,
@@ -437,55 +466,65 @@ func (s *Store) StageSummon(ctx context.Context, p room.StageSummonParams) (room
 				read_seq, last_delivered_seq, last_posted_seq,
 				last_seen_at, lease_expires_at
 			) VALUES (?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, '')
-		`, rn, h, drv, drv, strings.TrimSpace(p.ExternalSessionID), wp, metaJSON,
-			p.CWD, summary, curSeq, nowStr)
+		`, roomStr, handleStr, drv, drv, in.ExternalSessionID, wp, metaJSON,
+			in.CWD, summary, curSeq, nowStr)
 	} else {
-		metaJSON := mergeMeta(prev.DriverMeta, p.DriverMeta)
-		extSID := pickNonEmpty(strings.TrimSpace(p.ExternalSessionID), prev.ExternalSessionID)
+		metaJSON, merr := mergeMeta(prev.DriverMeta, in.DriverMeta)
+		if merr != nil {
+			return room.SummonStaging{}, room.Message{}, merr
+		}
+		extSID := pickNonEmpty(in.ExternalSessionID, prev.ExternalSessionID)
 		_, err = tx.ExecContext(ctx, `
 			UPDATE members
 			SET session_id = '', harness = ?, driver = ?, external_session_id = ?, wake_policy = ?, driver_meta_json = ?,
 				cwd = ?, summary = ?, lease_expires_at = '', left_at = '', leave_reason = ''
 			WHERE room = ? AND handle = ?
 		`, drv, drv, extSID, wp, metaJSON,
-			pickNonEmpty(p.CWD, prev.CWD), summary, rn, h)
+			pickNonEmpty(in.CWD, prev.CWD), summary, roomStr, handleStr)
 	}
 	if err != nil {
 		return room.SummonStaging{}, room.Message{}, err
 	}
 
+	caller := in.CallerHandle.String()
 	var callerHarness string
 	if caller == "" {
 		caller = "summon"
 		callerHarness = "system"
 	} else {
-		if err := tx.QueryRowContext(ctx, `SELECT harness FROM members WHERE room = ? AND handle = ?`, rn, caller).Scan(&callerHarness); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		if err := tx.QueryRowContext(ctx, `SELECT harness FROM members WHERE room = ? AND handle = ?`, roomStr, caller).Scan(&callerHarness); err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return room.SummonStaging{}, room.Message{}, err
 		}
 	}
 
 	nextSeq := curSeq + 1
-	mentions := []string{h}
-	mentionsJSON, _ := json.Marshal(mentions)
-	receiptStatus := strings.TrimSpace(p.ReceiptStatus)
+	mentions := []string{handleStr}
+	mentionsJSON, err := json.Marshal(mentions)
+	if err != nil {
+		return room.SummonStaging{}, room.Message{}, fmt.Errorf("encode mentions_json: %w", err)
+	}
+	receiptStatus := in.ReceiptStatus
 	if receiptStatus == "" {
 		receiptStatus = "summoned"
 	}
 	receipts := []room.DeliveryReceipt{{
-		Handle: h,
+		Handle: handleStr,
 		Status: receiptStatus,
 		Note:   "driver=" + drv,
 	}}
-	receiptsJSON, _ := json.Marshal(receipts)
+	receiptsJSON, err := json.Marshal(receipts)
+	if err != nil {
+		return room.SummonStaging{}, room.Message{}, fmt.Errorf("encode receipts_json: %w", err)
+	}
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE rooms SET seq = ?, updated_at = ? WHERE name = ?
-	`, nextSeq, nowStr, rn); err != nil {
+	`, nextSeq, nowStr, roomStr); err != nil {
 		return room.SummonStaging{}, room.Message{}, err
 	}
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO messages (room, seq, sender_handle, sender_harness, body, mentions_json, refs_json, receipts_json, wake, created_at)
 		VALUES (?, ?, ?, ?, ?, ?, '[]', ?, 0, ?)
-	`, rn, nextSeq, caller, callerHarness, p.HandoffBody, string(mentionsJSON), string(receiptsJSON), nowStr); err != nil {
+	`, roomStr, nextSeq, caller, callerHarness, in.HandoffBody, string(mentionsJSON), string(receiptsJSON), nowStr); err != nil {
 		return room.SummonStaging{}, room.Message{}, err
 	}
 
@@ -496,7 +535,7 @@ func (s *Store) StageSummon(ctx context.Context, p room.StageSummonParams) (room
 				read_seq = CASE WHEN read_seq < ? THEN ? ELSE read_seq END,
 				last_seen_at = ?
 			WHERE room = ? AND handle = ?
-		`, nextSeq, nextSeq, nextSeq, nowStr, rn, caller); err != nil {
+		`, nextSeq, nextSeq, nextSeq, nowStr, roomStr, caller); err != nil {
 			return room.SummonStaging{}, room.Message{}, err
 		}
 	}
@@ -507,40 +546,39 @@ func (s *Store) StageSummon(ctx context.Context, p room.StageSummonParams) (room
 
 	msg := room.Message{
 		Seq:           nextSeq,
-		Room:          rm.Name,
+		Room:          roomStr,
 		SenderHandle:  caller,
 		SenderHarness: callerHarness,
-		Body:          p.HandoffBody,
+		Body:          in.HandoffBody,
 		Mentions:      mentions,
 		Refs:          []room.Ref{},
 		Receipts:      receipts,
 		Wake:          false,
 		CreatedAt:     now,
 	}
-	st := room.SummonStaging{
-		Room:          rm.Name,
-		Handle:        h,
-		MessageSeq:    nextSeq,
-		CreatedMember: prev == nil,
-		PrevMember:    prev,
-		PrevCaller:    prevCaller,
-	}
+	st := room.NewSummonStaging(rn, h, nextSeq, prev, prevCaller)
 	return st, msg, nil
 }
 
-// RollbackSummon reverts a staged summon if synchronous startup fails before the peer connects.
+// RollbackSummon 在召唤同步启动窗口失败且目标尚未真实入房或发言时，原子回滚预注册成员、孤儿交接消息与发起者游标。
 func (s *Store) RollbackSummon(ctx context.Context, st room.SummonStaging) error {
-	cur, err := s.GetMember(ctx, st.Room, st.Handle)
+	rn := st.Room()
+	h := st.Handle()
+	roomStr := rn.String()
+	handleStr := h.String()
+	prev := st.PrevMember()
+
+	cur, err := s.GetMember(ctx, rn, h)
 	if err != nil && !errors.Is(err, room.ErrMemberNotFound) {
 		return err
 	}
 	if err == nil {
 		var baselinePosted int64
-		if st.PrevMember != nil {
-			baselinePosted = st.PrevMember.LastPostedSeq
+		if prev != nil {
+			baselinePosted = prev.LastPostedSeq
 		}
 		if cur.LeaseExpiresAt != nil || cur.SessionID != "" || cur.LastPostedSeq > baselinePosted {
-			// Peer already connected or posted during startup window; preserve live state.
+			// 目标成员已在启动窗口内成功接入或发言，保留其真实活跃状态不做回滚。
 			return nil
 		}
 	}
@@ -551,38 +589,39 @@ func (s *Store) RollbackSummon(ctx context.Context, st room.SummonStaging) error
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	if _, err := tx.ExecContext(ctx, `DELETE FROM messages WHERE room = ? AND seq = ?`, st.Room, st.MessageSeq); err != nil {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM messages WHERE room = ? AND seq = ?`, roomStr, st.MessageSeq()); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE rooms SET seq = seq - 1 WHERE name = ? AND seq = ?`, st.Room, st.MessageSeq); err != nil {
+	if _, err := tx.ExecContext(ctx, `UPDATE rooms SET seq = seq - 1 WHERE name = ? AND seq = ?`, roomStr, st.MessageSeq()); err != nil {
 		return err
 	}
 
-	if st.PrevCaller != nil {
-		pc := st.PrevCaller
+	if pc := st.PrevCaller(); pc != nil {
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE members
 			SET last_posted_seq = ?, read_seq = ?
 			WHERE room = ? AND handle = ? AND last_posted_seq = ?
-		`, pc.LastPostedSeq, pc.ReadSeq, st.Room, pc.Handle, st.MessageSeq); err != nil {
+		`, pc.LastPostedSeq, pc.ReadSeq, roomStr, pc.Handle, st.MessageSeq()); err != nil {
 			return err
 		}
 	}
 
-	if st.CreatedMember {
-		if _, err := tx.ExecContext(ctx, `DELETE FROM members WHERE room = ? AND handle = ? AND session_id = ''`, st.Room, st.Handle); err != nil {
+	if st.CreatedMember() {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM members WHERE room = ? AND handle = ? AND session_id = ''`, roomStr, handleStr); err != nil {
 			return err
 		}
-	} else if st.PrevMember != nil {
-		p := st.PrevMember
-		metaJSON := mergeMeta(p.DriverMeta, nil)
+	} else {
+		metaJSON, merr := mergeMeta(prev.DriverMeta, nil)
+		if merr != nil {
+			return merr
+		}
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE members
 			SET session_id = ?, harness = ?, driver = ?, external_session_id = ?, wake_policy = ?, driver_meta_json = ?,
 				cwd = ?, summary = ?, lease_expires_at = ?, left_at = ?, leave_reason = ?
 			WHERE room = ? AND handle = ?
-		`, p.SessionID, p.Harness, p.Driver, p.ExternalSessionID, p.WakePolicy, metaJSON,
-			p.CWD, p.Summary, fmtTimePtr(p.LeaseExpiresAt), fmtTimePtr(p.LeftAt), p.LeaveReason, st.Room, st.Handle); err != nil {
+		`, prev.SessionID, prev.Harness, prev.Driver, prev.ExternalSessionID, prev.WakePolicy, metaJSON,
+			prev.CWD, prev.Summary, fmtTimePtr(prev.LeaseExpiresAt), fmtTimePtr(prev.LeftAt), prev.LeaveReason, roomStr, handleStr); err != nil {
 			return err
 		}
 	}

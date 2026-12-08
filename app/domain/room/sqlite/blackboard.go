@@ -1,3 +1,4 @@
+// 本文件实现房间共享黑板键值对（含乐观锁版本校验）的 SQLite 持久化操作。
 package sqlite
 
 import (
@@ -5,21 +6,17 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/phantom5099/AgentAgora/app/domain/room"
 )
 
-func (s *Store) ListState(ctx context.Context, roomName string) ([]room.StateEntry, error) {
-	rn, err := room.NormalizeRoom(roomName)
-	if err != nil {
-		return nil, err
-	}
+// ListState 按键名字典序升序列出指定房间共享黑板的全部条目。
+func (s *Store) ListState(ctx context.Context, rn room.RoomName) ([]room.StateEntry, error) {
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT room, key, value, version, updated_by, updated_at
 		FROM room_state WHERE room = ? ORDER BY key ASC
-	`, rn)
+	`, rn.String())
 	if err != nil {
 		return nil, err
 	}
@@ -38,36 +35,27 @@ func (s *Store) ListState(ctx context.Context, roomName string) ([]room.StateEnt
 	return out, rows.Err()
 }
 
-func (s *Store) GetState(ctx context.Context, roomName, key string) (*room.StateEntry, error) {
-	rn, err := room.NormalizeRoom(roomName)
-	if err != nil {
-		return nil, err
-	}
+// GetState 读取指定房间共享黑板中的单个键条目，不存在时返回 room.ErrStateNotFound。
+func (s *Store) GetState(ctx context.Context, rn room.RoomName, key string) (room.StateEntry, error) {
 	var e room.StateEntry
 	var updatedAt string
-	err = s.db.QueryRowContext(ctx, `
+	err := s.db.QueryRowContext(ctx, `
 		SELECT room, key, value, version, updated_by, updated_at
 		FROM room_state WHERE room = ? AND key = ?
-	`, rn, strings.TrimSpace(key)).Scan(&e.Room, &e.Key, &e.Value, &e.Version, &e.UpdatedBy, &updatedAt)
+	`, rn.String(), key).Scan(&e.Room, &e.Key, &e.Value, &e.Version, &e.UpdatedBy, &updatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil, nil
+		return room.StateEntry{}, room.ErrStateNotFound
 	}
-	if err != nil {
-		return nil, err
-	}
-	e.UpdatedAt = parseTime(updatedAt)
-	return &e, nil
-}
-
-func (s *Store) SetState(ctx context.Context, roomName, key, value, updatedBy string, expectedVersion *int64) (room.StateEntry, error) {
-	rn, err := room.NormalizeRoom(roomName)
 	if err != nil {
 		return room.StateEntry{}, err
 	}
-	k := strings.TrimSpace(key)
-	if k == "" {
-		return room.StateEntry{}, fmt.Errorf("%w: state key cannot be empty", room.ErrInvalidArgument)
-	}
+	e.UpdatedAt = parseTime(updatedAt)
+	return e, nil
+}
+
+// SetState 在单事务内校验可选的乐观锁期望版本、写入或更新黑板条目并递增版本号，冲突时返回 room.ErrVersionConflict。
+func (s *Store) SetState(ctx context.Context, rn room.RoomName, key, value, updatedBy string, expectedVersion *int64) (room.StateEntry, error) {
+	roomStr := rn.String()
 	if _, err := s.EnsureRoom(ctx, rn, "", 0, false); err != nil {
 		return room.StateEntry{}, err
 	}
@@ -79,7 +67,7 @@ func (s *Store) SetState(ctx context.Context, roomName, key, value, updatedBy st
 	defer func() { _ = tx.Rollback() }()
 
 	var curVersion int64
-	err = tx.QueryRowContext(ctx, `SELECT version FROM room_state WHERE room = ? AND key = ?`, rn, k).Scan(&curVersion)
+	err = tx.QueryRowContext(ctx, `SELECT version FROM room_state WHERE room = ? AND key = ?`, roomStr, key).Scan(&curVersion)
 	exists := true
 	if errors.Is(err, sql.ErrNoRows) {
 		exists = false
@@ -89,7 +77,7 @@ func (s *Store) SetState(ctx context.Context, roomName, key, value, updatedBy st
 	}
 
 	if expectedVersion != nil && *expectedVersion != curVersion {
-		return room.StateEntry{}, fmt.Errorf("%w: key %q has version %d, expected %d", room.ErrVersionConflict, k, curVersion, *expectedVersion)
+		return room.StateEntry{}, fmt.Errorf("%w: key %q has version %d, expected %d", room.ErrVersionConflict, key, curVersion, *expectedVersion)
 	}
 
 	now := time.Now().UTC()
@@ -99,25 +87,25 @@ func (s *Store) SetState(ctx context.Context, roomName, key, value, updatedBy st
 		_, err = tx.ExecContext(ctx, `
 			INSERT INTO room_state (room, key, value, version, updated_by, updated_at)
 			VALUES (?, ?, ?, ?, ?, ?)
-		`, rn, k, value, nextVersion, updatedBy, nowStr)
+		`, roomStr, key, value, nextVersion, updatedBy, nowStr)
 	} else {
 		_, err = tx.ExecContext(ctx, `
 			UPDATE room_state SET value = ?, version = ?, updated_by = ?, updated_at = ?
 			WHERE room = ? AND key = ?
-		`, value, nextVersion, updatedBy, nowStr, rn, k)
+		`, value, nextVersion, updatedBy, nowStr, roomStr, key)
 	}
 	if err != nil {
 		return room.StateEntry{}, err
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE rooms SET updated_at = ? WHERE name = ?`, nowStr, rn); err != nil {
+	if _, err := tx.ExecContext(ctx, `UPDATE rooms SET updated_at = ? WHERE name = ?`, nowStr, roomStr); err != nil {
 		return room.StateEntry{}, err
 	}
 	if err := tx.Commit(); err != nil {
 		return room.StateEntry{}, err
 	}
 	return room.StateEntry{
-		Room:      rn,
-		Key:       k,
+		Room:      roomStr,
+		Key:       key,
 		Value:     value,
 		Version:   nextVersion,
 		UpdatedBy: updatedBy,
@@ -125,12 +113,9 @@ func (s *Store) SetState(ctx context.Context, roomName, key, value, updatedBy st
 	}, nil
 }
 
-func (s *Store) DeleteState(ctx context.Context, roomName, key string) (bool, error) {
-	rn, err := room.NormalizeRoom(roomName)
-	if err != nil {
-		return false, err
-	}
-	res, err := s.db.ExecContext(ctx, `DELETE FROM room_state WHERE room = ? AND key = ?`, rn, strings.TrimSpace(key))
+// DeleteState 删除房间共享黑板中的指定键，并返回是否实际删除了既有记录。
+func (s *Store) DeleteState(ctx context.Context, rn room.RoomName, key string) (bool, error) {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM room_state WHERE room = ? AND key = ?`, rn.String(), key)
 	if err != nil {
 		return false, err
 	}

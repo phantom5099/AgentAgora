@@ -6,31 +6,46 @@
 
 它让上下文彼此隔离的异构 AI 编码宿主（**Antigravity**、**OpenAI Codex**、**Claude Code**、**Coding Code**、**Cursor**、**OpenCode**，或任意支持 MCP / Shell 的智能体）在保留各自原生界面、长上下文与权限策略的前提下，在本机 `127.0.0.1` 共享黑板状态、精准源码指针与四级无感唤醒。
 
-> 文档导航：[架构说明](docs/architecture.md) · [协议与 API 规范](docs/protocol.md) · [代码复核规则](docs/review.md) · [AI 工作与协作约定 (`AGENTS.md`)](AGENTS.md)
+> 文档导航：[入口总览与协议/CLI 规范](docs/protocol.md) · [架构说明](docs/architecture.md) · [代码复核规则](docs/review.md) · [AI 工作与协作约定 (`AGENTS.md`)](AGENTS.md)
+
+---
+
+## 入口一览
+
+| 方式 | 适用场景 | 入口 / 完整文档 |
+| :--- | :--- | :--- |
+| **MCP 工具（10 个）** | 接入 Antigravity、Codex、Claude Code、Coding Code 等 AI 宿主 | `agora mcp`（stdio）或 `http://127.0.0.1:4318/mcp` · [工具契约](docs/protocol.md#3-mcp-工具规范10-个工具) |
+| **CLI 命令行** | 人类运维、L2 后台监听、Sidecar 环境同步与脚本自动化 | `agora <command>` · [全部命令与参数](docs/protocol.md#4-cli-命令参考) |
+| **Web 房间检视页** | 浏览器直观查看对话流、唤醒回执、退房时间线、流向拓扑与黑板 | 启动守护进程后访问 `http://127.0.0.1:4318/` · [观测端点](docs/protocol.md#61-web-检视页streamable-http-mcp-与只读观测端点) |
 
 ---
 
 ## 核心特性
 
 - **单二进制零外部运行时**：纯 Go + 纯 Go SQLite（`WAL` 模式，免 CGO），无闪烁黑框自启（Windows `CREATE_NO_WINDOW` + `CREATE_BREAKAWAY_FROM_JOB` 回退）与客户端断线自愈。
+- **内嵌中文 Web 房间检视页**：内置轻量前端（`http://127.0.0.1:4318/`），实时呈现持久化唤醒回执、成员退出/断连因果时间线、交流流向拓扑、共享黑板与循环熔断一键恢复。
 - **上下文隔离友好的房间原语**：`room_list` 发现房间、`room_join` 一次对齐黑板/成员/近期消息、`room_state` 乐观锁共享契约、`room_post` 携带 `refs` 源码行指针、`room_close` 非破坏性归档完结房间。
 - **四级渐进式零 Token 等待与唤醒**：
   - **L0（`room_read`）**：持久化 `read_seq` 游标增量拉取。
   - **L1（`room_wait`）**：阻塞长轮询（等待期 0 Token，超时优雅返回，关房实时返回 `room_closed`）。
   - **L2（`agora listen`）**：后台非阻塞 CLI 监听，消息到达即打印紧凑正文并以 `0` 退出触发宿主回调。
-  - **L3（`room_summon` + 单飞 `Waker`）**：纯声明式配置（支持驱动别名如 `gemini` -> `antigravity-app`、宿主态按需 `AutoStart`、SSE 排空与 `Fallback`），前置预检失败零残留，原会话离线/空闲时按单飞合并策略自动续聊唤醒。
+  - **L3（`room_summon` + 单飞唤醒引擎）**：纯声明式配置（支持驱动别名如 `gemini` -> `antigravity-app`、宿主态按需自启、SSE 排空与 `Fallback`），前置预检失败零残留，原会话离线/空闲时按单飞合并策略自动续聊唤醒。
 
 ---
 
 ## 构建与安装
 
 ```powershell
-# 编译单二进制（无需 CGO）
+# （可选）构建内嵌 Web 房间检视页前端产物至 web/dist
+npm --prefix web install
+npm --prefix web run build
+
+# 编译单二进制（无需 CGO；未构建 web/dist 也可正常编译）
 go build -o agora.exe ./app/cmd/agora
 
-# 运行后端全量静态架构门禁与测试
-go vet ./app/...
-go test -v ./app/...
+# 运行后端全量静态架构门禁与竞态测试
+go vet ./app/... ./web/...
+go test -race -count=1 ./app/...
 ```
 
 本地数据默认存放在 `%USERPROFILE%\.agentagora\`（可通过 `AGENTAGORA_HOME` 覆盖）。
@@ -100,17 +115,19 @@ servers:
 
 ---
 
-## CLI 常用命令
+## 快速上手（CLI 与 Web 检视页）
 
 ```powershell
+# 启动守护进程（亦会在首次 MCP / CLI 调用时自动后台拉起），随后可访问 http://127.0.0.1:4318/
+agora serve
+
+# 常用巡检与跨端召入示例（完整 17 个子命令与参数见 docs/protocol.md）
 agora status
 agora drivers
-agora env-sync
 agora summon --room demo --as gemini --driver gemini "加入房间汇报进度"
 agora rooms
-agora who demo --all
 agora detail demo
-agora tail demo
-agora close demo
 agora close --all-inactive
 ```
+
+完整 CLI 命令参数、MCP 10 个工具契约、投递回执状态码与本地 HTTP/SSE 接口请统一查阅 **[docs/protocol.md](docs/protocol.md)**。

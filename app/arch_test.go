@@ -1,6 +1,7 @@
 package app_test
 
 import (
+	"go/ast"
 	"go/parser"
 	"go/token"
 	"io/fs"
@@ -9,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"unicode"
 )
 
 const modulePrefix = "github.com/phantom5099/AgentAgora"
@@ -32,6 +34,9 @@ var forbiddenPkgNames = map[string]bool{
 	"shared":       true,
 	"util":         true,
 	"utils":        true,
+	"helper":       true,
+	"helpers":      true,
+	"misc":         true,
 	"model":        true,
 	"models":       true,
 	"orchestrator": true,
@@ -145,6 +150,13 @@ func checkImport(fromRelDir string, isTestFile bool, imp string) string {
 		}
 	}
 
+	// Embedded Web UI assets may only be wired at composition root app/cmd/* (or tests).
+	if isInternal && hasPathPrefix(targetRel, "web") {
+		if !isTestFile && !hasPathPrefix(fromRelDir, "app/cmd") {
+			return "only app/cmd/* (or tests) may import embedded frontend package web"
+		}
+	}
+
 	switch {
 	case hasPathPrefix(fromRelDir, "app/platform"):
 		if isInternal && !hasPathPrefix(targetRel, "app/platform") {
@@ -216,6 +228,9 @@ func TestCheckImportBoundaryCases(t *testing.T) {
 		{"edge importing sqlite forbidden", "app/edge/httpapi", false, modulePrefix + "/app/domain/room/sqlite", false},
 		{"platform importing domain forbidden", "app/platform/paths", false, modulePrefix + "/app/domain/room", false},
 		{"domain importing mcp sdk forbidden", "app/domain/harness", false, "github.com/modelcontextprotocol/go-sdk/mcp", false},
+		{"cmd wires web embed", "app/cmd/agora", false, modulePrefix + "/web", true},
+		{"edge importing web embed forbidden", "app/edge/httpapi", false, modulePrefix + "/web", false},
+		{"domain importing web embed forbidden", "app/domain/room", false, modulePrefix + "/web", false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -225,4 +240,170 @@ func TestCheckImportBoundaryCases(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestChineseDocCommentCoverage(t *testing.T) {
+	repoRoot := filepath.Clean("..")
+	if _, err := os.Stat(filepath.Join(repoRoot, "go.mod")); err != nil {
+		t.Fatalf("locate repo root go.mod: %v", err)
+	}
+	var files []string
+	err := filepath.WalkDir(filepath.Join(repoRoot, "app"), func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.IsDir() {
+			if strings.HasPrefix(d.Name(), ".") {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if strings.HasSuffix(d.Name(), ".go") && !strings.HasSuffix(d.Name(), "_test.go") {
+			files = append(files, path)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walk app/: %v", err)
+	}
+	embedPath := filepath.Join(repoRoot, "web", "embed.go")
+	if _, statErr := os.Stat(embedPath); statErr != nil {
+		t.Fatalf("locate web/embed.go: %v", statErr)
+	}
+	files = append(files, embedPath)
+	if len(files) == 0 {
+		t.Fatalf("expected non-empty Go production file set")
+	}
+
+	fset := token.NewFileSet()
+	var violations []string
+	for _, path := range files {
+		astFile, parseErr := parser.ParseFile(fset, path, nil, parser.ParseComments)
+		if parseErr != nil {
+			t.Fatalf("parse %s: %v", path, parseErr)
+		}
+		rel, _ := filepath.Rel(repoRoot, path)
+		rel = filepath.ToSlash(rel)
+
+		if !hasChineseDoc(astFile.Doc) {
+			violations = append(violations, rel+":1: 缺少文件/包级中文注释")
+		}
+
+		for _, decl := range astFile.Decls {
+			switch d := decl.(type) {
+			case *ast.FuncDecl:
+				if !hasChineseDoc(d.Doc) {
+					pos := fset.Position(d.Pos())
+					violations = append(violations, rel+":"+strconv.Itoa(pos.Line)+": 函数 "+d.Name.Name+" 缺少中文注释")
+				}
+			case *ast.GenDecl:
+				if d.Tok == token.TYPE {
+					for _, spec := range d.Specs {
+						ts, ok := spec.(*ast.TypeSpec)
+						if !ok {
+							continue
+						}
+						if !hasChineseDoc(ts.Doc) && (len(d.Specs) != 1 || !hasChineseDoc(d.Doc)) {
+							pos := fset.Position(ts.Pos())
+							violations = append(violations, rel+":"+strconv.Itoa(pos.Line)+": 类型 "+ts.Name.Name+" 缺少中文注释")
+						}
+						checkTypeExprDocs(fset, rel, ts.Name.Name, ts.Type, &violations)
+					}
+				} else if d.Tok == token.CONST || d.Tok == token.VAR {
+					blockHasDoc := len(d.Specs) == 1 && hasChineseDoc(d.Doc)
+					for _, spec := range d.Specs {
+						vs, ok := spec.(*ast.ValueSpec)
+						if !ok {
+							continue
+						}
+						if vs.Comment != nil {
+							pos := fset.Position(vs.Comment.Pos())
+							violations = append(violations, rel+":"+strconv.Itoa(pos.Line)+": 常量/变量 "+valueSpecLabel(vs)+" 禁止使用行尾注释，请移至声明正上方")
+						}
+						specHasDoc := hasChineseDoc(vs.Doc)
+						if !specHasDoc && !blockHasDoc {
+							pos := fset.Position(vs.Pos())
+							violations = append(violations, rel+":"+strconv.Itoa(pos.Line)+": 常量/变量 "+valueSpecLabel(vs)+" 缺少独立前置中文注释（禁止行尾注释）")
+						}
+					}
+				}
+			}
+		}
+	}
+
+	if len(violations) > 0 {
+		t.Fatalf("Go 中文注释覆盖率未达标（共 %d 处）:\n%s", len(violations), strings.Join(violations, "\n"))
+	}
+}
+
+func checkTypeExprDocs(fset *token.FileSet, rel, typeName string, expr ast.Expr, violations *[]string) {
+	switch t := expr.(type) {
+	case *ast.StructType:
+		if t.Fields == nil {
+			return
+		}
+		for _, field := range t.Fields.List {
+			label := fieldLabel(field)
+			if field.Comment != nil {
+				pos := fset.Position(field.Comment.Pos())
+				*violations = append(*violations, rel+":"+strconv.Itoa(pos.Line)+": 结构体 "+typeName+" 字段 "+label+" 禁止使用行尾注释，请移至字段正上方")
+			}
+			if !hasChineseDoc(field.Doc) {
+				pos := fset.Position(field.Pos())
+				*violations = append(*violations, rel+":"+strconv.Itoa(pos.Line)+": 结构体 "+typeName+" 字段 "+label+" 缺少独立前置中文注释（禁止行尾注释）")
+			}
+			checkTypeExprDocs(fset, rel, typeName+"."+label, field.Type, violations)
+		}
+	case *ast.InterfaceType:
+		if t.Methods == nil {
+			return
+		}
+		for _, method := range t.Methods.List {
+			if method.Comment != nil {
+				pos := fset.Position(method.Comment.Pos())
+				*violations = append(*violations, rel+":"+strconv.Itoa(pos.Line)+": 接口 "+typeName+" 成员 "+fieldLabel(method)+" 禁止使用行尾注释，请移至成员正上方")
+			}
+			if !hasChineseDoc(method.Doc) {
+				pos := fset.Position(method.Pos())
+				*violations = append(*violations, rel+":"+strconv.Itoa(pos.Line)+": 接口 "+typeName+" 成员 "+fieldLabel(method)+" 缺少独立前置中文注释（禁止行尾注释）")
+			}
+		}
+	case *ast.StarExpr:
+		checkTypeExprDocs(fset, rel, typeName, t.X, violations)
+	case *ast.ArrayType:
+		checkTypeExprDocs(fset, rel, typeName, t.Elt, violations)
+	case *ast.MapType:
+		checkTypeExprDocs(fset, rel, typeName, t.Value, violations)
+	}
+}
+
+func valueSpecLabel(vs *ast.ValueSpec) string {
+	names := make([]string, 0, len(vs.Names))
+	for _, n := range vs.Names {
+		names = append(names, n.Name)
+	}
+	return strings.Join(names, ",")
+}
+
+func fieldLabel(f *ast.Field) string {
+	if len(f.Names) > 0 {
+		names := make([]string, 0, len(f.Names))
+		for _, n := range f.Names {
+			names = append(names, n.Name)
+		}
+		return strings.Join(names, ",")
+	}
+	return "<embedded>"
+}
+
+func hasChineseDoc(cg *ast.CommentGroup) bool {
+	if cg == nil {
+		return false
+	}
+	for _, r := range cg.Text() {
+		if unicode.Is(unicode.Han, r) {
+			return true
+		}
+	}
+	return false
 }

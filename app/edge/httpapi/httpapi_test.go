@@ -22,7 +22,7 @@ import (
 
 func newTestHTTPServer(t *testing.T) (*httptest.Server, *room.Service) {
 	t.Helper()
-	st, err := sqlite.Open(":memory:")
+	st, err := sqlite.Open(t.Context(), ":memory:")
 	if err != nil {
 		t.Fatalf("sqlite.Open: %v", err)
 	}
@@ -90,10 +90,9 @@ type noopHarnessPort struct{}
 func (noopHarnessPort) CheckSummonTarget(_ context.Context, r, h string) (string, string, error) {
 	return r, h, nil
 }
-func (noopHarnessPort) StageSummon(_ context.Context, _ harness.StageInput) (harness.StageToken, int64, error) {
-	return 1, 1, nil
+func (noopHarnessPort) StageSummon(_ context.Context, _ harness.StageInput) (harness.RollbackFunc, int64, error) {
+	return func(context.Context) error { return nil }, 1, nil
 }
-func (noopHarnessPort) RollbackSummon(_ context.Context, _ harness.StageToken) error { return nil }
 func (noopHarnessPort) BindMemberDriver(_ context.Context, _, _, _, _, _ string, _ map[string]string) error {
 	return nil
 }
@@ -106,14 +105,14 @@ func TestHTTPErrorStatusTaxonomyAndGracefulShutdownCancelsWait(t *testing.T) {
 	t.Setenv("ANTIGRAVITY_CSRF_TOKEN", "")
 	dir := t.TempDir()
 
-	st, err := sqlite.Open(":memory:")
+	st, err := sqlite.Open(t.Context(), ":memory:")
 	if err != nil {
 		t.Fatalf("sqlite.Open: %v", err)
 	}
 	t.Cleanup(func() { _ = st.Close() })
 
 	roomSvc := room.NewService(st)
-	harnessSvc := harness.NewService(t.Context(), harness.NewRegistry(dir), noopHarnessPort{})
+	harnessSvc := harness.NewService(t.Context(), dir, noopHarnessPort{})
 	t.Cleanup(harnessSvc.Close)
 
 	srv := httpapi.NewServer(roomSvc, harnessSvc, httpapi.Options{
@@ -162,18 +161,35 @@ func TestHTTPErrorStatusTaxonomyAndGracefulShutdownCancelsWait(t *testing.T) {
 	if _, err := cli.Join(t.Context(), room.JoinRequest{Room: "r", Handle: "waiter"}); err != nil {
 		t.Fatalf("Join: %v", err)
 	}
-	waitStarted := make(chan struct{})
+	waitDone := make(chan error, 1)
 	go func() {
-		close(waitStarted)
-		_, _ = cli.Wait(t.Context(), room.WaitRequest{Room: "r", Handle: "waiter", TimeoutSec: 30})
+		_, werr := cli.Wait(t.Context(), room.WaitRequest{Room: "r", Handle: "waiter", TimeoutSec: 30})
+		waitDone <- werr
 	}()
-	<-waitStarted
-	time.Sleep(40 * time.Millisecond)
+	waitDeadline := time.Now().Add(2 * time.Second)
+	waiterReady := false
+	for time.Now().Before(waitDeadline) {
+		if snap, ierr := roomSvc.InspectWakeMember(t.Context(), "r", "waiter"); ierr == nil && snap.Waiting {
+			waiterReady = true
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !waiterReady {
+		t.Fatalf("waiter did not register inside room.Service before shutdown")
+	}
 
 	stopAt := time.Now()
-	if err := cli.Stop(t.Context()); err != nil {
-		t.Fatalf("Stop: %v", err)
+	// Fire two concurrent shutdown requests to prove handleShutdown is idempotent under -race.
+	var stopWG sync.WaitGroup
+	stopWG.Add(2)
+	for range 2 {
+		go func() {
+			defer stopWG.Done()
+			_ = cli.Stop(t.Context())
+		}()
 	}
+	stopWG.Wait()
 	select {
 	case serr := <-serveDone:
 		if serr != nil {
@@ -184,6 +200,11 @@ func TestHTTPErrorStatusTaxonomyAndGracefulShutdownCancelsWait(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatalf("ListenAndServe hung waiting for active Wait request on shutdown")
+	}
+	select {
+	case <-waitDone:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("client Wait request did not unblock after daemon shutdown")
 	}
 }
 
@@ -379,5 +400,43 @@ func TestWebUIEndpointsPaginationSSESyncAndCSRF(t *testing.T) {
 	zeroSeq := int64(0)
 	if _, err := cli.Detail(ctx, room.DetailRequest{Room: "pag-room", BeforeSeq: &zeroSeq}); err == nil {
 		t.Fatalf("expected error for non-positive before_seq in POST /api/v1/rooms/detail")
+	}
+
+	// Invalid limit query param must return 400 Bad Request rather than silently defaulting.
+	for _, badURL := range []string{
+		ts.URL + "/api/v1/rooms/pag-room?limit=abc",
+		ts.URL + "/api/v1/rooms/pag-room?limit=-1",
+		ts.URL + "/api/v1/messages?limit=0",
+	} {
+		badResp, err := http.Get(badURL)
+		if err != nil {
+			t.Fatalf("GET %s: %v", badURL, err)
+		}
+		_ = badResp.Body.Close()
+		if badResp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("expected 400 for %s, got %d", badURL, badResp.StatusCode)
+		}
+	}
+
+	// POST /api/v1/rooms/close-inactive closes idle open rooms (pag-room, idle-http) without disturbing active rooms.
+	if _, err := cli.Join(ctx, room.JoinRequest{Room: "active-http", Handle: "keeper", SessionID: "s-keeper"}); err != nil {
+		t.Fatalf("Join active-http: %v", err)
+	}
+	if _, err := cli.Join(ctx, room.JoinRequest{Room: "idle-http", Handle: "ghost", SessionID: "s-ghost"}); err != nil {
+		t.Fatalf("Join idle-http: %v", err)
+	}
+	if _, err := cli.Leave(ctx, room.LeaveRequest{Room: "idle-http", Handle: "ghost"}); err != nil {
+		t.Fatalf("Leave idle-http: %v", err)
+	}
+	closedResp, err := cli.CloseInactive(ctx)
+	if err != nil {
+		t.Fatalf("CloseInactive: %v", err)
+	}
+	if len(closedResp.Closed) != 2 || closedResp.Closed[0] != "idle-http" || closedResp.Closed[1] != "pag-room" {
+		t.Fatalf("expected [idle-http pag-room] closed via HTTP, got %+v", closedResp.Closed)
+	}
+	activeDetail, err := cli.Detail(ctx, room.DetailRequest{Room: "active-http"})
+	if err != nil || activeDetail.Room.Closed {
+		t.Fatalf("expected active-http to remain open after CloseInactive, err=%v closed=%v", err, activeDetail.Room.Closed)
 	}
 }

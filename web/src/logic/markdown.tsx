@@ -1,4 +1,4 @@
-import type { ComponentChildren } from 'preact';
+import { Fragment, type ComponentChildren } from 'preact';
 import { isSafeHttpUrl } from './format';
 
 const FENCE_OPEN_RE = /^```/;
@@ -36,6 +36,7 @@ export function renderMarkdown(
   while (i < lines.length) {
     const startI = i;
     const line = lines[i];
+    if (line === undefined) break;
 
     if (line.trim() === '') {
       i += 1;
@@ -58,8 +59,10 @@ export function renderMarkdown(
       }
       const codeLines: string[] = [];
       i += 1;
-      while (i < lines.length && !FENCE_CLOSE_RE.test(lines[i])) {
-        codeLines.push(lines[i]);
+      while (i < lines.length) {
+        const cur = lines[i];
+        if (cur === undefined || FENCE_CLOSE_RE.test(cur)) break;
+        codeLines.push(cur);
         i += 1;
       }
       if (i < lines.length) i += 1;
@@ -83,7 +86,7 @@ export function renderMarkdown(
 
     // Headings # / ## / ###
     const headingMatch = line.match(HEADING_RE);
-    if (headingMatch) {
+    if (headingMatch && headingMatch[1] !== undefined && headingMatch[2] !== undefined) {
       const level = headingMatch[1].length;
       const text = headingMatch[2].trim();
       if (text) {
@@ -101,8 +104,10 @@ export function renderMarkdown(
     if (QUOTE_RE.test(line)) {
       const quoteLines: string[] = [];
       while (i < lines.length) {
-        const qm = lines[i].match(QUOTE_RE);
-        if (!qm) break;
+        const cur = lines[i];
+        if (cur === undefined) break;
+        const qm = cur.match(QUOTE_RE);
+        if (!qm || qm[1] === undefined) break;
         quoteLines.push(qm[1]);
         i += 1;
       }
@@ -118,8 +123,10 @@ export function renderMarkdown(
     if (CHECKLIST_RE.test(line)) {
       const items: { done: boolean; text: string }[] = [];
       while (i < lines.length) {
-        const m = lines[i].match(CHECKLIST_RE);
-        if (!m) break;
+        const cur = lines[i];
+        if (cur === undefined) break;
+        const m = cur.match(CHECKLIST_RE);
+        if (!m || m[1] === undefined) break;
         items.push({ done: m[1].toLowerCase() === 'x', text: m[2] ?? '' });
         i += 1;
       }
@@ -142,8 +149,10 @@ export function renderMarkdown(
     if (UL_RE.test(line)) {
       const items: string[] = [];
       while (i < lines.length) {
-        const m = lines[i].match(UL_RE);
-        if (!m) break;
+        const cur = lines[i];
+        if (cur === undefined) break;
+        const m = cur.match(UL_RE);
+        if (!m || m[1] === undefined) break;
         items.push(m[1]);
         i += 1;
       }
@@ -161,8 +170,10 @@ export function renderMarkdown(
     if (OL_RE.test(line)) {
       const items: string[] = [];
       while (i < lines.length) {
-        const m = lines[i].match(OL_RE);
-        if (!m) break;
+        const cur = lines[i];
+        if (cur === undefined) break;
+        const m = cur.match(OL_RE);
+        if (!m || m[1] === undefined) break;
         items.push(m[1]);
         i += 1;
       }
@@ -177,19 +188,21 @@ export function renderMarkdown(
     }
 
     // Regular paragraph (always consumes at least the current line)
-    const paraLines: string[] = [lines[i]];
+    const paraLines: string[] = [line];
     i += 1;
-    while (i < lines.length && lines[i].trim() !== '' && !isBlockStart(lines[i])) {
-      paraLines.push(lines[i]);
+    while (i < lines.length) {
+      const cur = lines[i];
+      if (cur === undefined || cur.trim() === '' || isBlockStart(cur)) break;
+      paraLines.push(cur);
       i += 1;
     }
     blocks.push(
       <p class="md-p" key={`p-${startI}`}>
         {paraLines.map((pl, idx) => (
-          <>
+          <Fragment key={idx}>
             {idx > 0 ? <br /> : null}
             {renderInline(pl)}
-          </>
+          </Fragment>
         ))}
       </p>,
     );
@@ -207,7 +220,7 @@ export function renderMarkdown(
 const INLINE_RE =
   /(`[^`\n]+`)|(\[([^\]]+)\]\(([^)\s]+)\))|(\*\*[^*\n]+\*\*)|(\*[^*\n]+\*)|(https?:\/\/[^\s<>()]+)|((?:^|[\s([{"'，。：；、])@[a-zA-Z0-9][a-zA-Z0-9._-]{0,63})/g;
 
-export function renderInline(text: string): ComponentChildren[] {
+function renderInline(text: string): ComponentChildren[] {
   const out: ComponentChildren[] = [];
   let lastIndex = 0;
   let keyIdx = 0;

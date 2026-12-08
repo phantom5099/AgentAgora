@@ -1,3 +1,4 @@
+// Package mcp 的核心房间协作工具（room_*）入参模式定义与注册实现。
 package mcp
 
 import (
@@ -8,76 +9,129 @@ import (
 	"github.com/phantom5099/AgentAgora/app/domain/room"
 )
 
+// roomListInput 定义 room_list 工具的查询过滤入参。
 type roomListInput struct {
-	IncludeEmpty  bool   `json:"include_empty,omitempty" jsonschema:"Include open rooms with 0 online members and 0 messages (default false)"`
-	IncludeClosed bool   `json:"include_closed,omitempty" jsonschema:"Include closed/archived rooms (default false)"`
-	OnlyOnline    bool   `json:"only_online,omitempty" jsonschema:"Only return rooms that currently have at least 1 online member (default false)"`
-	Workspace     string `json:"workspace,omitempty" jsonschema:"Optional workspace path substring to filter rooms"`
+	// IncludeEmpty 表示是否包含无在线成员且无消息的空房间。
+	IncludeEmpty bool `json:"include_empty,omitempty" jsonschema:"Include open rooms with 0 online members and 0 messages (default false)"`
+	// IncludeClosed 表示是否包含已归档关闭的房间。
+	IncludeClosed bool `json:"include_closed,omitempty" jsonschema:"Include closed/archived rooms (default false)"`
+	// OnlyOnline 表示是否仅返回至少有一名在线成员的房间。
+	OnlyOnline bool `json:"only_online,omitempty" jsonschema:"Only return rooms that currently have at least 1 online member (default false)"`
+	// Workspace 用于按工作区路径子串过滤房间。
+	Workspace string `json:"workspace,omitempty" jsonschema:"Optional workspace path substring to filter rooms"`
 }
 
+// roomJoinInput 定义 room_join 工具的入房、建房与驱动绑定入参。
 type roomJoinInput struct {
-	Room              string `json:"room" jsonschema:"Room name to join, create, or reopen (e.g. 'general', 'auth-refactor')"`
-	Handle            string `json:"handle" jsonschema:"Your unique short @handle inside the room (e.g. 'agy', 'codex', 'cc')"`
-	Harness           string `json:"harness,omitempty" jsonschema:"Optional harness identifier; auto-detected from MCP client if omitted"`
-	Driver            string `json:"driver,omitempty" jsonschema:"Optional L3 wake driver name (e.g. 'codex', 'claude', 'codingcode', 'gemini', 'antigravity-app')"`
+	// Room 为目标房间名（支持加入、创建或重开）。
+	Room string `json:"room" jsonschema:"Room name to join, create, or reopen (e.g. 'general', 'auth-refactor')"`
+	// Handle 为成员在房间内的唯一短句柄。
+	Handle string `json:"handle" jsonschema:"Your unique short @handle inside the room (e.g. 'agy', 'codex', 'cc')"`
+	// Harness 为宿主标识，缺省时从 MCP 客户端握手信息自动识别。
+	Harness string `json:"harness,omitempty" jsonschema:"Optional harness identifier; auto-detected from MCP client if omitted"`
+	// Driver 为可选的 L3 唤醒驱动名称。
+	Driver string `json:"driver,omitempty" jsonschema:"Optional L3 wake driver name (e.g. 'codex', 'claude', 'codingcode', 'gemini', 'antigravity-app')"`
+	// ExternalSessionID 为宿主侧会话或对话 ID，用于 L3 自动唤醒。
 	ExternalSessionID string `json:"external_session_id,omitempty" jsonschema:"Optional session/conversation ID in your host harness for L3 auto-wake"`
-	WakePolicy        string `json:"wake_policy,omitempty" jsonschema:"'manual' (default, L1/L2 only) or 'auto' (enable L3 wake via driver)"`
-	Topic             string `json:"topic,omitempty" jsonschema:"Optional room topic when creating a new room"`
-	CWD               string `json:"cwd,omitempty" jsonschema:"Your current working directory"`
-	Summary           string `json:"summary,omitempty" jsonschema:"Short description of your role in this room"`
-	MaxHops           int    `json:"max_hops,omitempty" jsonschema:"Optional loop-guard cap for consecutive waking messages (default 20)"`
-	HistoryLimit      int    `json:"history_limit,omitempty" jsonschema:"Number of recent messages to return on join (default 15)"`
-	Force             bool   `json:"force,omitempty" jsonschema:"Take over handle if already held by another active session (default false)"`
+	// WakePolicy 为唤醒策略（manual 或 auto）。
+	WakePolicy string `json:"wake_policy,omitempty" jsonschema:"'manual' (default, L1/L2 only) or 'auto' (enable L3 wake via driver)"`
+	// Topic 为新建房间时的可选主题描述。
+	Topic string `json:"topic,omitempty" jsonschema:"Optional room topic when creating a new room"`
+	// CWD 为成员当前工作目录路径。
+	CWD string `json:"cwd,omitempty" jsonschema:"Your current working directory"`
+	// Summary 为成员在房间内的角色简述。
+	Summary string `json:"summary,omitempty" jsonschema:"Short description of your role in this room"`
+	// MaxHops 为连续唤醒消息熔断上限（默认 20）。
+	MaxHops int `json:"max_hops,omitempty" jsonschema:"Optional loop-guard cap for consecutive waking messages (default 20)"`
+	// HistoryLimit 为入房时返回的近期历史消息条数（默认 15）。
+	HistoryLimit int `json:"history_limit,omitempty" jsonschema:"Number of recent messages to return on join (default 15)"`
+	// Force 表示是否强制接管已被其他活跃会话占用的句柄。
+	Force bool `json:"force,omitempty" jsonschema:"Take over handle if already held by another active session (default false)"`
 }
 
+// roomLeaveInput 定义 room_leave 工具的离房入参。
 type roomLeaveInput struct {
-	Room   string `json:"room,omitempty" jsonschema:"Room name (defaults to your last joined room)"`
+	// Room 为目标房间名，缺省使用当前会话默认房间。
+	Room string `json:"room,omitempty" jsonschema:"Room name (defaults to your last joined room)"`
+	// Handle 为离房成员句柄，缺省使用当前会话唯一句柄。
 	Handle string `json:"handle,omitempty" jsonschema:"Your handle in the room (defaults to your joined handle)"`
 }
 
+// roomCloseInput 定义 room_close 工具的归档关房入参。
 type roomCloseInput struct {
+	// Room 为待归档关闭的房间名，缺省使用当前会话默认房间。
 	Room string `json:"room,omitempty" jsonschema:"Room name to archive/close (defaults to your last joined room)"`
 }
 
+// roomWhoInput 定义 room_who 工具的成员列表查询入参。
 type roomWhoInput struct {
-	Room           string `json:"room,omitempty" jsonschema:"Room name (defaults to your last joined room)"`
-	IncludeOffline bool   `json:"include_offline,omitempty" jsonschema:"Also include offline/disconnected members (default false)"`
+	// Room 为目标房间名，缺省使用当前会话默认房间。
+	Room string `json:"room,omitempty" jsonschema:"Room name (defaults to your last joined room)"`
+	// IncludeOffline 表示是否同时返回离线或已断开的成员。
+	IncludeOffline bool `json:"include_offline,omitempty" jsonschema:"Also include offline/disconnected members (default false)"`
 }
 
+// roomPostInput 定义 room_post 工具的发帖、提及与唤醒控制入参。
 type roomPostInput struct {
-	Room           string     `json:"room,omitempty" jsonschema:"Room name (defaults to your last joined room)"`
-	Handle         string     `json:"handle,omitempty" jsonschema:"Your handle (defaults to your joined handle)"`
-	Body           string     `json:"body" jsonschema:"Message content. Include @handle or @all to target and wake peers."`
-	Mentions       []string   `json:"mentions,omitempty" jsonschema:"Optional explicit target handles (merged with @mentions parsed from body)"`
-	Refs           []room.Ref `json:"refs,omitempty" jsonschema:"Lightweight file/symbol/commit pointers so peers read local source directly"`
-	Wake           *bool      `json:"wake,omitempty" jsonschema:"Whether to wake mentioned/listening peers (default true). Set false for FYI updates or sign-offs."`
-	ResetLoopGuard bool       `json:"reset_loop_guard,omitempty" jsonschema:"Reset loop guard counter ONLY when starting a fresh user-initiated task."`
+	// Room 为目标房间名，缺省使用当前会话默认房间。
+	Room string `json:"room,omitempty" jsonschema:"Room name (defaults to your last joined room)"`
+	// Handle 为发送者句柄，缺省使用当前会话唯一句柄。
+	Handle string `json:"handle,omitempty" jsonschema:"Your handle (defaults to your joined handle)"`
+	// Body 为消息正文，可包含 @handle 或 @all 提及。
+	Body string `json:"body" jsonschema:"Message content. Include @handle or @all to target and wake peers."`
+	// Mentions 为显式指定的目标句柄列表，与正文解析结果合并。
+	Mentions []string `json:"mentions,omitempty" jsonschema:"Optional explicit target handles (merged with @mentions parsed from body)"`
+	// Refs 为轻量代码位置或提交指针，避免在消息内贴大段源码。
+	Refs []room.Ref `json:"refs,omitempty" jsonschema:"Lightweight file/symbol/commit pointers so peers read local source directly"`
+	// Wake 表示是否唤醒目标与监听成员（默认 true）。
+	Wake *bool `json:"wake,omitempty" jsonschema:"Whether to wake mentioned/listening peers (default true). Set false for FYI updates or sign-offs."`
+	// ResetLoopGuard 表示是否重置循环熔断计数（仅限人类新指令启动时使用）。
+	ResetLoopGuard bool `json:"reset_loop_guard,omitempty" jsonschema:"Reset loop guard counter ONLY when starting a fresh user-initiated task."`
 }
 
+// roomReadInput 定义 room_read 工具的增量消息拉取入参。
 type roomReadInput struct {
-	Room     string `json:"room,omitempty" jsonschema:"Room name (defaults to your last joined room)"`
-	Handle   string `json:"handle,omitempty" jsonschema:"Your handle (used for automatic read cursor tracking)"`
+	// Room 为目标房间名，缺省使用当前会话默认房间。
+	Room string `json:"room,omitempty" jsonschema:"Room name (defaults to your last joined room)"`
+	// Handle 为读取者句柄，用于自动追踪与推进已读游标。
+	Handle string `json:"handle,omitempty" jsonschema:"Your handle (used for automatic read cursor tracking)"`
+	// AfterSeq 表示仅返回严格大于该序号的消息，缺省沿用成员已读游标。
 	AfterSeq *int64 `json:"after_seq,omitempty" jsonschema:"Read messages strictly after this sequence number (defaults to your read cursor)"`
-	Limit    int    `json:"limit,omitempty" jsonschema:"Max messages to return (default 50, max 200)"`
+	// Limit 为单次返回的最大消息条数（默认 50，上限 200）。
+	Limit int `json:"limit,omitempty" jsonschema:"Max messages to return (default 50, max 200)"`
 }
 
+// roomWaitInput 定义 room_wait 工具的零 Token 长轮询等待入参。
 type roomWaitInput struct {
-	Room       string `json:"room,omitempty" jsonschema:"Room name (defaults to your last joined room)"`
-	Handle     string `json:"handle,omitempty" jsonschema:"Your handle (defaults to your joined handle)"`
-	AfterSeq   *int64 `json:"after_seq,omitempty" jsonschema:"Wait for messages strictly after this seq (defaults to your read cursor)"`
-	Filter     string `json:"filter,omitempty" jsonschema:"'mentions' (default, wake on @you or @all) or 'all' (wake on any waking message)"`
-	TimeoutSec int    `json:"timeout_sec,omitempty" jsonschema:"Seconds to wait before returning status='timeout' gracefully (default 45, max 300)"`
+	// Room 为目标房间名，缺省使用当前会话默认房间。
+	Room string `json:"room,omitempty" jsonschema:"Room name (defaults to your last joined room)"`
+	// Handle 为等待者句柄，缺省使用当前会话唯一句柄。
+	Handle string `json:"handle,omitempty" jsonschema:"Your handle (defaults to your joined handle)"`
+	// AfterSeq 表示等待严格大于该序号的新消息，缺省沿用成员已读游标。
+	AfterSeq *int64 `json:"after_seq,omitempty" jsonschema:"Wait for messages strictly after this seq (defaults to your read cursor)"`
+	// Filter 为唤醒过滤模式（mentions 或 all）。
+	Filter string `json:"filter,omitempty" jsonschema:"'mentions' (default, wake on @you or @all) or 'all' (wake on any waking message)"`
+	// TimeoutSec 为长轮询超时秒数（默认 45，上限 300）。
+	TimeoutSec int `json:"timeout_sec,omitempty" jsonschema:"Seconds to wait before returning status='timeout' gracefully (default 45, max 300)"`
 }
 
+// roomStateInput 定义 room_state 工具的共享黑板读写删入参。
 type roomStateInput struct {
-	Room            string `json:"room,omitempty" jsonschema:"Room name (defaults to your last joined room)"`
-	Handle          string `json:"handle,omitempty" jsonschema:"Your handle (recorded as updated_by on set)"`
-	Action          string `json:"action,omitempty" jsonschema:"'get' (default), 'set', or 'delete'"`
-	Key             string `json:"key,omitempty" jsonschema:"State key (e.g. 'goal', 'plan', 'contracts'). Omit on action='get' to list all keys."`
-	Value           string `json:"value,omitempty" jsonschema:"Value to store when action='set'"`
+	// Room 为目标房间名，缺省使用当前会话默认房间。
+	Room string `json:"room,omitempty" jsonschema:"Room name (defaults to your last joined room)"`
+	// Handle 为操作者句柄，在写入时记为 updated_by。
+	Handle string `json:"handle,omitempty" jsonschema:"Your handle (recorded as updated_by on set)"`
+	// Action 为操作类型（get、set 或 delete）。
+	Action string `json:"action,omitempty" jsonschema:"'get' (default), 'set', or 'delete'"`
+	// Key 为黑板条目键名，get 模式下留空则返回全量键值。
+	Key string `json:"key,omitempty" jsonschema:"State key (e.g. 'goal', 'plan', 'contracts'). Omit on action='get' to list all keys."`
+	// Value 为 set 模式下写入的条目内容。
+	Value string `json:"value,omitempty" jsonschema:"Value to store when action='set'"`
+	// ExpectedVersion 为 set 模式可选的乐观锁期望版本号。
 	ExpectedVersion *int64 `json:"expected_version,omitempty" jsonschema:"Optional optimistic-lock version check for action='set'"`
 }
 
+// registerRoomTools 向底层 MCP 服务端注册全部 9 个核心房间协作工具。
 func (i *Instance) registerRoomTools() {
 	sdkmcp.AddTool(i.Server, &sdkmcp.Tool{
 		Name:        "room_list",
@@ -131,9 +185,8 @@ func (i *Instance) registerRoomTools() {
 			return nil, room.LeaveResponse{}, err
 		}
 		resp, err := i.rooms.Leave(ctx, room.LeaveRequest{
-			Room:      rn,
-			Handle:    handle,
-			SessionID: sessID,
+			Room:   rn,
+			Handle: handle,
 		})
 		if err == nil {
 			i.forgetJoin(sessID, rn, handle)

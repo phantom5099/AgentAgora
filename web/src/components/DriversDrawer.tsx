@@ -2,12 +2,16 @@ import { useState } from 'preact/hooks';
 import type { DriverStatus } from '../api/types';
 import { CloseIcon } from './Icons';
 
+export type DriversLoadState =
+  | { readonly kind: 'idle' }
+  | { readonly kind: 'loading'; readonly drivers: readonly DriverStatus[] }
+  | { readonly kind: 'ready'; readonly drivers: readonly DriverStatus[] }
+  | { readonly kind: 'failed'; readonly error: string; readonly drivers: readonly DriverStatus[] };
+
 interface DriversDrawerProps {
-  drivers: DriverStatus[];
-  loading: boolean;
-  error: string;
-  onRefresh: () => void;
-  onClose: () => void;
+  readonly state: DriversLoadState;
+  readonly onRefresh: () => void;
+  readonly onClose: () => void;
 }
 
 function formatMode(drv: DriverStatus): string {
@@ -18,15 +22,13 @@ function formatMode(drv: DriverStatus): string {
   return `${drv.mode.toUpperCase()}${capPart}`;
 }
 
-export function DriversDrawer({
-  drivers,
-  loading,
-  error,
-  onRefresh,
-  onClose,
-}: DriversDrawerProps) {
+export function DriversDrawer({ state, onRefresh, onClose }: DriversDrawerProps) {
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const [showUnavailable, setShowUnavailable] = useState(false);
+
+  const drivers = state.kind === 'idle' ? [] : state.drivers;
+  const loading = state.kind === 'loading';
+  const error = state.kind === 'failed' ? state.error : '';
 
   // Exclude 'manual' fallback from driver availability counts per ui_criteria v2.
   const realDrivers = drivers.filter((d) => d.name !== 'manual');
@@ -47,7 +49,7 @@ export function DriversDrawer({
       <div class="drawer-head">
         <div>
           <span class="drawer-title">本机驱动</span>
-          {!loading && !error ? (
+          {state.kind === 'ready' ? (
             <span class="drawer-sub">{available.length} 项可用</span>
           ) : null}
         </div>
@@ -89,7 +91,7 @@ export function DriversDrawer({
                       <div class="drv-left">
                         <span class="dot dot-online" />
                         <span class="drv-name">{drv.name}</span>
-                        {drv.aliases && drv.aliases.length > 0 ? (
+                        {drv.aliases.length > 0 ? (
                           <span class="drv-alias">{drv.aliases.join(', ')}</span>
                         ) : null}
                       </div>

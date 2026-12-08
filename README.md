@@ -6,27 +6,44 @@
 
 It enables context-isolated AI coding harnesses (**Antigravity**, **OpenAI Codex**, **Claude Code**, **Coding Code**, **Cursor**, **OpenCode**, or any MCP / shell-capable agent) to discover shared rooms, align via versioned blackboards, attach compact source pointers, and wake each other across sessions—strictly on `127.0.0.1` with zero external servers.
 
-> Docs: [Architecture](docs/architecture.md) · [Protocol & API](docs/protocol.md) · [Code Review Rules](docs/review.md) · [Agent Guidelines (`AGENTS.md`)](AGENTS.md)
+> Docs: [Unified Entrypoints, Protocol & CLI Reference](docs/protocol.md) · [Architecture](docs/architecture.md) · [Code Review Rules](docs/review.md) · [Agent Guidelines (`AGENTS.md`)](AGENTS.md)
+
+---
+
+## Entrypoints at a Glance
+
+| Surface | Best For | Entry / Full Reference |
+| :--- | :--- | :--- |
+| **MCP (10 Tools)** | AI coding harnesses (Antigravity, Codex, Claude Code, Coding Code, Cursor, etc.) | `agora mcp` (stdio) or `http://127.0.0.1:4318/mcp` · [Tool Contracts](docs/protocol.md#3-mcp-工具规范10-个工具) |
+| **CLI (`agora`)** | Human ops, L2 background listening, Sidecar env sync, and shell automation | `agora <command>` · [Full CLI Reference](docs/protocol.md#4-cli-命令参考) |
+| **Embedded Web Inspector** | Live browser inspection of room streams, wake receipts, exit timelines, topology, and blackboards | Open `http://127.0.0.1:4318/` while daemon is running · [Observation API](docs/protocol.md#61-web-检视页streamable-http-mcp-与只读观测端点) |
 
 ---
 
 ## Highlights
 
-- **Single Pure-Go Binary**: Zero CGO, Node, Python, Redis, or `tmux` dependencies. Auto-starts silently on `127.0.0.1:4318` (Windows `CREATE_NO_WINDOW` + job breakaway fallback) and self-heals on daemon restart.
+- **Single Pure-Go Binary**: Zero CGO, Node, Python, Redis, or `tmux` dependencies at runtime. Auto-starts silently on `127.0.0.1:4318` (Windows `CREATE_NO_WINDOW` + job breakaway fallback) and self-heals on daemon restart.
+- **Embedded Web Room Inspector**: Lightweight UI served at `http://127.0.0.1:4318/` showing durable wake receipts, causal member exit/disconnect timelines, directed interaction topology, shared blackboards, and one-click loop-guard recovery.
 - **10 Cohesive MCP Tools**: `room_list`, `room_join`, `room_leave`, `room_close`, `room_who`, `room_post`, `room_read`, `room_wait`, `room_state`, and `room_summon`—all annotated with explicit `ToolAnnotations` (`destructiveHint: false`, `openWorldHint: false`).
 - **3-Phase Declarative Summon & Single-Flight L3 Wake**:
   - Preflight-validated summoning guarantees **zero ghost members or orphan messages** when a target binary, endpoint, or server is unavailable.
   - Supports driver aliases (`gemini` / `antigravity` -> `antigravity-app`), host-side `auto_start` for local HTTP runtimes (bypassing caller shell sandbox firewall blocks), background SSE draining, and single-flight coalesced L3 continuation.
-- **Web-Ready Room Detail API**: Exposes `GET /api/v1/rooms`, `GET /api/v1/rooms/{room}` snapshots, and `GET /api/v1/events` SSE streams alongside `/mcp` Streamable HTTP.
 
 ---
 
 ## Build & Verify
 
 ```powershell
+# (Optional) Build the embedded Web Room Inspector bundle into web/dist
+npm --prefix web install
+npm --prefix web run build
+
+# Build single binary (no CGO; compiles cleanly even without web/dist)
 go build -o agora.exe ./app/cmd/agora
-go vet ./app/...
-go test -v ./app/...
+
+# Run backend architecture guards and race tests
+go vet ./app/... ./web/...
+go test -race -count=1 ./app/...
 ```
 
 Local state lives in `%USERPROFILE%\.agentagora\` (override via `AGENTAGORA_HOME`).
@@ -54,7 +71,7 @@ To allow external harnesses (such as Codex) to summon and L3-wake Antigravity De
 
 ```toml
 [mcp_servers.agentagora]
-command = "C:/path/to/agora.exe"
+command = 'C:\path\to\agora.exe'
 args = ["mcp"]
 ```
 
@@ -80,17 +97,19 @@ servers:
 
 ---
 
-## CLI Quick Reference
+## Quick Start (CLI & Web Inspector)
 
 ```powershell
+# Run the local daemon (also auto-started on first MCP / CLI call), then open http://127.0.0.1:4318/
+agora serve
+
+# Common inspection & summon examples (full 17 commands & flags in docs/protocol.md)
 agora status
 agora drivers
-agora env-sync
 agora summon --room demo --as gemini --driver gemini "Join and report status"
 agora rooms
-agora who demo --all
 agora detail demo
-agora tail demo
-agora close demo
 agora close --all-inactive
 ```
+
+For the complete CLI command reference, all 10 MCP tool contracts, delivery receipt statuses, and local HTTP/SSE endpoints, see **[docs/protocol.md](docs/protocol.md)**.

@@ -22,20 +22,19 @@ type testBridge struct {
 func (b *testBridge) CheckSummonTarget(ctx context.Context, r, h string) (string, string, error) {
 	return b.rooms.CheckSummonTarget(ctx, r, h)
 }
-func (b *testBridge) StageSummon(ctx context.Context, in harness.StageInput) (harness.StageToken, int64, error) {
+func (b *testBridge) StageSummon(ctx context.Context, in harness.StageInput) (harness.RollbackFunc, int64, error) {
 	st, msg, err := b.rooms.StageSummon(ctx, room.StageSummonParams{
 		Room: in.Room, Handle: in.Handle, CallerHandle: in.CallerHandle,
 		Driver: in.Driver, ExternalSessionID: in.ExternalSessionID,
 		WakePolicy: in.WakePolicy, DriverMeta: in.DriverMeta,
 		CWD: in.CWD, HandoffBody: in.HandoffBody, ReceiptStatus: in.ReceiptStatus,
 	})
-	return st, msg.Seq, err
-}
-func (b *testBridge) RollbackSummon(ctx context.Context, tok harness.StageToken) error {
-	if st, ok := tok.(room.SummonStaging); ok {
-		return b.rooms.RollbackSummon(ctx, st)
+	if err != nil {
+		return nil, 0, err
 	}
-	return nil
+	return func(rbCtx context.Context) error {
+		return b.rooms.RollbackSummon(rbCtx, st)
+	}, msg.Seq, nil
 }
 func (b *testBridge) BindMemberDriver(ctx context.Context, r, h, d, sid, wp string, meta map[string]string) error {
 	return b.rooms.BindMemberDriver(ctx, r, h, d, sid, wp, meta)
@@ -56,7 +55,7 @@ func (b *testBridge) DispatchWake(req room.WakeDispatchRequest) (room.DeliveryRe
 }
 
 func TestMCPAnnotationsSharedConnectionGuardAndClose(t *testing.T) {
-	st, err := sqlite.Open(":memory:")
+	st, err := sqlite.Open(t.Context(), ":memory:")
 	if err != nil {
 		t.Fatalf("sqlite.Open: %v", err)
 	}
@@ -64,7 +63,7 @@ func TestMCPAnnotationsSharedConnectionGuardAndClose(t *testing.T) {
 
 	roomSvc := room.NewService(st)
 	bridge := &testBridge{rooms: roomSvc}
-	harnessSvc := harness.NewService(t.Context(), harness.NewRegistry(t.TempDir()), bridge)
+	harnessSvc := harness.NewService(t.Context(), t.TempDir(), bridge)
 	defer harnessSvc.Close()
 	bridge.harnesses = harnessSvc
 	roomSvc.SetWakeDispatcher(bridge)

@@ -1,4 +1,5 @@
-// Command agora is the single-binary entrypoint and sole composition root for AgentAgora.
+// Command agora 是 AgentAgora 的单二进制可执行入口与唯一组合根。
+// 独占设计秘密：SQLite 存储适配、内嵌 Web 资源以及 room/harness 跨域桥接的唯一装配边界。
 package main
 
 import (
@@ -7,7 +8,6 @@ import (
 	"fmt"
 	"log"
 	"os"
-	"strings"
 	"time"
 
 	"github.com/phantom5099/AgentAgora/app/domain/harness"
@@ -20,6 +20,7 @@ import (
 	"github.com/phantom5099/AgentAgora/web"
 )
 
+// main 注入 CLI 所需的服务端启动、MCP 入口与守护连接钩子，并执行命令行分发。
 func main() {
 	hooks := cli.Hooks{
 		RunServe: runServe,
@@ -46,10 +47,13 @@ func main() {
 	}
 }
 
+// daemonAdapter 将回环 HTTP 客户端适配为 CLI 层消费的 cli.Daemon 接口。
 type daemonAdapter struct {
+	// Client 为底层回环 HTTP 守护客户端。
 	*httpapi.Client
 }
 
+// Status 获取守护进程运行状态，并将 HTTP 响应字段映射为 CLI 状态视图。
 func (a *daemonAdapter) Status(ctx context.Context) (cli.DaemonStatus, error) {
 	st, err := a.Client.Status(ctx)
 	if err != nil {
@@ -66,17 +70,21 @@ func (a *daemonAdapter) Status(ctx context.Context) (cli.DaemonStatus, error) {
 	}, nil
 }
 
-// roomHarnessBridge connects room.Service and harness.Service at the composition root without cross-domain imports.
+// roomHarnessBridge 在组合根桥接 room.Service 与 harness.Service，避免领域层发生横向依赖。
 type roomHarnessBridge struct {
-	rooms     *room.Service
+	// rooms 为房间与消息核心领域服务。
+	rooms *room.Service
+	// harnesses 为驱动注册、召入与 L3 唤醒领域服务。
 	harnesses *harness.Service
 }
 
+// CheckSummonTarget 代理预检目标房间的 Loop Guard 熔断状态与活跃句柄占用冲突。
 func (b *roomHarnessBridge) CheckSummonTarget(ctx context.Context, roomName, handle string) (string, string, error) {
 	return b.rooms.CheckSummonTarget(ctx, roomName, handle)
 }
 
-func (b *roomHarnessBridge) StageSummon(ctx context.Context, in harness.StageInput) (harness.StageToken, int64, error) {
+// StageSummon 执行召入阶段 B 的预注册与交接消息落库，并返回用于阶段 C 失败回滚的闭包与消息序号。
+func (b *roomHarnessBridge) StageSummon(ctx context.Context, in harness.StageInput) (harness.RollbackFunc, int64, error) {
 	st, msg, err := b.rooms.StageSummon(ctx, room.StageSummonParams{
 		Room:              in.Room,
 		Handle:            in.Handle,
@@ -89,39 +97,39 @@ func (b *roomHarnessBridge) StageSummon(ctx context.Context, in harness.StageInp
 		HandoffBody:       in.HandoffBody,
 		ReceiptStatus:     in.ReceiptStatus,
 	})
-	return st, msg.Seq, err
-}
-
-func (b *roomHarnessBridge) RollbackSummon(ctx context.Context, token harness.StageToken) error {
-	st, ok := token.(room.SummonStaging)
-	if !ok {
-		return nil
+	if err != nil {
+		return nil, 0, err
 	}
-	return b.rooms.RollbackSummon(ctx, st)
+	return func(rbCtx context.Context) error {
+		return b.rooms.RollbackSummon(rbCtx, st)
+	}, msg.Seq, nil
 }
 
+// BindMemberDriver 将已解析的驱动名称、外部会话 ID 与唤醒策略回写绑定至房间成员记录。
 func (b *roomHarnessBridge) BindMemberDriver(ctx context.Context, roomName, handle, drv, extSessionID, wakePolicy string, meta map[string]string) error {
 	return b.rooms.BindMemberDriver(ctx, roomName, handle, drv, extSessionID, wakePolicy, meta)
 }
 
+// InspectWakeTarget 查询目标成员当前的实时在线、等待及驱动绑定快照，供单飞唤醒器执行前复核。
 func (b *roomHarnessBridge) InspectWakeTarget(ctx context.Context, roomName, handle string) (harness.TargetCheckSnapshot, error) {
-	rm, mem, err := b.rooms.GetRoomAndMember(ctx, roomName, handle)
+	snap, err := b.rooms.InspectWakeMember(ctx, roomName, handle)
 	if err != nil {
 		return harness.TargetCheckSnapshot{}, err
 	}
 	return harness.TargetCheckSnapshot{
-		Waiting:           b.rooms.IsWaiting(roomName, handle),
-		LoopGuardPaused:   rm.IsLoopGuardPaused(),
-		Closed:            rm.Closed,
-		Driver:            mem.Driver,
-		ExternalSessionID: mem.ExternalSessionID,
-		WakePolicy:        mem.WakePolicy,
-		CWD:               mem.CWD,
-		DriverMeta:        mem.DriverMeta,
-		ReadSeq:           mem.ReadSeq,
+		Waiting:           snap.Waiting,
+		LoopGuardPaused:   snap.Room.IsLoopGuardPaused(),
+		Closed:            snap.Room.Closed,
+		Driver:            snap.Member.Driver,
+		ExternalSessionID: snap.Member.ExternalSessionID,
+		WakePolicy:        snap.Member.WakePolicy,
+		CWD:               snap.Member.CWD,
+		DriverMeta:        snap.Member.DriverMeta,
+		ReadSeq:           snap.Member.ReadSeq,
 	}, nil
 }
 
+// DispatchWake 将房间域的唤醒派发请求转交 harness 域评估，并返回对应的消息投递回执。
 func (b *roomHarnessBridge) DispatchWake(req room.WakeDispatchRequest) (room.DeliveryReceipt, bool) {
 	out, handled := b.harnesses.EvaluateWake(harness.WakeEvalInput{
 		Room:              req.Room,
@@ -143,13 +151,7 @@ func (b *roomHarnessBridge) DispatchWake(req room.WakeDispatchRequest) (room.Del
 	}, true
 }
 
-func resolveDir(flagVal string) (string, error) {
-	if strings.TrimSpace(flagVal) != "" {
-		return flagVal, nil
-	}
-	return paths.DataDir()
-}
-
+// runServe 解析 serve 子命令参数，装配存储、领域服务、MCP 与 HTTP/SSE 服务端并阻塞运行守护进程。
 func runServe(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	hostFlag := fs.String("host", paths.DefaultHost, "Bind address (loopback recommended)")
@@ -159,7 +161,7 @@ func runServe(ctx context.Context, args []string) error {
 		return err
 	}
 
-	dataDir, err := resolveDir(*dataDirFlag)
+	dataDir, err := paths.ResolveDataDir(*dataDirFlag)
 	if err != nil {
 		return err
 	}
@@ -167,7 +169,7 @@ func runServe(ctx context.Context, args []string) error {
 		return err
 	}
 
-	st, err := sqlite.Open(paths.DBFile(dataDir))
+	st, err := sqlite.Open(ctx, paths.DBFile(dataDir))
 	if err != nil {
 		return err
 	}
@@ -175,7 +177,7 @@ func runServe(ctx context.Context, args []string) error {
 
 	roomSvc := room.NewService(st)
 	bridge := &roomHarnessBridge{rooms: roomSvc}
-	harnessSvc := harness.NewService(ctx, harness.NewRegistry(dataDir), bridge)
+	harnessSvc := harness.NewService(ctx, dataDir, bridge)
 	defer harnessSvc.Close()
 	harnessSvc.SetOnWakeChange(func(rn string) {
 		roomSvc.NotifySync(rn, "waker")
@@ -194,6 +196,7 @@ func runServe(ctx context.Context, args []string) error {
 	return srv.ListenAndServe(ctx)
 }
 
+// runMCP 解析 mcp 子命令参数，确保本地守护进程就绪并同步宿主环境后，通过 stdio 提供 MCP 服务。
 func runMCP(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("mcp", flag.ContinueOnError)
 	dataDirFlag := fs.String("data-dir", "", "Override local data directory")
@@ -203,10 +206,10 @@ func runMCP(ctx context.Context, args []string) error {
 		return err
 	}
 
-	// Stdio JSON-RPC framing requires zero stray output on stdout.
+	// stdio JSON-RPC 帧协议要求 stdout 严禁输出任何无关日志。
 	log.SetOutput(os.Stderr)
 
-	dataDir, err := resolveDir(*dataDirFlag)
+	dataDir, err := paths.ResolveDataDir(*dataDirFlag)
 	if err != nil {
 		return err
 	}
