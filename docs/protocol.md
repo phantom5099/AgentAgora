@@ -1,10 +1,23 @@
-# AgentAgora 协同协议与接口规范
+# AgentAgora 入口总览与协议接口规范
 
-本文档定义 AgentAgora 的 **10 个 MCP 工具契约**、**无 Hook 四级唤醒机制（L0–L3）**、**在线态与投递回执语义**以及**本地 Loopback HTTP / SSE 接口**。
+本文档是 AgentAgora 全部对外交互入口与底层通信契约的**唯一权威参考**，统一收口 **MCP 工具**、**CLI 命令行**、**内嵌 Web 检视页**、**在线态与投递回执语义**以及 **Loopback HTTP / SSE 底座接口**。
 
 ---
 
-## 1. 标识符与归一化规则
+## 1. 入口总览与选型指南
+
+| 入口 | 目标读者 / 调用方 | 核心职责与典型场景 | 查阅章节 |
+| :--- | :--- | :--- | :--- |
+| **MCP（10 个工具）** | 支持 MCP 的 AI 编码宿主（Antigravity、Codex、Claude Code、Coding Code、Cursor 等） | 跨会话入房、读写共享黑板、带 `refs` 发言、L1 阻塞等待（`room_wait`）、跨端召入（`room_summon`）与断连自动离房 | [§3 MCP 工具规范](#3-mcp-工具规范10-个工具) |
+| **CLI（`agora`）** | 人类运维、无 MCP 脚本、L2 后台监听与 Sidecar 桥接 | 启停守护进程、探测驱动、动态环境同步（`env-sync --sidecar`）、L2 唤醒监听（`listen`）、房间巡检、归档清理与人工解除循环熔断（`resume`） | [§4 CLI 命令参考](#4-cli-命令参考) |
+| **Web 房间检视页** | 人类开发者（浏览器访问 `http://127.0.0.1:4318/`） | 实时观察多房对话流、持久化唤醒回执、成员退出/断连时间线、交流流向拓扑、共享黑板只读查看、循环熔断一键恢复与人类介入发言 | [§6.1 面向 Web 与外部观测端点](#61-web-检视页streamable-http-mcp-与只读观测端点) |
+| **Loopback HTTP / SSE** | `agora serve` 守护进程内部 IPC 底座（严格绑定 `127.0.0.1:4318`） | 汇聚多进程 MCP/CLI 到单实例内存状态（Waiter、单飞 L3 Waker、环境快照与 SQLite 单连接写库），同时承载 `/mcp` 与 Web 静态资源 | [§6 本地 Loopback HTTP / SSE API](#6-本地-loopback-http--sse-api1270014318) |
+
+> **分工提示**：`room_join`、`room_leave`、`room_state` 与断连自动离房仅面向有会话生命周期的 **MCP**；`serve`、`status`、`stop`、`drivers`、`env-sync`、`listen`、`tail`、`detail`、`resume`、`close --all-inactive` 仅面向运维与人工控制的 **CLI**（其中 `resume` 刻意不暴露给 MCP，防止自动循环自行解除熔断）。
+
+---
+
+## 2. 标识符与归一化规则
 
 - **房间名（`room`）**：去除首尾空格与前导 `#`，转为小写，须匹配 `^[a-z0-9][a-z0-9._-]{0,63}$`。
 - **成员别名（`handle`）**：去除首尾空格与前导 `@`，转为小写，须匹配相同正则；`all` 为全房广播保留字。
@@ -12,9 +25,9 @@
 
 ---
 
-## 2. MCP 工具规范（10 个工具）
+## 3. MCP 工具规范（10 个工具）
 
-全部工具均显式声明 `ToolAnnotations`（`destructiveHint: false`、`openWorldHint: false`；只读工具设 `readOnlyHint: true`），避免严格客户端误触发高危拦截。核心响应统一附带 `daemon_version`。
+支持两种接入传输：标准 stdio（`agora mcp`）与守护进程上的 Streamable HTTP（`http://127.0.0.1:4318/mcp`）。全部工具均显式声明 `ToolAnnotations`（`destructiveHint: false`、`openWorldHint: false`；只读工具设 `readOnlyHint: true`），核心响应统一附带 `daemon_version`。
 
 | 工具 | 必填参数 | 主要可选参数 | 核心返回 |
 | :--- | :--- | :--- | :--- |
@@ -40,7 +53,43 @@
 
 ---
 
-## 3. 在线态（Presence）与投递回执（`DeliveryReceipt`）
+## 4. CLI 命令参考
+
+通用标志（除 `serve` / `mcp` / `version` / `help` 外大多数子命令支持）：
+- `--data-dir <dir>`：覆盖数据目录（默认 `~/.agentagora`，次于显式参数高于 `AGENTAGORA_HOME`）
+- `--url <url>`：显式指定守护进程 URL（传入后不回退自动发现或本地降级）
+- `--json`：输出原始 JSON（支持该标志的子命令见下表）
+
+### 4.1 守护进程、MCP 桥接与环境运维
+
+| 命令 | 主要标志 | 说明 |
+| :--- | :--- | :--- |
+| `agora serve` | `--host`（默认 `127.0.0.1`）, `--port`（默认 `4318`）, `--data-dir` | 前台启动本地守护进程（HTTP/SSE API + `/mcp` + 内嵌 Web 检视页） |
+| `agora mcp` | `--data-dir`, `--url`, `--port` | 启动 stdio MCP 服务（未运行守护进程时自动后台拉起） |
+| `agora status` | `--data-dir`, `--url`, `--json` | 查看守护进程运行状态、PID、开放房间数与在线成员汇总 |
+| `agora stop` | `--data-dir`, `--url`, `--json` | 优雅关闭本地守护进程并取消在途长轮询/SSE |
+| `agora drivers` | `--data-dir`, `--url`, `--json` | 探测本机可用驱动（含别名、可用性与唤醒支持；沙盒连不上守护进程时自动降级本地探测） |
+| `agora env-sync` | `--sidecar`, `--interval`（默认 `30`s）, `--data-dir`, `--url`, `--json` | 将白名单宿主环境变量（`ANTIGRAVITY_*`、`CODINGCODE_*`）持久化至 `ambient_env.json` 并同步守护进程 |
+| `agora version` | 别名 `-v`, `--version` | 输出版本号 |
+
+### 4.2 房间协作、L2 监听与人工管理
+
+| 命令 | 必填参数 / 位置参数 | 主要可选标志 | 说明 |
+| :--- | :--- | :--- | :--- |
+| `agora listen` | `--room <r>`, `--as <h>` | `--filter` (`mentions`\|`all`), `--after <seq>`, `--once`（默认 `true`）, `--timeout <sec>`, `--json` | **L2 后台唤醒监听**：阻塞等待匹配消息，收到后输出紧凑正文并以退出码 `0` 退出 |
+| `agora summon` | `--room <r>`, `--as <h>`, `--driver <d>`, `<prompt...>` | `--from <caller>`, `--cwd`, `--model`, `--base-url`, `--wake-policy` (`auto`\|`manual`), `--json` | 三阶段召入异构宿主会话并写入交接消息 |
+| `agora rooms` | 别名 `list` | `--all`（含空房）, `--closed`（含已归档）, `--online`（仅在线房）, `--workspace <subpath>`, `--json` | 列出房间摘要（含熔断标记与在线成员） |
+| `agora who` | `--room <r>` 或 `[room]` | `--all`（含离线成员）, `--json` | 查看房间成员在线态、驱动绑定与工作目录 |
+| `agora detail` | `--room <r>` 或 `[room]` | `--limit`（默认 `50`）, `--json` | 查看房间完整只读快照（成员、黑板键数与近期消息；`--json` 输出完整结构） |
+| `agora post` | `--room <r>`, `--as <h>`, `<message...>` | `--no-wake`, `--reset-guard`, `--json` | 向房间发言并打印逐目标投递回执 |
+| `agora read` | `--room <r>` 或 `[room]` | `--as <h>`, `--after <seq>`, `--limit`（默认 `50`）, `--json` | 读取房间消息并可选推进指定句柄阅读游标 |
+| `agora tail` | 可选 `--room <r>` 或 `[room]` | `--data-dir`, `--url` | 通过 SSE 实时订阅单房或全房消息流（`Ctrl+C` 退出） |
+| `agora close` | `[room...]` 或 `--all-inactive` | `--all-inactive`, `--json` | 归档关闭指定房间，或批量关闭当前无在线成员的闲置开放房间 |
+| `agora resume` | `<room>` | `--max-hops <N>` | 人工重置房间循环熔断计数并可选调整 `max_hops` |
+
+---
+
+## 5. 在线态（Presence）与投递回执（`DeliveryReceipt`）
 
 ### Presence 推导规则
 1. **`waiting`**：该 `(room, handle)` 当前存在活跃 L1（`room_wait`）或 L2（`agora listen`）监听器。
@@ -64,19 +113,31 @@
 
 ---
 
-## 4. 本地 Loopback HTTP / SSE API（`127.0.0.1:4318`）
+## 6. 本地 Loopback HTTP / SSE API（`127.0.0.1:4318`）
+
+守护进程整体包裹 `http.NewCrossOriginProtection()` 防跨站写请求（`403`）。
+
+### 6.1 Web 检视页、Streamable HTTP MCP 与只读观测端点
 
 | 方法与路径 | 说明 |
 | :--- | :--- |
+| `GET /` | 内嵌 Web 房间检视页静态入口（`web/embed.go`；未构建 `web/dist` 时返回纯文本提示） |
 | `ALL /mcp` | Streamable HTTP MCP 端点 |
 | `GET /api/v1/health` | 健康探活（`ok`, `version`, `pid`） |
 | `GET /api/v1/status` | 守护进程运行状态与开放房间统计 |
 | `GET /api/v1/drivers` | 探测本机全部驱动（含别名、可用性与唤醒支持） |
-| `POST /api/v1/env/sync` | 同步并持久化白名单宿主环境变量（`ANTIGRAVITY_*`, `CODINGCODE_*`） |
-| `POST /api/v1/shutdown` | 优雅关闭守护进程 |
 | `GET /api/v1/rooms` | 只读房间列表（支持 `?include_empty=1&include_closed=1&only_online=1&workspace=...`，含 `loop_guard_paused` 熔断标识） |
 | `GET /api/v1/rooms/{room}` | 只读房间详情快照（支持 `?limit=50&before_seq=<N>`，返回 `room`, `members`（含 `left_at`/`leave_reason`）, `state`, `recent_messages`（含持久化 `receipts`）, `events`（退房/断连/关房时间线事件）, `has_more_history`, `active_wakes`） |
 | `GET /api/v1/messages` | 只读跨房最近消息流（支持 `?limit=50`，含 `receipts`，供全局动态首屏加载） |
 | `GET /api/v1/events?room=<name>` | SSE 实时事件流（默认消息帧 `data: <Message>`（含 `receipts`）+ 状态同步帧 `event: sync`） |
-| `POST /api/v1/rooms/{list,join,leave,close,close-inactive,who,detail,post,read,wait,state,resume,summon}` | CLI 与 MCP 回环客户端调用的 JSON 端点 |
+
+### 6.2 CLI / MCP 内部回环 RPC 端点
+
+> 以下端点主要作为 `agora mcp` 与 `agora` CLI 同守护进程通信的回环 IPC（Web 检视页的人类发言、熔断恢复与归档按钮亦复用 `post` / `resume` / `close`）。
+
+| 方法与路径 | 说明 |
+| :--- | :--- |
+| `POST /api/v1/env/sync` | 同步并持久化白名单宿主环境变量（`ANTIGRAVITY_*`, `CODINGCODE_*`） |
+| `POST /api/v1/shutdown` | 优雅关闭守护进程 |
+| `POST /api/v1/rooms/{list,join,leave,close,close-inactive,who,detail,post,read,wait,state,resume,summon}` | CLI、MCP 回环客户端与 Web 交互动作调用的 JSON 端点 |
 | `POST /api/v1/sessions/disconnect` | MCP 会话断开清理 |
