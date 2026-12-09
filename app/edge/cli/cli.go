@@ -57,6 +57,24 @@ type Daemon interface {
 	Summon(ctx context.Context, req harness.SummonRequest) (harness.SummonResponse, error)
 	// Tail 订阅本地 SSE 消息流并将每条实时消息交由 onMsg 处理。
 	Tail(ctx context.Context, roomName string, onMsg func(room.Message)) error
+	// MobileStatus 查询移动端入口运行状态、活跃设备数与 2FA 启用情况。
+	MobileStatus(ctx context.Context) (MobileStatus, error)
+	// MobileCreatePair 生成一次性移动端配对短码及可选扫码链接。
+	MobileCreatePair(ctx context.Context, label string, allowSummon bool, baseURL string) (MobilePairResult, error)
+	// MobileListSessions 列出全部已配对移动设备的只读信息。
+	MobileListSessions(ctx context.Context) ([]MobileSession, error)
+	// MobileRevokeSession 按设备 ID 吊销单个已配对移动设备。
+	MobileRevokeSession(ctx context.Context, id string) error
+	// MobileRevokeAllSessions 吊销全部已配对移动设备并返回数量。
+	MobileRevokeAllSessions(ctx context.Context) (int, error)
+	// MobileTOTPStatus 查询 2FA 验证器的启用状态与召入权限策略。
+	MobileTOTPStatus(ctx context.Context) (MobileTOTPStatus, error)
+	// MobileTOTPSetup 初始化一组待确认激活的 2FA 验证器密钥与 otpauth URI。
+	MobileTOTPSetup(ctx context.Context, account string) (MobileTOTPSetupResult, error)
+	// MobileTOTPConfirm 校验 6 位动态码并激活 2FA 验证器登录能力。
+	MobileTOTPConfirm(ctx context.Context, code string, allowSummon bool) (MobileTOTPStatus, error)
+	// MobileTOTPDisable 停用并清除持久化的 2FA 验证器配置。
+	MobileTOTPDisable(ctx context.Context) (MobileTOTPStatus, error)
 }
 
 // DaemonStatus 投影守护进程健康元数据与活跃房间概览，用于 `agora status` 展示。
@@ -69,12 +87,88 @@ type DaemonStatus struct {
 	StartedAt time.Time `json:"started_at"`
 	// DataDir 为守护进程当前使用的数据目录路径。
 	DataDir string `json:"data_dir"`
+	// MobileListen 为当前生效的移动端独立监听地址（未开启时为空）。
+	MobileListen string `json:"mobile_listen,omitempty"`
 	// RoomCount 为当前未归档开放房间数量。
 	RoomCount int `json:"room_count"`
 	// OnlineCount 为全部开放房间中当前在线成员总数。
 	OnlineCount int `json:"online_count"`
 	// Rooms 为当前活跃开放房间的摘要列表。
 	Rooms []room.Summary `json:"rooms"`
+}
+
+// MobileStatus 投影移动端独立入口的运行状态与 2FA 概要，供 `agora mobile status` 输出。
+type MobileStatus struct {
+	// Enabled 表示移动端独立端口是否处于运行状态。
+	Enabled bool `json:"enabled"`
+	// ListenAddr 为移动端监听地址。
+	ListenAddr string `json:"listen_addr,omitempty"`
+	// ActiveSessions 为当前有效的已配对移动设备总数。
+	ActiveSessions int `json:"active_sessions"`
+	// TOTPEnabled 表示是否已启用 2FA 验证器自助登录。
+	TOTPEnabled bool `json:"totp_enabled"`
+	// TOTPAllowSummon 表示 2FA 登录签发的设备是否允许召入本机 Agent。
+	TOTPAllowSummon bool `json:"totp_allow_summon"`
+	// TOTPAccount 为 2FA 验证器展示的账户标识。
+	TOTPAccount string `json:"totp_account,omitempty"`
+	// SuggestedURLs 为守护进程自动检测的候选局域网/私网地址列表。
+	SuggestedURLs []string `json:"suggested_urls"`
+}
+
+// MobileSession 投影单台已配对移动设备的只读审计信息。
+type MobileSession struct {
+	// ID 为设备会话唯一标识。
+	ID string `json:"id"`
+	// Label 为设备可读标签。
+	Label string `json:"label"`
+	// AllowSummon 表示该设备是否允许调用 room_summon。
+	AllowSummon bool `json:"allow_summon"`
+	// AuthMethod 表示认证签发来源（pair_code 或 totp）。
+	AuthMethod string `json:"auth_method"`
+	// CreatedAt 为配对签发时间。
+	CreatedAt time.Time `json:"created_at"`
+	// LastSeenAt 为最近活跃时间。
+	LastSeenAt time.Time `json:"last_seen_at"`
+	// ExpiresAt 为到期失效时间。
+	ExpiresAt time.Time `json:"expires_at"`
+}
+
+// MobilePairResult 投影一次性移动端配对码签发结果。
+type MobilePairResult struct {
+	// Code 为带分组连字符的一次性短码。
+	Code string `json:"code"`
+	// Label 为关联设备标签。
+	Label string `json:"label"`
+	// AllowSummon 表示配对后是否允许召入本机 Agent。
+	AllowSummon bool `json:"allow_summon"`
+	// ExpiresAt 为配对码过期时间。
+	ExpiresAt time.Time `json:"expires_at"`
+	// PairURL 为拼入配对码的完整扫码链接（可选）。
+	PairURL string `json:"pair_url,omitempty"`
+}
+
+// MobileTOTPSetupResult 投影 2FA 验证器初始化阶段的密钥与 otpauth URI。
+type MobileTOTPSetupResult struct {
+	// Secret 为手动录入验证器使用的 Base32 密钥。
+	Secret string `json:"secret"`
+	// OTPAuthURI 为供扫码录入验证器的标准 otpauth 链接。
+	OTPAuthURI string `json:"otpauth_uri"`
+	// Issuer 为验证器展示的发行方名称。
+	Issuer string `json:"issuer"`
+	// Account 为验证器展示的账户名称。
+	Account string `json:"account"`
+	// ExpiresAt 为本次初始化待确认窗口的过期时间。
+	ExpiresAt time.Time `json:"expires_at"`
+}
+
+// MobileTOTPStatus 投影 2FA 验证器的启用状态与权限策略。
+type MobileTOTPStatus struct {
+	// Enabled 表示 2FA 验证器是否处于激活状态。
+	Enabled bool `json:"enabled"`
+	// AllowSummon 表示 2FA 登录签发的设备是否允许召入本机 Agent。
+	AllowSummon bool `json:"allow_summon"`
+	// Account 为关联的账户显示名。
+	Account string `json:"account,omitempty"`
 }
 
 // Hooks 由组合根 app/cmd/agora 注入传输层入口（serve、mcp）及守护进程连接工厂，保持 edge 子包物理隔离。
@@ -117,6 +211,8 @@ func RunContext(ctx context.Context, args []string, hooks Hooks) error {
 		return cmdDrivers(ctx, rest, hooks)
 	case "env-sync":
 		return cmdEnvSync(ctx, rest, hooks)
+	case "mobile":
+		return cmdMobile(ctx, rest, hooks)
 	case "rooms", "list":
 		return cmdRooms(ctx, rest, hooks)
 	case "who":
@@ -163,6 +259,7 @@ Core commands:
   summon    Spawn a new session in another harness and bind it into a room
   drivers   Probe available local harness drivers (codex, claude, codingcode, gemini/antigravity-app, etc.)
   env-sync  Sync ambient harness environment variables to local daemon (--sidecar for continuous sync)
+  mobile    Manage mobile pairing, paired devices, and 2FA TOTP authenticator (status|pair|list|revoke|totp)
 
 Room & inspection commands:
   rooms     List open rooms (--closed to include archived, --online for online-only)
@@ -926,6 +1023,9 @@ func cmdStatus(ctx context.Context, args []string, hooks Hooks) error {
 		return encodeJSON(st)
 	}
 	fmt.Printf("AgentAgora daemon v%s — RUNNING (pid=%d, url=%s, mcp=%s/mcp)\n", st.Version, st.PID, d.BaseURL(), d.BaseURL())
+	if st.MobileListen != "" {
+		fmt.Printf("Mobile surface: http://%s (auth required)\n", st.MobileListen)
+	}
 	fmt.Printf("Data dir: %s | Open rooms: %d | Online members: %d\n", st.DataDir, st.RoomCount, st.OnlineCount)
 	for _, r := range st.Rooms {
 		fmt.Printf("  #%-24s msgs=%-4d online=%d\n", r.Name, r.Seq, len(r.OnlineMembers))
@@ -966,6 +1066,293 @@ func cmdStop(ctx context.Context, args []string, hooks Hooks) error {
 	}
 	fmt.Println("AgentAgora daemon stopping.")
 	return nil
+}
+
+// cmdMobile 分发 `agora mobile` 子命令组（status、pair、list、revoke 与 totp 2FA 管理）。
+func cmdMobile(ctx context.Context, args []string, hooks Hooks) error {
+	if len(args) == 0 {
+		return errors.New("usage: agora mobile <status|pair|list|revoke|totp> [flags]")
+	}
+	sub, rest := args[0], args[1:]
+	switch sub {
+	case "status":
+		return cmdMobileStatus(ctx, rest, hooks)
+	case "pair":
+		return cmdMobilePair(ctx, rest, hooks)
+	case "list":
+		return cmdMobileList(ctx, rest, hooks)
+	case "revoke":
+		return cmdMobileRevoke(ctx, rest, hooks)
+	case "totp":
+		return cmdMobileTOTP(ctx, rest, hooks)
+	default:
+		return fmt.Errorf("unknown mobile subcommand %q (expected status|pair|list|revoke|totp)", sub)
+	}
+}
+
+// connectRunningMobile 仅连接已运行的本地守护进程（不触发静默拉起），用于移动端状态与设备管理。
+func connectRunningMobile(ctx context.Context, cm *commonOpts, hooks Hooks) (Daemon, error) {
+	dir, err := cm.resolveDataDir()
+	if err != nil {
+		return nil, err
+	}
+	return hooks.Discover(ctx, dir, cm.url)
+}
+
+// cmdMobileStatus 实现 `agora mobile status`，展示移动端监听入口状态、设备数、2FA 配置与候选地址。
+func cmdMobileStatus(ctx context.Context, args []string, hooks Hooks) error {
+	fs := flag.NewFlagSet("mobile status", flag.ContinueOnError)
+	cm := bindCommon(fs, true)
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	d, err := connectRunningMobile(ctx, cm, hooks)
+	if err != nil {
+		return err
+	}
+	st, err := d.MobileStatus(ctx)
+	if err != nil {
+		return err
+	}
+	if cm.jsonOut {
+		return encodeJSON(st)
+	}
+	if st.Enabled {
+		fmt.Printf("Mobile surface: ENABLED (%s)\n", st.ListenAddr)
+	} else {
+		fmt.Println("Mobile surface: DISABLED (start with `agora serve --mobile-listen 127.0.0.1:4319`)")
+	}
+	fmt.Printf("Active devices: %d | 2FA TOTP: %v", st.ActiveSessions, st.TOTPEnabled)
+	if st.TOTPEnabled {
+		fmt.Printf(" (account=%s, allow_summon=%v)", st.TOTPAccount, st.TOTPAllowSummon)
+	}
+	fmt.Println()
+	if len(st.SuggestedURLs) > 0 {
+		fmt.Printf("Suggested LAN/overlay URLs: %s\n", strings.Join(st.SuggestedURLs, ", "))
+	}
+	return nil
+}
+
+// cmdMobilePair 实现 `agora mobile pair`，在本机控制面签发一次性配对码与可选完整扫码链接。
+func cmdMobilePair(ctx context.Context, args []string, hooks Hooks) error {
+	fs := flag.NewFlagSet("mobile pair", flag.ContinueOnError)
+	labelFlag := fs.String("label", "我的手机", "Device label")
+	allowSummonFlag := fs.Bool("allow-summon", true, "Allow this mobile device to summon local agents")
+	baseURLFlag := fs.String("base-url", "", "Optional mobile access URL (e.g. https://host.ts.net or http://192.168.x.x:4319)")
+	cm := bindCommon(fs, true)
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	d, err := connectRunningMobile(ctx, cm, hooks)
+	if err != nil {
+		return err
+	}
+	resp, err := d.MobileCreatePair(ctx, *labelFlag, *allowSummonFlag, *baseURLFlag)
+	if err != nil {
+		return err
+	}
+	if cm.jsonOut {
+		return encodeJSON(resp)
+	}
+	fmt.Printf("One-time pair code: %s (expires %s)\n", resp.Code, resp.ExpiresAt.Local().Format("15:04:05"))
+	fmt.Printf("Device label: %s | allow_summon=%v\n", resp.Label, resp.AllowSummon)
+	if resp.PairURL != "" {
+		fmt.Printf("Pair URL: %s\n", resp.PairURL)
+	}
+	return nil
+}
+
+// cmdMobileList 实现 `agora mobile list`，输出当前全部有效已配对移动设备的审计表格。
+func cmdMobileList(ctx context.Context, args []string, hooks Hooks) error {
+	fs := flag.NewFlagSet("mobile list", flag.ContinueOnError)
+	cm := bindCommon(fs, true)
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	d, err := connectRunningMobile(ctx, cm, hooks)
+	if err != nil {
+		return err
+	}
+	sessions, err := d.MobileListSessions(ctx)
+	if err != nil {
+		return err
+	}
+	if cm.jsonOut {
+		return encodeJSON(map[string]any{"sessions": sessions})
+	}
+	if len(sessions) == 0 {
+		fmt.Println("No paired mobile devices.")
+		return nil
+	}
+	for _, s := range sessions {
+		fmt.Printf("%-12s %-18s method=%-9s summon=%-5v last_seen=%s expires=%s\n",
+			s.ID, s.Label, s.AuthMethod, s.AllowSummon,
+			s.LastSeenAt.Local().Format("2006-01-02 15:04"),
+			s.ExpiresAt.Local().Format("2006-01-02"))
+	}
+	return nil
+}
+
+// cmdMobileRevoke 实现 `agora mobile revoke`，支持按设备 ID 或 --all 吊销移动设备会话。
+func cmdMobileRevoke(ctx context.Context, args []string, hooks Hooks) error {
+	fs := flag.NewFlagSet("mobile revoke", flag.ContinueOnError)
+	allFlag := fs.Bool("all", false, "Revoke all paired mobile devices")
+	cm := bindCommon(fs, true)
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if !*allFlag && fs.NArg() == 0 {
+		return errors.New("usage: agora mobile revoke <session-id> | --all")
+	}
+	d, err := connectRunningMobile(ctx, cm, hooks)
+	if err != nil {
+		return err
+	}
+	if *allFlag {
+		count, err := d.MobileRevokeAllSessions(ctx)
+		if err != nil {
+			return err
+		}
+		if cm.jsonOut {
+			return encodeJSON(map[string]any{"revoked_count": count})
+		}
+		fmt.Printf("Revoked %d mobile device(s).\n", count)
+		return nil
+	}
+	id := strings.TrimSpace(fs.Arg(0))
+	if !isValidMobileSessionID(id) {
+		return fmt.Errorf("invalid mobile session id %q", fs.Arg(0))
+	}
+	if err := d.MobileRevokeSession(ctx, id); err != nil {
+		return err
+	}
+	if cm.jsonOut {
+		return encodeJSON(map[string]any{"revoked": true, "id": id})
+	}
+	fmt.Printf("Revoked mobile device %s.\n", id)
+	return nil
+}
+
+// isValidMobileSessionID 校验 CLI 传入的移动设备会话 ID 仅含安全字符，拒绝路径点号与斜杠。
+func isValidMobileSessionID(id string) bool {
+	if len(id) == 0 || len(id) > 64 {
+		return false
+	}
+	for i := range len(id) {
+		ch := id[i]
+		isDigit := ch >= '0' && ch <= '9'
+		isLower := ch >= 'a' && ch <= 'z'
+		isUpper := ch >= 'A' && ch <= 'Z'
+		if !isDigit && !isLower && !isUpper && ch != '-' && ch != '_' {
+			return false
+		}
+	}
+	return true
+}
+
+// cmdMobileTOTP 分发 `agora mobile totp` 子命令（status、setup、confirm 与 disable）。
+func cmdMobileTOTP(ctx context.Context, args []string, hooks Hooks) error {
+	if len(args) == 0 {
+		return errors.New("usage: agora mobile totp <status|setup|confirm|disable> [flags]")
+	}
+	sub, rest := args[0], args[1:]
+	switch sub {
+	case "status":
+		fs := flag.NewFlagSet("mobile totp status", flag.ContinueOnError)
+		cm := bindCommon(fs, true)
+		if err := fs.Parse(rest); err != nil {
+			return err
+		}
+		d, err := connectRunningMobile(ctx, cm, hooks)
+		if err != nil {
+			return err
+		}
+		st, err := d.MobileTOTPStatus(ctx)
+		if err != nil {
+			return err
+		}
+		if cm.jsonOut {
+			return encodeJSON(st)
+		}
+		if !st.Enabled {
+			fmt.Println("2FA TOTP: DISABLED")
+			return nil
+		}
+		fmt.Printf("2FA TOTP: ENABLED (account=%s, allow_summon=%v)\n", st.Account, st.AllowSummon)
+		return nil
+	case "setup":
+		fs := flag.NewFlagSet("mobile totp setup", flag.ContinueOnError)
+		accountFlag := fs.String("account", "", "Optional account label shown in authenticator app")
+		cm := bindCommon(fs, true)
+		if err := fs.Parse(rest); err != nil {
+			return err
+		}
+		d, err := connectRunningMobile(ctx, cm, hooks)
+		if err != nil {
+			return err
+		}
+		resp, err := d.MobileTOTPSetup(ctx, *accountFlag)
+		if err != nil {
+			return err
+		}
+		if cm.jsonOut {
+			return encodeJSON(resp)
+		}
+		fmt.Printf("2FA TOTP pending setup (expires %s)\n", resp.ExpiresAt.Local().Format("15:04:05"))
+		fmt.Printf("Manual secret (Base32): %s\n", resp.Secret)
+		fmt.Printf("OTPAuth URI: %s\n", resp.OTPAuthURI)
+		fmt.Println("Add this secret in your authenticator app, then run: agora mobile totp confirm --code <6-digits>")
+		return nil
+	case "confirm":
+		fs := flag.NewFlagSet("mobile totp confirm", flag.ContinueOnError)
+		codeFlag := fs.String("code", "", "6-digit TOTP code from authenticator app")
+		allowSummonFlag := fs.Bool("allow-summon", true, "Allow 2FA-authenticated sessions to summon local agents")
+		cm := bindCommon(fs, true)
+		if err := fs.Parse(rest); err != nil {
+			return err
+		}
+		code := strings.TrimSpace(*codeFlag)
+		if code == "" && fs.NArg() > 0 {
+			code = strings.TrimSpace(fs.Arg(0))
+		}
+		if code == "" {
+			return errors.New("usage: agora mobile totp confirm --code <6-digits> [--allow-summon=true]")
+		}
+		d, err := connectRunningMobile(ctx, cm, hooks)
+		if err != nil {
+			return err
+		}
+		resp, err := d.MobileTOTPConfirm(ctx, code, *allowSummonFlag)
+		if err != nil {
+			return err
+		}
+		if cm.jsonOut {
+			return encodeJSON(resp)
+		}
+		fmt.Printf("2FA TOTP enabled (account=%s, allow_summon=%v).\n", resp.Account, resp.AllowSummon)
+		return nil
+	case "disable":
+		fs := flag.NewFlagSet("mobile totp disable", flag.ContinueOnError)
+		cm := bindCommon(fs, true)
+		if err := fs.Parse(rest); err != nil {
+			return err
+		}
+		d, err := connectRunningMobile(ctx, cm, hooks)
+		if err != nil {
+			return err
+		}
+		resp, err := d.MobileTOTPDisable(ctx)
+		if err != nil {
+			return err
+		}
+		if cm.jsonOut {
+			return encodeJSON(resp)
+		}
+		fmt.Println("2FA TOTP disabled.")
+		return nil
+	default:
+		return fmt.Errorf("unknown mobile totp subcommand %q (expected status|setup|confirm|disable)", sub)
+	}
 }
 
 // truncateUTF8Prefix 按最大字节数截取字符串前缀，并向前对齐至合法 UTF-8 字符边界避免截断乱码。

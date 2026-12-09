@@ -94,6 +94,9 @@ func DriversFile(dir string) string { return filepath.Join(dir, "drivers.json") 
 // AmbientEnvFile 返回数据目录下的宿主环境变量缓存文件路径（ambient_env.json）。
 func AmbientEnvFile(dir string) string { return filepath.Join(dir, "ambient_env.json") }
 
+// MobileAuthFile 返回数据目录下的移动端会话与 2FA 配置持久化文件路径（mobile_auth.json）。
+func MobileAuthFile(dir string) string { return filepath.Join(dir, "mobile_auth.json") }
+
 // WriteJSONAtomic 将对象序列化为格式化 JSON，经同目录随机临时文件写入校验后原子替换目标文件。
 func WriteJSONAtomic(targetPath string, v any, perm os.FileMode) error {
 	dir := filepath.Dir(targetPath)

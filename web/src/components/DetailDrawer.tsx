@@ -18,7 +18,7 @@ import {
 } from '../logic/format';
 import { renderMarkdown, tryPrettyJSON } from '../logic/markdown';
 import { buildTopology, type TopologyEdge, type TopologyNode } from '../logic/topology';
-import { CloseIcon } from './Icons';
+import { CloseIcon, PlusIcon } from './Icons';
 import { useTransientCopiedKey } from './MessageParts';
 
 export type DetailTab = 'members' | 'blackboard';
@@ -36,9 +36,11 @@ interface DetailDrawerProps {
   readonly messages: readonly Message[];
   readonly activeWakes: readonly ActiveWake[];
   readonly activeTab: DetailTab;
+  readonly allowSummon: boolean;
   readonly edgeFilter: { readonly from: string; readonly to: string } | null;
   readonly onChangeTab: (tab: DetailTab) => void;
   readonly onSelectEdge: (edge: { readonly from: string; readonly to: string } | null) => void;
+  readonly onOpenSummon: () => void;
   readonly onArchiveRoom: () => Promise<void>;
   readonly onClose: () => void;
 }
@@ -66,9 +68,11 @@ export function DetailDrawer({
   messages,
   activeWakes,
   activeTab,
+  allowSummon,
   edgeFilter,
   onChangeTab,
   onSelectEdge,
+  onOpenSummon,
   onArchiveRoom,
   onClose,
 }: DetailDrawerProps) {
@@ -205,6 +209,17 @@ export function DetailDrawer({
       {activeTab === 'members' ? (
         <>
           <div class="drawer-body">
+            {!room.closed && allowSummon ? (
+              <button
+                type="button"
+                class="summon-trigger-btn"
+                onClick={onOpenSummon}
+              >
+                <PlusIcon />
+                <span>召入电脑端 Agent 到此房间</span>
+              </button>
+            ) : null}
+
             {topo.nodes.length >= 2 && topo.edges.length > 0 ? (
               <div class="topo-card">
                 <div class="topo-head">

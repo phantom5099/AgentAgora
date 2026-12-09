@@ -6,6 +6,7 @@ import {
   isSummonMessage,
   summarizeWakeReceipts,
 } from '../logic/format';
+import { MenuIcon } from './Icons';
 import { RefStrip, WakeReceiptsBar } from './MessageParts';
 
 export type FirehoseLoadState =
@@ -15,17 +16,28 @@ export type FirehoseLoadState =
 
 interface FirehoseViewProps {
   readonly state: FirehoseLoadState;
+  readonly onOpenMobileNav: () => void;
   readonly onRetry: () => void;
   readonly onOpenRoom: (roomName: string) => void;
 }
 
-export function FirehoseView({ state, onRetry, onOpenRoom }: FirehoseViewProps) {
+export function FirehoseView({ state, onOpenMobileNav, onRetry, onOpenRoom }: FirehoseViewProps) {
   const messages = state.messages;
 
   return (
     <main class="main">
       <header class="header">
-        <h1 class="header-room">全部动态</h1>
+        <div class="header-left">
+          <button
+            type="button"
+            class="icon-btn mobile-menu-btn"
+            aria-label="打开房间列表"
+            onClick={onOpenMobileNav}
+          >
+            <MenuIcon />
+          </button>
+          <h1 class="header-room">全部动态</h1>
+        </div>
       </header>
 
       <div class="feed-wrap">

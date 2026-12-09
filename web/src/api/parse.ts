@@ -1,5 +1,6 @@
 import type {
   ActiveWake,
+  AuthMeResponse,
   DeliveryReceipt,
   DeliveryReceiptStatus,
   DriverMode,
@@ -12,6 +13,13 @@ import type {
   MemberEvent,
   MemberEventKind,
   Message,
+  MobileAuthMethod,
+  MobilePairResponse,
+  MobileSession,
+  MobileSessionsResponse,
+  MobileStatusResponse,
+  MobileTOTPSetupResponse,
+  MobileTOTPStatusResponse,
   PostMessageResponse,
   Presence,
   RecentMessagesResponse,
@@ -20,6 +28,8 @@ import type {
   RoomDetailResponse,
   RoomSummary,
   StateEntry,
+  SummonResponse,
+  SummonStatus,
   SyncEvent,
   SyncReason,
   WakePolicy,
@@ -119,6 +129,27 @@ function parseDriverMode(v: unknown): DriverMode {
       return v;
     default:
       return 'manual';
+  }
+}
+
+function parseMobileAuthMethod(v: unknown): MobileAuthMethod {
+  switch (v) {
+    case 'pair_code':
+    case 'totp':
+      return v;
+    default:
+      return 'unknown';
+  }
+}
+
+function parseSummonStatus(v: unknown): SummonStatus {
+  switch (v) {
+    case 'spawned':
+    case 'spawning':
+    case 'manual_invite_required':
+      return v;
+    default:
+      return 'unknown';
   }
 }
 
@@ -555,4 +586,180 @@ export function parseSyncEventFrame(raw: unknown): SyncEvent | null {
     room,
     reason: parseSyncReason(raw['reason']),
   };
+}
+
+export function parseAuthMeResponse(raw: unknown): AuthMeResponse {
+  if (!isRecord(raw)) fail('auth me');
+  const mobileMode = asBoolean(raw['mobile_mode']);
+  const authenticated = asBoolean(raw['authenticated']);
+  const allowSummon = asBoolean(raw['allow_summon']);
+  const totpEnabled = asBoolean(raw['totp_enabled']);
+  const mobileEnabled = asBoolean(raw['mobile_enabled']);
+  if (
+    mobileMode === undefined ||
+    authenticated === undefined ||
+    allowSummon === undefined ||
+    totpEnabled === undefined ||
+    mobileEnabled === undefined
+  ) {
+    fail('auth me fields');
+  }
+  const sessionId = asString(raw['session_id']);
+  const label = asString(raw['label']);
+  const authMethodRaw = asString(raw['auth_method']);
+  return {
+    mobile_mode: mobileMode,
+    authenticated,
+    allow_summon: allowSummon,
+    totp_enabled: totpEnabled,
+    mobile_enabled: mobileEnabled,
+    ...(sessionId !== undefined ? { session_id: sessionId } : {}),
+    ...(label !== undefined ? { label } : {}),
+    ...(authMethodRaw !== undefined ? { auth_method: parseMobileAuthMethod(authMethodRaw) } : {}),
+  };
+}
+
+function parseMobileSession(raw: unknown): MobileSession | null {
+  if (!isRecord(raw)) return null;
+  const id = asString(raw['id']);
+  const label = asString(raw['label']);
+  const allowSummon = asBoolean(raw['allow_summon']);
+  const createdAt = asString(raw['created_at']);
+  const lastSeenAt = asString(raw['last_seen_at']);
+  const expiresAt = asString(raw['expires_at']);
+  if (
+    !id ||
+    !label ||
+    allowSummon === undefined ||
+    createdAt === undefined ||
+    lastSeenAt === undefined ||
+    expiresAt === undefined
+  ) {
+    return null;
+  }
+  return {
+    id,
+    label,
+    allow_summon: allowSummon,
+    auth_method: parseMobileAuthMethod(raw['auth_method']),
+    created_at: createdAt,
+    last_seen_at: lastSeenAt,
+    expires_at: expiresAt,
+  };
+}
+
+export function parseMobileStatusResponse(raw: unknown): MobileStatusResponse {
+  if (!isRecord(raw)) fail('mobile status');
+  const enabled = asBoolean(raw['enabled']);
+  const activeSessions = asNumber(raw['active_sessions']);
+  const totpEnabled = asBoolean(raw['totp_enabled']);
+  const totpAllowSummon = asBoolean(raw['totp_allow_summon']);
+  if (
+    enabled === undefined ||
+    activeSessions === undefined ||
+    totpEnabled === undefined ||
+    totpAllowSummon === undefined
+  ) {
+    fail('mobile status fields');
+  }
+  const listenAddr = asString(raw['listen_addr']);
+  const totpAccount = asString(raw['totp_account']);
+  return {
+    enabled,
+    ...(listenAddr !== undefined ? { listen_addr: listenAddr } : {}),
+    active_sessions: activeSessions,
+    totp_enabled: totpEnabled,
+    totp_allow_summon: totpAllowSummon,
+    ...(totpAccount !== undefined ? { totp_account: totpAccount } : {}),
+    suggested_urls: asStringArray(raw['suggested_urls']),
+  };
+}
+
+export function parseMobilePairResponse(raw: unknown): MobilePairResponse {
+  if (!isRecord(raw)) fail('mobile pair');
+  const code = asString(raw['code']);
+  const label = asString(raw['label']);
+  const allowSummon = asBoolean(raw['allow_summon']);
+  const expiresAt = asString(raw['expires_at']);
+  if (!code || !label || allowSummon === undefined || expiresAt === undefined) {
+    fail('mobile pair fields');
+  }
+  const pairUrl = asString(raw['pair_url']);
+  return {
+    code,
+    label,
+    allow_summon: allowSummon,
+    expires_at: expiresAt,
+    ...(pairUrl !== undefined ? { pair_url: pairUrl } : {}),
+  };
+}
+
+export function parseMobileSessionsResponse(raw: unknown): MobileSessionsResponse {
+  if (!isRecord(raw)) fail('mobile sessions');
+  const sessions = parseOptionalArray(raw['sessions'], 'mobile sessions list', parseMobileSession);
+  return { sessions };
+}
+
+export function parseMobileTOTPSetupResponse(raw: unknown): MobileTOTPSetupResponse {
+  if (!isRecord(raw)) fail('mobile totp setup');
+  const secret = asString(raw['secret']);
+  const otpauthUri = asString(raw['otpauth_uri']);
+  const issuer = asString(raw['issuer']);
+  const account = asString(raw['account']);
+  const expiresAt = asString(raw['expires_at']);
+  if (!secret || !otpauthUri || !issuer || !account || expiresAt === undefined) {
+    fail('mobile totp setup fields');
+  }
+  return {
+    secret,
+    otpauth_uri: otpauthUri,
+    issuer,
+    account,
+    expires_at: expiresAt,
+  };
+}
+
+export function parseMobileTOTPStatusResponse(raw: unknown): MobileTOTPStatusResponse {
+  if (!isRecord(raw)) fail('mobile totp status');
+  const enabled = asBoolean(raw['enabled']);
+  const allowSummon = asBoolean(raw['allow_summon']);
+  if (enabled === undefined || allowSummon === undefined) {
+    fail('mobile totp status fields');
+  }
+  const account = asString(raw['account']);
+  return {
+    enabled,
+    allow_summon: allowSummon,
+    ...(account !== undefined ? { account } : {}),
+  };
+}
+
+export function parseSummonResponse(raw: unknown): SummonResponse {
+  if (!isRecord(raw)) fail('summon response');
+  const room = asString(raw['room']);
+  const handle = asString(raw['handle']);
+  const driver = asString(raw['driver']);
+  const messageSeq = asNumber(raw['message_seq']);
+  if (!room || !handle || !driver || messageSeq === undefined) {
+    fail('summon response fields');
+  }
+  const daemonVersion = asString(raw['daemon_version']);
+  const externalSessionId = asString(raw['external_session_id']);
+  const invitePrompt = asString(raw['invite_prompt']);
+  const note = asString(raw['note']);
+  return {
+    ...(daemonVersion !== undefined ? { daemon_version: daemonVersion } : {}),
+    status: parseSummonStatus(raw['status']),
+    room,
+    handle,
+    driver,
+    ...(externalSessionId !== undefined ? { external_session_id: externalSessionId } : {}),
+    message_seq: messageSeq,
+    ...(invitePrompt !== undefined ? { invite_prompt: invitePrompt } : {}),
+    ...(note !== undefined ? { note } : {}),
+  };
+}
+
+export function parseOkEnvelope(raw: unknown): void {
+  if (!isRecord(raw)) fail('ok envelope');
 }

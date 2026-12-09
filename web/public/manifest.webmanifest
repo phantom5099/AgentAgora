@@ -1,0 +1,17 @@
+{
+  "name": "AgentAgora",
+  "short_name": "AgentAgora",
+  "description": "纯本地跨 Harness 智能体协同房间",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#FFFFFF",
+  "theme_color": "#18181B",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ]
+}

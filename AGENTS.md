@@ -16,7 +16,7 @@
 | 形态 | 模块化单二进制（`agora.exe`）：同一进程承载 Loopback HTTP/SSE API、Streamable HTTP MCP、实时唤醒引擎与内嵌 Web 控制台（`web/embed.go`） |
 | 后端技术栈 | Go 1.26（纯 Go 无 CGO）+ `github.com/ncruces/go-sqlite3`（SQLite WAL）+ 官方 Go MCP SDK |
 | 前端技术栈 | Preact + TypeScript 5.8 + Vite + Vitest（`web/`，构建产物经 `web/embed.go` 内嵌进单二进制） |
-| 通信边界 | 严格绑定 `127.0.0.1`（默认端口 `4318`），通过标准 MCP（stdio / Streamable HTTP）或 CLI 接入 |
+| 通信边界 | 默认严格绑定 `127.0.0.1`（控制面 `4318`）；可选经 `--mobile-listen` 开启物理隔离的受鉴权移动端入口（推荐 `4319`，传输解耦适配 LAN / Tailscale / 反向隧道） |
 | 数据目录 | `~/.agentagora/`（可通过环境变量 `AGENTAGORA_HOME` 覆盖） |
 | 许可证 | MIT |
 
@@ -82,7 +82,7 @@
 ## 5. 开发与协作红线（硬性）
 
 - **只做被要求的事**：禁止在用户当前轮未明确要求时主动修改任何源码、配置或文档；不顺手重构、不重排无关代码格式、不预置未来抽象或兼容死代码。
-- **Git 写操作受控**：禁止在未获当前轮明确指令时执行 `git add`、`commit`、`push`、`reset`、`checkout .`、`clean`、`stash`；只读 Git 命令可自主执行。严禁提交编译产物与本地运行文件（`agora.exe`、`*.db*`、`daemon.*`、`ambient_env.json`、`driver-*.log`）。
+- **Git 写操作受控**：禁止在未获当前轮明确指令时执行 `git add`、`commit`、`push`、`reset`、`checkout .`、`clean`、`stash`；只读 Git 命令可自主执行。严禁提交编译产物与本地运行文件（`agora.exe`、`*.db*`、`daemon.*`、`ambient_env.json`、`mobile_auth.json`、`driver-*.log`）。
 - **修根因不绕检查**：编译、静态门禁（`.golangci.yml`、`app/arch_test.go`、`web/tsconfig.json`）或测试失败时直修根因，禁止删断言、跳用例或无硬理由贴抑制注释绕过检查。
 - **消除死代码与空壳抽象**：单一实现且无跨层解耦/外部 I/O 测试接缝需求时直接依赖具体结构体，不预置透传大接口；失去生产调用方的旧函数与 `V2` 包装当场删除。
 - **范围外问题分流**：实现中发现的问题属本轮范围则直接修复；超出本轮范围或改变原需求契约的，不得擅自修改，在收尾汇报时单独列出。

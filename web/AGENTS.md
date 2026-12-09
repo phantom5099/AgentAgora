@@ -12,14 +12,15 @@ web/
 ├── dist/
 │   └── .keep         # 保证无 Node 环境下 go build ./app/cmd/agora 正常编译
 ├── index.html
+├── public/           # PWA 静态清单（manifest.webmanifest）与矢量图标（icon.svg）
 ├── package.json      # Vite + Preact + TypeScript + Vitest（零重型 UI 库，gzip 目标 <50KB）
 ├── tsconfig.json
 ├── vite.config.ts    # 开发期 proxy 至 127.0.0.1:4318，保持 changeOrigin: false 兼容同源防护
 └── src/
-    ├── api/          # HTTP/JSON 强类型契约与单条全局 SSE 客户端
-    ├── logic/        # 纯函数业务推导（状态机、安全 Markdown 解析、流向图计算、Query 路由）
-    ├── styles/       # 浅色默认 + 哑光暗色 CSS 变量体系与去边框布局样式
-    └── components/   # Preact 视图组件
+    ├── api/          # HTTP/JSON 强类型契约、移动端鉴权/召入客户端与单条全局 SSE 客户端
+    ├── logic/        # 纯函数业务推导（状态机、安全 Markdown、流向图、Query 路由与零依赖 QR 编码）
+    ├── styles/       # 浅色默认 + 哑光暗色 CSS 变量体系、去边框布局与 <768px 移动端响应式样式
+    └── components/   # Preact 视图组件（含移动端 PairGate、桌面端 MobileDrawer 与共用 SummonDrawer）
 ```
 
 ## 2. 不可妥协的前端与视觉红线
@@ -50,9 +51,9 @@ web/
    - **封死跨层偷引内部实现**：`components/` 与 `logic/` 仅允许导入 `api/client`（运行时出口）与 `api/types`（类型出口），`web/arch.test.ts` 物理禁止外部绕过 `api/client` 直接导入 `api/parse` 等内部解析文件；无跨文件复用价值的内部加工步骤严禁 `export`。
    - **收束同模块连调胶水**：组件层严禁手动拼装领域内部数据结构（如手工构造 `TimelineItem` 键值或重复实现回执/引用归类），同一领域逻辑的过滤与组合必须下沉至 `logic/` 唯一入口。
    - **各层严禁外泄的独占设计秘密清单**：
-     - `src/api/`：HTTP 请求/错误信封解码、`AbortError` 透传、SSE 指数退避重连与帧边界运行时解析（`parse.ts` 仅限 `api/` 内部使用）。
-     - `src/logic/`：因果时间线交错与键值规则、历史翻页与断线自愈快照合并、唤醒回执归类、安全 Markdown VNode 渲染（含 URL 协议白名单）、Query 深链解析与拓扑布局算法。
-     - `src/components/`：纯视图渲染、用户交互态与 `AbortController`/定时器生命周期管理，不复制业务判定口径。
+     - `src/api/`：HTTP 请求/错误信封解码、`AbortError` 透传、移动端 `sessionID` 边界校验、SSE 指数退避重连与 `ensureConnected` 恢复接口，以及帧边界运行时解析（`parse.ts` 仅限 `api/` 内部使用）。
+     - `src/logic/`：因果时间线交错与键值规则、历史翻页与断线自愈快照合并、唤醒回执归类、安全 Markdown VNode 渲染（含 URL 协议白名单）、Query 深链解析与 `?pair=` 一次性凭据立即剥离、零依赖 ISO/IEC 18004 二维码编码（`qr.ts`）与拓扑布局算法。
+     - `src/components/`：纯视图渲染、用户交互态、`AbortController`/定时器生命周期、统一 `401` 门禁回退（由 `App.tsx` 单源收口，子抽屉不旁路直调）、`visualViewport` 软键盘高度同步与 `visibilitychange`/`online` 锁屏自愈，不复制业务判定口径。
 
 ## 4. 常用验证命令
 

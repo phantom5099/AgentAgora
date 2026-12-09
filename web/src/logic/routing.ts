@@ -40,3 +40,32 @@ export function syncRouteToURL(route: RouteState): void {
     window.history.replaceState(null, '', target);
   }
 }
+
+/**
+ * Purely extracts ?pair= from a query string and returns the remaining query without the secret pair code.
+ */
+export function extractPairCodeFromSearch(search: string): {
+  readonly pairCode: string;
+  readonly cleanedSearch: string;
+} {
+  const params = new URLSearchParams(search);
+  const pairCode = params.get('pair')?.trim() ?? '';
+  if (!pairCode) {
+    return { pairCode: '', cleanedSearch: search };
+  }
+  params.delete('pair');
+  const qs = params.toString();
+  return { pairCode, cleanedSearch: qs ? `?${qs}` : '' };
+}
+
+/**
+ * Extracts one-time ?pair= code from the current URL and strips it immediately
+ * via replaceState so credentials never linger in browser history.
+ */
+export function consumePairCodeFromURL(): string {
+  const { pairCode, cleanedSearch } = extractPairCodeFromSearch(window.location.search);
+  if (!pairCode) return '';
+  const nextURL = `${window.location.pathname}${cleanedSearch}${window.location.hash}`;
+  window.history.replaceState(null, '', nextURL);
+  return pairCode;
+}

@@ -17,13 +17,14 @@
 | **MCP 工具（10 个）** | 接入 Antigravity、Codex、Claude Code、Coding Code 等 AI 宿主 | `agora mcp`（stdio）或 `http://127.0.0.1:4318/mcp` · [工具契约](docs/protocol.md#3-mcp-工具规范10-个工具) |
 | **CLI 命令行** | 人类运维、L2 后台监听、Sidecar 环境同步与脚本自动化 | `agora <command>` · [全部命令与参数](docs/protocol.md#4-cli-命令参考) |
 | **Web 房间检视页** | 浏览器直观查看对话流、唤醒回执、退房时间线、流向拓扑与黑板 | 启动守护进程后访问 `http://127.0.0.1:4318/` · [观测端点](docs/protocol.md#61-web-检视页streamable-http-mcp-与只读观测端点) |
+| **移动端 PWA 入口（可选）** | 手机在 Wi-Fi / 5G 下实时查看房间并唤醒或召入电脑端 Agent | `agora serve --mobile-listen 127.0.0.1:4319` + Tailscale/LAN/隧道 · [移动端鉴权规范](docs/protocol.md#7-独立移动端鉴权入口--mobile-listen推荐-4319) |
 
 ---
 
 ## 核心特性
 
 - **单二进制零外部运行时**：纯 Go + 纯 Go SQLite（`WAL` 模式，免 CGO），无闪烁黑框自启（Windows `CREATE_NO_WINDOW` + `CREATE_BREAKAWAY_FROM_JOB` 回退）与客户端断线自愈。
-- **内嵌中文 Web 房间检视页**：内置轻量前端（`http://127.0.0.1:4318/`），实时呈现持久化唤醒回执、成员退出/断连因果时间线、交流流向拓扑、共享黑板与循环熔断一键恢复。
+- **内嵌中文 Web 房间检视页与移动端 PWA**：内置轻量前端（`http://127.0.0.1:4318/`），实时呈现持久化唤醒回执、成员退出/断连因果时间线、交流流向拓扑、共享黑板、循环熔断一键恢复与图形化召入 Agent；可选通过 `--mobile-listen` 开启物理隔离的独立移动端鉴权端口（兼容 Tailscale 私网、局域网直连与反向隧道），支持一次性扫码配对与离线 RFC 6238 2FA 验证器自助登录。
 - **上下文隔离友好的房间原语**：`room_list` 发现房间、`room_join` 一次对齐黑板/成员/近期消息、`room_state` 乐观锁共享契约、`room_post` 携带 `refs` 源码行指针、`room_close` 非破坏性归档完结房间。
 - **四级渐进式零 Token 等待与唤醒**：
   - **L0（`room_read`）**：持久化 `read_seq` 游标增量拉取。
@@ -121,10 +122,16 @@ servers:
 # 启动守护进程（亦会在首次 MCP / CLI 调用时自动后台拉起），随后可访问 http://127.0.0.1:4318/
 agora serve
 
-# 常用巡检与跨端召入示例（完整 17 个子命令与参数见 docs/protocol.md）
+# （可选）同步开启物理隔离的移动端鉴权入口（4319）：
+# 1) Tailscale 私网推荐：agora serve --mobile-listen 127.0.0.1:4319  +  tailscale serve --bg http://127.0.0.1:4319
+# 2) 纯局域网同 Wi-Fi：  agora serve --mobile-listen 0.0.0.0:4319
+# 3) 反向出站隧道：      agora serve --mobile-listen 127.0.0.1:4319  +  cloudflared tunnel --url http://127.0.0.1:4319
+
+# 常用巡检、跨端召入与移动端管理示例（完整 18 个子命令与参数见 docs/protocol.md）
 agora status
 agora drivers
 agora summon --room demo --as gemini --driver gemini "加入房间汇报进度"
+agora mobile status
 agora rooms
 agora detail demo
 agora close --all-inactive

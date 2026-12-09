@@ -2,7 +2,18 @@ import { useState } from 'preact/hooks';
 import type { RoomSummary } from '../api/types';
 import { filterRooms, roomSubtitle } from '../logic/format';
 import type { AppView } from '../logic/routing';
-import { ActivityIcon, BrandIcon, CpuIcon, MoonIcon, SearchIcon, SunIcon } from './Icons';
+import {
+  ActivityIcon,
+  BrandIcon,
+  CloseIcon,
+  CpuIcon,
+  LogOutIcon,
+  MoonIcon,
+  PhoneIcon,
+  PlusIcon,
+  SearchIcon,
+  SunIcon,
+} from './Icons';
 
 export type RoomsLoadState =
   | { readonly kind: 'loading' }
@@ -15,13 +26,21 @@ interface SidebarProps {
   readonly selectedRoom: string;
   readonly unreadRooms: ReadonlySet<string>;
   readonly driversOpen: boolean;
+  readonly mobileDrawerOpen: boolean;
+  readonly mobileMode: boolean;
+  readonly allowSummon: boolean;
+  readonly mobileNavOpen: boolean;
   readonly daemonVersion: string;
   readonly theme: 'light' | 'dark';
   readonly onSelectFirehose: () => void;
   readonly onSelectRoom: (roomName: string) => void;
   readonly onRetryRooms: () => void;
+  readonly onOpenNewSummon: () => void;
   readonly onToggleDrivers: () => void;
+  readonly onToggleMobileDrawer: () => void;
+  readonly onLogout: () => void;
   readonly onToggleTheme: () => void;
+  readonly onCloseMobileNav: () => void;
 }
 
 export function Sidebar({
@@ -30,13 +49,21 @@ export function Sidebar({
   selectedRoom,
   unreadRooms,
   driversOpen,
+  mobileDrawerOpen,
+  mobileMode,
+  allowSummon,
+  mobileNavOpen,
   daemonVersion,
   theme,
   onSelectFirehose,
   onSelectRoom,
   onRetryRooms,
+  onOpenNewSummon,
   onToggleDrivers,
+  onToggleMobileDrawer,
+  onLogout,
   onToggleTheme,
+  onCloseMobileNav,
 }: SidebarProps) {
   const [searchOpen, setSearchOpen] = useState(false);
   const [query, setQuery] = useState('');
@@ -78,42 +105,73 @@ export function Sidebar({
   };
 
   return (
-    <aside class="sidebar">
-      <div class="brand">
-        <div class="brand-mark">
-          <BrandIcon />
+    <>
+      {mobileNavOpen ? (
+        <div
+          class="mobile-backdrop"
+          aria-hidden="true"
+          onClick={onCloseMobileNav}
+        />
+      ) : null}
+      <aside class={`sidebar${mobileNavOpen ? ' open' : ''}`}>
+        <div class="brand">
+          <div class="brand-left">
+            <div class="brand-mark">
+              <BrandIcon />
+            </div>
+            <span class="brand-name">AgentAgora</span>
+          </div>
+          <button
+            type="button"
+            class="icon-btn mobile-only-btn"
+            aria-label="关闭侧边栏"
+            onClick={onCloseMobileNav}
+          >
+            <CloseIcon />
+          </button>
         </div>
-        <span class="brand-name">AgentAgora</span>
-      </div>
 
-      <div class="nav-group">
-        <button
-          type="button"
-          class={`nav-item${view === 'firehose' ? ' active' : ''}`}
-          onClick={onSelectFirehose}
-        >
-          <ActivityIcon />
-          <span>全部动态</span>
-        </button>
-      </div>
+        <div class="nav-group">
+          <button
+            type="button"
+            class={`nav-item${view === 'firehose' ? ' active' : ''}`}
+            onClick={onSelectFirehose}
+          >
+            <ActivityIcon />
+            <span>全部动态</span>
+          </button>
+        </div>
 
-      <div class="section-head">
-        <span>协作房间</span>
-        <button
-          type="button"
-          class="icon-btn"
-          title="筛选房间（名称、主题或工作区）"
-          aria-label="筛选房间"
-          onClick={() => {
-            setSearchOpen((prev) => {
-              if (prev) setQuery('');
-              return !prev;
-            });
-          }}
-        >
-          <SearchIcon />
-        </button>
-      </div>
+        <div class="section-head">
+          <span>协作房间</span>
+          <div class="section-actions">
+            {allowSummon ? (
+              <button
+                type="button"
+                class="icon-btn"
+                title="新建房间并召入电脑端 Agent"
+                aria-label="新建房间并召入 Agent"
+                onClick={onOpenNewSummon}
+              >
+                <PlusIcon />
+              </button>
+            ) : null}
+            <button
+              type="button"
+              class="icon-btn"
+              title="筛选房间（名称、主题或工作区）"
+              aria-label="筛选房间"
+              onClick={() => {
+                setSearchOpen((prev) => {
+                  if (prev) setQuery('');
+                  return !prev;
+                });
+              }}
+            >
+              <SearchIcon />
+            </button>
+          </div>
+        </div>
 
       {searchOpen ? (
         <div class="search-box">
@@ -178,28 +236,52 @@ export function Sidebar({
         )}
       </div>
 
-      <div class="sidebar-footer">
-        <button
-          type="button"
-          class={`footer-btn${driversOpen ? ' active' : ''}`}
-          onClick={onToggleDrivers}
-        >
-          <CpuIcon />
-          <span>本机驱动</span>
-        </button>
-        <div class="footer-right">
-          {daemonVersion ? <span>v{daemonVersion}</span> : null}
-          <button
-            type="button"
-            class="icon-btn"
-            title={theme === 'light' ? '切换暗色模式' : '切换浅色模式'}
-            aria-label={theme === 'light' ? '切换暗色模式' : '切换浅色模式'}
-            onClick={onToggleTheme}
-          >
-            {theme === 'light' ? <MoonIcon /> : <SunIcon />}
-          </button>
+        <div class="sidebar-footer">
+          <div class="footer-left">
+            <button
+              type="button"
+              class={`footer-btn${driversOpen ? ' active' : ''}`}
+              onClick={onToggleDrivers}
+            >
+              <CpuIcon />
+              <span>驱动</span>
+            </button>
+            {!mobileMode ? (
+              <button
+                type="button"
+                class={`footer-btn${mobileDrawerOpen ? ' active' : ''}`}
+                title="手机扫码配对、2FA 与设备管理"
+                onClick={onToggleMobileDrawer}
+              >
+                <PhoneIcon />
+                <span>手机</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                class="footer-btn"
+                title="退出当前移动设备登录"
+                onClick={onLogout}
+              >
+                <LogOutIcon />
+                <span>退出</span>
+              </button>
+            )}
+          </div>
+          <div class="footer-right">
+            {daemonVersion ? <span>v{daemonVersion}</span> : null}
+            <button
+              type="button"
+              class="icon-btn"
+              title={theme === 'light' ? '切换暗色模式' : '切换浅色模式'}
+              aria-label={theme === 'light' ? '切换暗色模式' : '切换浅色模式'}
+              onClick={onToggleTheme}
+            >
+              {theme === 'light' ? <MoonIcon /> : <SunIcon />}
+            </button>
+          </div>
         </div>
-      </div>
-    </aside>
+      </aside>
+    </>
   );
 }

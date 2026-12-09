@@ -54,13 +54,18 @@ type Client struct {
 	waitClient *http.Client
 }
 
+// noRedirect 禁止本地回环 RPC 客户端自动跟随 3xx 重定向，防止 DELETE/POST 被静默降级为 GET 掩盖路径错误。
+func noRedirect(*http.Request, []*http.Request) error {
+	return http.ErrUseLastResponse
+}
+
 // NewClient 构造指向指定 baseURL 的本地回环 HTTP 客户端。
 func NewClient(baseURL string) *Client {
 	return &Client{
 		baseURL:      strings.TrimRight(baseURL, "/"),
-		httpClient:   &http.Client{Timeout: 15 * time.Second},
-		summonClient: &http.Client{Timeout: 60 * time.Second},
-		waitClient:   &http.Client{Timeout: 0},
+		httpClient:   &http.Client{Timeout: 15 * time.Second, CheckRedirect: noRedirect},
+		summonClient: &http.Client{Timeout: 60 * time.Second, CheckRedirect: noRedirect},
+		waitClient:   &http.Client{Timeout: 0, CheckRedirect: noRedirect},
 	}
 }
 
@@ -244,7 +249,7 @@ func (c *Client) doJSON(ctx context.Context, httpCli *http.Client, method, path 
 	if int64(len(data)) > maxClientResponseBytes {
 		return fmt.Errorf("daemon response exceeds %d bytes", maxClientResponseBytes)
 	}
-	if resp.StatusCode >= 400 {
+	if resp.StatusCode >= 300 {
 		var ae apiError
 		if json.Unmarshal(data, &ae) == nil && ae.Error != "" {
 			return &RemoteError{StatusCode: resp.StatusCode, Message: ae.Error}
@@ -378,6 +383,66 @@ func (c *Client) Summon(ctx context.Context, req harness.SummonRequest) (harness
 // DisconnectSession 通知守护进程注销指定 MCP 会话的全部在线成员绑定。
 func (c *Client) DisconnectSession(ctx context.Context, sessionID string) error {
 	return c.doJSON(ctx, c.httpClient, http.MethodPost, "/api/v1/sessions/disconnect", DisconnectSessionRequest{SessionID: sessionID}, nil)
+}
+
+// MobileStatus 查询守护进程独立移动端入口的启用状态、监听地址、活跃设备数与 2FA 状态。
+func (c *Client) MobileStatus(ctx context.Context) (MobileStatusResponse, error) {
+	return callGet[MobileStatusResponse](ctx, c, "/api/v1/mobile/status")
+}
+
+// MobileCreatePair 向本机控制面请求签发一次性手机配对码及可选完整扫码链接。
+func (c *Client) MobileCreatePair(ctx context.Context, req MobileCreatePairRequest) (MobileCreatePairResponse, error) {
+	return callPost[MobileCreatePairRequest, MobileCreatePairResponse](ctx, c, c.httpClient, "/api/v1/mobile/pair", req)
+}
+
+// MobileListSessions 查询当前全部有效已配对移动设备的只读列表。
+func (c *Client) MobileListSessions(ctx context.Context) (MobileSessionsResponse, error) {
+	return callGet[MobileSessionsResponse](ctx, c, "/api/v1/mobile/sessions")
+}
+
+// MobileRevokeSession 在客户端边界校验会话 ID 合法性后定向吊销指定移动设备会话。
+func (c *Client) MobileRevokeSession(ctx context.Context, id string) error {
+	sid, err := parseMobileSessionID(id)
+	if err != nil {
+		return err
+	}
+	return c.doJSON(ctx, c.httpClient, http.MethodDelete, "/api/v1/mobile/sessions/"+url.PathEscape(sid.val), nil, nil)
+}
+
+// MobileRevokeAllSessions 一键吊销全部已配对移动设备会话并返回吊销数量。
+func (c *Client) MobileRevokeAllSessions(ctx context.Context) (int, error) {
+	var resp struct {
+		// RevokedCount 为本次吊销的设备会话数量。
+		RevokedCount int `json:"revoked_count"`
+	}
+	if err := c.doJSON(ctx, c.httpClient, http.MethodDelete, "/api/v1/mobile/sessions", nil, &resp); err != nil {
+		return 0, err
+	}
+	return resp.RevokedCount, nil
+}
+
+// MobileTOTPStatus 查询 2FA 验证器自助登录的启用状态与权限配置。
+func (c *Client) MobileTOTPStatus(ctx context.Context) (MobileTOTPStatusResponse, error) {
+	return callGet[MobileTOTPStatusResponse](ctx, c, "/api/v1/mobile/totp")
+}
+
+// MobileTOTPSetup 启动 2FA 验证器绑定流程并返回一次性初始化密钥与 otpauth URI。
+func (c *Client) MobileTOTPSetup(ctx context.Context, req MobileTOTPSetupRequest) (MobileTOTPSetupResponse, error) {
+	return callPost[MobileTOTPSetupRequest, MobileTOTPSetupResponse](ctx, c, c.httpClient, "/api/v1/mobile/totp/setup", req)
+}
+
+// MobileTOTPConfirm 提交验证器生成的 6 位动态码以确认激活 2FA 登录能力。
+func (c *Client) MobileTOTPConfirm(ctx context.Context, req MobileTOTPConfirmRequest) (MobileTOTPStatusResponse, error) {
+	return callPost[MobileTOTPConfirmRequest, MobileTOTPStatusResponse](ctx, c, c.httpClient, "/api/v1/mobile/totp/confirm", req)
+}
+
+// MobileTOTPDisable 停用并清除持久化的 2FA 验证器密钥。
+func (c *Client) MobileTOTPDisable(ctx context.Context) (MobileTOTPStatusResponse, error) {
+	var resp MobileTOTPStatusResponse
+	if err := c.doJSON(ctx, c.httpClient, http.MethodDelete, "/api/v1/mobile/totp", nil, &resp); err != nil {
+		return MobileTOTPStatusResponse{}, err
+	}
+	return resp, nil
 }
 
 // Tail 通过 SSE 实时订阅并流式回调房间消息，直至上下文取消或连接断开。

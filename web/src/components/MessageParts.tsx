@@ -22,30 +22,61 @@ export function useTransientCopiedKey(durationMs = 1500) {
     };
   }, []);
 
-  const copyText = useCallback(
-    (key: string, text: string) => {
-      if (!navigator.clipboard) return;
-      void navigator.clipboard
-        .writeText(text)
-        .then(() => {
-          if (!mountedRef.current) return;
-          if (timerRef.current !== null) {
-            window.clearTimeout(timerRef.current);
-          }
-          setCopiedKey(key);
-          timerRef.current = window.setTimeout(() => {
-            timerRef.current = null;
-            if (mountedRef.current) {
-              setCopiedKey((cur) => (cur === key ? '' : cur));
-            }
-          }, durationMs);
-        })
-        .catch(() => {
-          // Clipboard access can be denied in restricted browser frames.
-          return;
-        });
+  const markCopied = useCallback(
+    (key: string) => {
+      if (!mountedRef.current) return;
+      if (timerRef.current !== null) {
+        window.clearTimeout(timerRef.current);
+      }
+      setCopiedKey(key);
+      timerRef.current = window.setTimeout(() => {
+        timerRef.current = null;
+        if (mountedRef.current) {
+          setCopiedKey((cur) => (cur === key ? '' : cur));
+        }
+      }, durationMs);
     },
     [durationMs],
+  );
+
+  const copyFallback = useCallback((text: string): boolean => {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', 'true');
+    ta.style.position = 'fixed';
+    ta.style.top = '0';
+    ta.style.left = '0';
+    ta.style.opacity = '0';
+    ta.style.pointerEvents = 'none';
+    document.body.appendChild(ta);
+    try {
+      ta.focus();
+      ta.select();
+      ta.setSelectionRange(0, text.length);
+      return document.execCommand('copy');
+    } catch {
+      return false;
+    } finally {
+      document.body.removeChild(ta);
+    }
+  }, []);
+
+  const copyText = useCallback(
+    (key: string, text: string) => {
+      if (navigator.clipboard && window.isSecureContext) {
+        void navigator.clipboard
+          .writeText(text)
+          .then(() => markCopied(key))
+          .catch(() => {
+            if (copyFallback(text)) markCopied(key);
+          });
+        return;
+      }
+      if (copyFallback(text)) {
+        markCopied(key);
+      }
+    },
+    [copyFallback, markCopied],
   );
 
   return { copiedKey, copyText };

@@ -12,15 +12,15 @@ app/
 ├── cmd/
 │   └── agora/main.go          # 唯一组合根与可执行入口（装配 sqlite + room + harness + edge）
 ├── edge/                      # 横层 1：传输与交互接入层（同层严禁横向互调）
-│   ├── cli/                   # CLI 子命令分发、共享标志/连接辅助与沙盒只读降级探测
-│   ├── httpapi/               # 127.0.0.1 HTTP/SSE 服务端、Web 详情快照接口与断线自愈 Client
+│   ├── cli/                   # CLI 子命令分发（含 mobile 配对/2FA）、共享标志与沙盒只读降级探测
+│   ├── httpapi/               # 127.0.0.1 控制面 HTTP/SSE、可选独立移动端受鉴权入口与禁 3xx 重定向自愈 Client
 │   └── mcp/                   # MCP Server（room_tools.go 核心工具 + summon_tools.go 扩展工具）
 ├── domain/                    # 横层 2：纯垂直业务领域层（零 MCP SDK 依赖，同层严禁互调）
 │   ├── room/                  # 房间、成员、消息序号、L1/L2 Waiter、黑板、软关闭归档
 │   │   └── sqlite/            # room.Store 的纯 Go SQLite WAL 适配器（仅允许 cmd 与测试导入）
 │   └── harness/               # 声明式 DriverSpec（别名/按需自启/混合模式）、三阶段 Summon、单飞 Waker
 └── platform/                  # 横层 3：零业务语义的进程与文件系统原语
-    ├── paths/                 # ~/.agentagora 目录、原子写盘、daemon.json 与 ambient_env.json
+    ├── paths/                 # ~/.agentagora 目录、原子写盘、daemon.json、ambient_env.json 与 mobile_auth.json
     └── proc/                  # 跨平台子进程与脱离父 Job Object 的后台守护自启原语
 ```
 
@@ -53,6 +53,7 @@ app/cmd/agora ──► app/edge/{cli,httpapi,mcp} ──► app/domain/{room,ha
 1. **三阶段 `Summon` 失败零残留**：`harness.Service.Summon` 必须在阶段 A（`PrepareSpawn`）完成驱动别名解析、环境变量与端点探活、二进制查找、HTTP 服务按需自启及 `Preflight` 请求，失败直接返回且数据库零写入；阶段 B 预注册成员必须保持 `lease_expires_at` 为空（不授予假在线租约，直到被召入会话真正调用 `room_join`）；阶段 C 同步窗口内启动失败必须调用 `RollbackSummon` 回滚孤儿消息、调用方游标与预注册成员。
 2. **`Wait` 防竞态与关房联动**：`room.Service.Wait` 必须保持 `checkQueued -> addWaiter -> checkQueued` 双检顺序，且 `Close` 归档房间时必须广播唤醒全部挂起 Waiter 返回 `status: "room_closed"`（`defer` 中不得对已关闭房间执行 `TouchMember` 复活成员）。
 3. **子进程环境透传与沙盒容错**：`harness` 执行 `ModeExec` 时必须将合并后的 `ambientEnv` 注入 `cmd.Env`；`proc.StartDetached` 与 `cli` `drivers` 在受限沙盒无权写日志或连不上守护进程时必须优雅降级，不得崩溃退出。
+4. **移动端双端口隔离与原子鉴权落盘**：独立移动端端口（`--mobile-listen`）严禁注册控制面高危路由（`/mcp`、`/shutdown`、`/env/sync`、`/sessions/disconnect`、`/mobile/*`）；SSE 吊销监听必须通过单锁原子 `WatchSession` 在写出响应头前校验并保持订阅通道防丢唤醒；`mobile_auth.json`（`0600`）仅保存令牌 SHA-256 哈希并以独立 `persistMu` 原子落盘，落盘失败必须回滚内存状态；回环 `httpapi.Client` 禁用 3xx 自动重定向且在入口校验 `mobileSessionID` 防路径穿越或写方法降级。
 
 ---
 
@@ -81,6 +82,7 @@ Go 的结构体零值静默补全、缺少原生闭合和类型、`type X string
    - **各领域包严禁外泄的独占设计秘密清单**：
      - `domain/room`：成员租约与在线态（`waiting`/`busy`/`active`/`offline`）推导、“闲置可归档房间”的判定口径、房间软关闭与 Waiter 唤醒联动、黑板乐观锁版本校验、消息回执持久化与成员退出因果时间线。
      - `domain/harness`：声明式 `drivers.json` 与内置驱动合并/别名解析、白名单宿主环境变量前缀与脱敏落盘、三阶段 `Summon` 预检/自启/回滚编排、单飞合并 L3 `Waker` 冷却与去重策略。
+     - `edge/httpapi`（移动端鉴权子域）：`redactedSecret` / `mobileSessionID` / `pairCode` / `totpCode` 真铅封类型、RFC 6238 TOTP 防重放步进与单来源防爆破限流、双端口路由物理隔离与 `WatchSession` 吊销广播。
      - `platform/{paths,proc}`：数据目录解析优先级、同目录随机临时文件原子替换（含 Windows 重试）与脱离父 Job Object 的无窗口子进程启动细节。
 
 ---

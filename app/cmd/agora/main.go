@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/phantom5099/AgentAgora/app/domain/harness"
@@ -60,13 +61,128 @@ func (a *daemonAdapter) Status(ctx context.Context) (cli.DaemonStatus, error) {
 		return cli.DaemonStatus{}, err
 	}
 	return cli.DaemonStatus{
-		Version:     st.Version,
-		PID:         st.PID,
-		StartedAt:   st.StartedAt,
-		DataDir:     st.DataDir,
-		RoomCount:   st.RoomCount,
-		OnlineCount: st.OnlineCount,
-		Rooms:       st.Rooms,
+		Version:      st.Version,
+		PID:          st.PID,
+		StartedAt:    st.StartedAt,
+		DataDir:      st.DataDir,
+		MobileListen: st.MobileListen,
+		RoomCount:    st.RoomCount,
+		OnlineCount:  st.OnlineCount,
+		Rooms:        st.Rooms,
+	}, nil
+}
+
+// MobileStatus 将 HTTP 移动端状态响应映射为 CLI 消费视图。
+func (a *daemonAdapter) MobileStatus(ctx context.Context) (cli.MobileStatus, error) {
+	st, err := a.Client.MobileStatus(ctx)
+	if err != nil {
+		return cli.MobileStatus{}, err
+	}
+	return cli.MobileStatus{
+		Enabled:         st.Enabled,
+		ListenAddr:      st.ListenAddr,
+		ActiveSessions:  st.ActiveSessions,
+		TOTPEnabled:     st.TOTPEnabled,
+		TOTPAllowSummon: st.TOTPAllowSummon,
+		TOTPAccount:     st.TOTPAccount,
+		SuggestedURLs:   st.SuggestedURLs,
+	}, nil
+}
+
+// MobileCreatePair 请求本机控制面签发一次性配对码并映射返回给 CLI。
+func (a *daemonAdapter) MobileCreatePair(ctx context.Context, label string, allowSummon bool, baseURL string) (cli.MobilePairResult, error) {
+	resp, err := a.Client.MobileCreatePair(ctx, httpapi.MobileCreatePairRequest{
+		Label:       label,
+		AllowSummon: &allowSummon,
+		BaseURL:     baseURL,
+	})
+	if err != nil {
+		return cli.MobilePairResult{}, err
+	}
+	return cli.MobilePairResult{
+		Code:        resp.Code,
+		Label:       resp.Label,
+		AllowSummon: resp.AllowSummon,
+		ExpiresAt:   resp.ExpiresAt,
+		PairURL:     resp.PairURL,
+	}, nil
+}
+
+// MobileListSessions 拉取已配对移动设备列表并映射为 CLI 结构体切片。
+func (a *daemonAdapter) MobileListSessions(ctx context.Context) ([]cli.MobileSession, error) {
+	resp, err := a.Client.MobileListSessions(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]cli.MobileSession, 0, len(resp.Sessions))
+	for _, s := range resp.Sessions {
+		out = append(out, cli.MobileSession{
+			ID:          s.ID,
+			Label:       s.Label,
+			AllowSummon: s.AllowSummon,
+			AuthMethod:  s.AuthMethod,
+			CreatedAt:   s.CreatedAt,
+			LastSeenAt:  s.LastSeenAt,
+			ExpiresAt:   s.ExpiresAt,
+		})
+	}
+	return out, nil
+}
+
+// MobileTOTPStatus 查询 2FA 验证器启用状态并映射为 CLI 视图。
+func (a *daemonAdapter) MobileTOTPStatus(ctx context.Context) (cli.MobileTOTPStatus, error) {
+	st, err := a.Client.MobileTOTPStatus(ctx)
+	if err != nil {
+		return cli.MobileTOTPStatus{}, err
+	}
+	return cli.MobileTOTPStatus{
+		Enabled:     st.Enabled,
+		AllowSummon: st.AllowSummon,
+		Account:     st.Account,
+	}, nil
+}
+
+// MobileTOTPSetup 初始化待验证的 2FA 密钥与 otpauth URI 并映射为 CLI 视图。
+func (a *daemonAdapter) MobileTOTPSetup(ctx context.Context, account string) (cli.MobileTOTPSetupResult, error) {
+	resp, err := a.Client.MobileTOTPSetup(ctx, httpapi.MobileTOTPSetupRequest{Account: account})
+	if err != nil {
+		return cli.MobileTOTPSetupResult{}, err
+	}
+	return cli.MobileTOTPSetupResult{
+		Secret:     resp.Secret,
+		OTPAuthURI: resp.OTPAuthURI,
+		Issuer:     resp.Issuer,
+		Account:    resp.Account,
+		ExpiresAt:  resp.ExpiresAt,
+	}, nil
+}
+
+// MobileTOTPConfirm 提交 6 位动态码激活 2FA 验证器并返回最新状态。
+func (a *daemonAdapter) MobileTOTPConfirm(ctx context.Context, code string, allowSummon bool) (cli.MobileTOTPStatus, error) {
+	resp, err := a.Client.MobileTOTPConfirm(ctx, httpapi.MobileTOTPConfirmRequest{
+		Code:        code,
+		AllowSummon: &allowSummon,
+	})
+	if err != nil {
+		return cli.MobileTOTPStatus{}, err
+	}
+	return cli.MobileTOTPStatus{
+		Enabled:     resp.Enabled,
+		AllowSummon: resp.AllowSummon,
+		Account:     resp.Account,
+	}, nil
+}
+
+// MobileTOTPDisable 停用并清除持久化的 2FA 验证器密钥。
+func (a *daemonAdapter) MobileTOTPDisable(ctx context.Context) (cli.MobileTOTPStatus, error) {
+	resp, err := a.Client.MobileTOTPDisable(ctx)
+	if err != nil {
+		return cli.MobileTOTPStatus{}, err
+	}
+	return cli.MobileTOTPStatus{
+		Enabled:     resp.Enabled,
+		AllowSummon: resp.AllowSummon,
+		Account:     resp.Account,
 	}, nil
 }
 
@@ -156,6 +272,7 @@ func runServe(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	hostFlag := fs.String("host", paths.DefaultHost, "Bind address (loopback recommended)")
 	portFlag := fs.Int("port", paths.DefaultPort, "Port to listen on")
+	mobileListenFlag := fs.String("mobile-listen", strings.TrimSpace(os.Getenv("AGENTAGORA_MOBILE_LISTEN")), "Optional dedicated mobile auth listener (e.g. 127.0.0.1:4319 or 0.0.0.0:4319)")
 	dataDirFlag := fs.String("data-dir", "", "Override local data directory")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -187,11 +304,12 @@ func runServe(ctx context.Context, args []string) error {
 
 	mcpInst := mcp.New(roomSvc, harnessSvc)
 	srv := httpapi.NewServer(roomSvc, harnessSvc, httpapi.Options{
-		DataDir:    dataDir,
-		Host:       *hostFlag,
-		Port:       *portFlag,
-		MCPHandler: mcpInst.HTTPHandler(),
-		UIFS:       web.DistFS(),
+		DataDir:      dataDir,
+		Host:         *hostFlag,
+		Port:         *portFlag,
+		MobileListen: *mobileListenFlag,
+		MCPHandler:   mcpInst.HTTPHandler(),
+		UIFS:         web.DistFS(),
 	})
 	return srv.ListenAndServe(ctx)
 }

@@ -1,12 +1,23 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { ApiError, fetchRoomDetail, fetchRooms, isAbortError, postRoomMessage } from './client';
 import {
+  ApiError,
+  fetchAuthMe,
+  fetchRoomDetail,
+  fetchRooms,
+  isAbortError,
+  postRoomMessage,
+  revokeMobileSession,
+} from './client';
+import {
+  parseAuthMeResponse,
   parseListDriversResponse,
   parseListRoomsResponse,
   parseMessageFrame,
+  parseMobileStatusResponse,
   parsePostMessageResponse,
   parseRecentMessagesResponse,
   parseRoomDetailResponse,
+  parseSummonResponse,
   parseSyncEventFrame,
 } from './parse';
 
@@ -192,5 +203,61 @@ describe('HTTP client error envelope and AbortSignal handling', () => {
       expect(isAbortError(err)).toBe(true);
       expect(err).not.toBeInstanceOf(ApiError);
     }
+  });
+
+  it('parses mobile auth, status, and summon envelopes strictly and surfaces 401 ApiError', async () => {
+    const auth = parseAuthMeResponse({
+      mobile_mode: true,
+      authenticated: true,
+      allow_summon: true,
+      totp_enabled: true,
+      mobile_enabled: true,
+      session_id: 'abc123',
+      label: 'iPhone',
+      auth_method: 'future_method',
+    });
+    expect(auth.auth_method).toBe('unknown');
+
+    const status = parseMobileStatusResponse({
+      enabled: true,
+      listen_addr: '0.0.0.0:4319',
+      active_sessions: 2,
+      totp_enabled: true,
+      totp_allow_summon: true,
+      suggested_urls: ['http://192.168.1.10:4319'],
+    });
+    expect(status.suggested_urls).toEqual(['http://192.168.1.10:4319']);
+
+    const summon = parseSummonResponse({
+      status: 'future_status',
+      room: 'demo',
+      handle: 'codex',
+      driver: 'codex',
+      message_seq: 9,
+    });
+    expect(summon.status).toBe('unknown');
+
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response(JSON.stringify({ error: 'mobile authentication required' }), {
+        status: 401,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+    await expect(fetchAuthMe()).rejects.toMatchObject({
+      name: 'ApiError',
+      status: 401,
+      message: 'mobile authentication required',
+    });
+
+    const spy = vi.spyOn(globalThis, 'fetch');
+    await expect(revokeMobileSession('.')).rejects.toMatchObject({
+      name: 'ApiError',
+      status: 400,
+    });
+    await expect(revokeMobileSession('..')).rejects.toMatchObject({
+      name: 'ApiError',
+      status: 400,
+    });
+    expect(spy).not.toHaveBeenCalled();
   });
 });

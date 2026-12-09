@@ -4,6 +4,8 @@ export type LeaveReason = 'left' | 'disconnected' | 'expired' | 'room_closed';
 export type MemberEventKind = LeaveReason | 'unknown';
 export type SyncReason = 'member' | 'waiter' | 'waker' | 'state' | 'room' | 'unknown';
 export type DriverMode = 'exec' | 'http' | 'manual';
+export type MobileAuthMethod = 'pair_code' | 'totp' | 'unknown';
+export type SummonStatus = 'spawned' | 'spawning' | 'manual_invite_required' | 'unknown';
 
 export type DeliveryReceiptStatus =
   | 'woken'
@@ -184,4 +186,91 @@ export interface PostMessageResponse {
 export interface SyncEvent {
   readonly room: string;
   readonly reason: SyncReason;
+}
+
+export interface AuthMeResponse {
+  readonly mobile_mode: boolean;
+  readonly authenticated: boolean;
+  readonly allow_summon: boolean;
+  readonly totp_enabled: boolean;
+  readonly mobile_enabled: boolean;
+  readonly session_id?: string;
+  readonly label?: string;
+  readonly auth_method?: MobileAuthMethod;
+}
+
+export interface MobileSession {
+  readonly id: string;
+  readonly label: string;
+  readonly allow_summon: boolean;
+  readonly auth_method: MobileAuthMethod;
+  readonly created_at: string;
+  readonly last_seen_at: string;
+  readonly expires_at: string;
+}
+
+export interface MobileStatusResponse {
+  readonly enabled: boolean;
+  readonly listen_addr?: string;
+  readonly active_sessions: number;
+  readonly totp_enabled: boolean;
+  readonly totp_allow_summon: boolean;
+  readonly totp_account?: string;
+  readonly suggested_urls: readonly string[];
+}
+
+export interface MobilePairRequest {
+  readonly label?: string;
+  readonly allow_summon?: boolean;
+  readonly base_url?: string;
+}
+
+export interface MobilePairResponse {
+  readonly code: string;
+  readonly label: string;
+  readonly allow_summon: boolean;
+  readonly expires_at: string;
+  readonly pair_url?: string;
+}
+
+export interface MobileSessionsResponse {
+  readonly sessions: readonly MobileSession[];
+}
+
+export interface MobileTOTPSetupResponse {
+  readonly secret: string;
+  readonly otpauth_uri: string;
+  readonly issuer: string;
+  readonly account: string;
+  readonly expires_at: string;
+}
+
+export interface MobileTOTPStatusResponse {
+  readonly enabled: boolean;
+  readonly allow_summon: boolean;
+  readonly account?: string;
+}
+
+export interface SummonRequest {
+  readonly room: string;
+  readonly handle: string;
+  readonly caller_handle?: string;
+  readonly driver: string;
+  readonly prompt: string;
+  readonly cwd?: string;
+  readonly model?: string;
+  readonly base_url?: string;
+  readonly wake_policy?: WakePolicy;
+}
+
+export interface SummonResponse {
+  readonly daemon_version?: string;
+  readonly status: SummonStatus;
+  readonly room: string;
+  readonly handle: string;
+  readonly driver: string;
+  readonly external_session_id?: string;
+  readonly message_seq: number;
+  readonly invite_prompt?: string;
+  readonly note?: string;
 }

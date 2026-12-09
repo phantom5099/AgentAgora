@@ -19,7 +19,7 @@ import {
 } from '../logic/format';
 import { renderMarkdown } from '../logic/markdown';
 import { messageMatchesEdge } from '../logic/topology';
-import { PaperclipIcon, WarnIcon } from './Icons';
+import { MenuIcon, PaperclipIcon, WarnIcon } from './Icons';
 import { RefStrip, useTransientCopiedKey, WakeReceiptsBar } from './MessageParts';
 
 interface MessageStreamProps {
@@ -33,6 +33,7 @@ interface MessageStreamProps {
   readonly loadMoreError: string;
   readonly detailOpen: boolean;
   readonly edgeFilter: { readonly from: string; readonly to: string } | null;
+  readonly onOpenMobileNav: () => void;
   readonly onToggleDetail: () => void;
   readonly onClearEdgeFilter: () => void;
   readonly onLoadMore: () => Promise<boolean>;
@@ -68,6 +69,7 @@ export function MessageStream({
   loadMoreError,
   detailOpen,
   edgeFilter,
+  onOpenMobileNav,
   onToggleDetail,
   onClearEdgeFilter,
   onLoadMore,
@@ -246,6 +248,14 @@ export function MessageStream({
     <main class="main">
       <header class="header">
         <div class="header-left">
+          <button
+            type="button"
+            class="icon-btn mobile-menu-btn"
+            aria-label="打开房间列表"
+            onClick={onOpenMobileNav}
+          >
+            <MenuIcon />
+          </button>
           <h1 class="header-room">
             <span class="room-hash">#</span>
             <span>{room.name}</span>
