@@ -1,11 +1,25 @@
 import { isValidElement, type ComponentChildren } from 'preact';
 import { describe, expect, it } from 'vitest';
-import type { Member, MemberEvent, Message, RoomDetailResponse, RoomSummary } from '../api/types';
+import type {
+  Member,
+  MemberEvent,
+  Message,
+  RoomDetailResponse,
+  RoomSummary,
+  StateMeta,
+} from '../api/types';
+import {
+  reconcileBlackboardCache,
+  stateRevisionKey,
+  type LoadedEntryState,
+} from './blackboard';
 import {
   buildRoomTimeline,
   filterRooms,
+  formatByteSize,
   formatHarnessLabel,
   formatReadWatermark,
+  formatStateMetrics,
   isLoopGuardPaused,
   isPendingSummon,
   isSafeHttpUrl,
@@ -874,5 +888,109 @@ describe('ISO/IEC 18004 QR encoder round-trip decoder verification', () => {
       pairCode: '',
       cleanedSearch: '?room=dev',
     });
+  });
+
+  it('formats blackboard byte sizes and line/size metrics accurately', () => {
+    expect(formatByteSize(0)).toBe('0 B');
+    expect(formatByteSize(512)).toBe('512 B');
+    expect(formatByteSize(1536)).toBe('1.5 KB');
+    expect(formatByteSize(15 * 1024)).toBe('15 KB');
+    expect(formatByteSize(2.5 * 1024 * 1024)).toBe('2.5 MB');
+    expect(formatStateMetrics({ size_bytes: 0, lines: 0 })).toBe('空内容');
+    expect(formatStateMetrics({ size_bytes: 2048, lines: 42 })).toBe('42 行 · 2.0 KB');
+  });
+
+  it('clears aborted loading states on collapse and invalidates cached entries on delete+recreate with same version', () => {
+    const metaV1Old: StateMeta = {
+      room: 'demo',
+      key: 'plan',
+      summary: 'v1 old',
+      size_bytes: 10,
+      lines: 1,
+      version: 1,
+      updated_at: '2026-12-11T10:00:00.000Z',
+    };
+    const revOld = stateRevisionKey(metaV1Old);
+
+    // 1. Expand while empty -> schedules fetch.
+    const step1 = reconcileBlackboardCache(
+      [metaV1Old],
+      new Set(['plan']),
+      new Map(),
+      new Set(),
+    );
+    expect(step1.entriesToFetch.map((m) => m.key)).toEqual(['plan']);
+
+    // 2. Collapse while in-flight -> aborts fetch AND clears loading state so re-expand never stalls.
+    const loadingMap = new Map<string, LoadedEntryState>([
+      ['plan', { kind: 'loading', revision: revOld }],
+    ]);
+    const step2 = reconcileBlackboardCache(
+      [metaV1Old],
+      new Set(),
+      loadingMap,
+      new Set(['plan']),
+    );
+    expect(step2.keysToAbort).toEqual(['plan']);
+    expect(step2.loadedChanged).toBe(true);
+    expect(step2.nextLoaded.has('plan')).toBe(false);
+
+    // 3. Re-expand at the exact same version -> must fetch cleanly instead of stalling.
+    const step3 = reconcileBlackboardCache(
+      [metaV1Old],
+      new Set(['plan']),
+      step2.nextLoaded,
+      new Set(),
+    );
+    expect(step3.entriesToFetch.map((m) => m.key)).toEqual(['plan']);
+
+    // 4. Delete + recreate within SSE debounce window keeps version=1 but changes updated_at -> must refetch.
+    const readyMap = new Map<string, LoadedEntryState>([
+      [
+        'plan',
+        {
+          kind: 'ready',
+          revision: revOld,
+          entry: { ...metaV1Old, value: 'old body' },
+        },
+      ],
+    ]);
+    const metaV1Recreated: StateMeta = {
+      ...metaV1Old,
+      summary: 'v1 recreated',
+      updated_at: '2026-12-11T10:00:00.050Z',
+    };
+    const step4 = reconcileBlackboardCache(
+      [metaV1Recreated],
+      new Set(['plan']),
+      readyMap,
+      new Set(),
+    );
+    expect(step4.entriesToFetch.map((m) => m.key)).toEqual(['plan']);
+
+    // 5. Same revision failed state must NOT auto-retry in a loop, while a newer revision DOES trigger fetch.
+    const failedMap = new Map<string, LoadedEntryState>([
+      ['plan', { kind: 'failed', revision: revOld, error: 'network' }],
+    ]);
+    const step5Same = reconcileBlackboardCache(
+      [metaV1Old],
+      new Set(['plan']),
+      failedMap,
+      new Set(),
+    );
+    expect(step5Same.entriesToFetch).toEqual([]);
+    const step5Newer = reconcileBlackboardCache(
+      [metaV1Recreated],
+      new Set(['plan']),
+      failedMap,
+      new Set(),
+    );
+    expect(step5Newer.entriesToFetch.map((m) => m.key)).toEqual(['plan']);
+
+    // 6. Deleted key is aborted and purged from cache.
+    const step6 = reconcileBlackboardCache([], new Set(['plan']), readyMap, new Set(['plan']));
+    expect(step6.keysToAbort).toEqual(['plan']);
+    expect(step6.loadedChanged).toBe(true);
+    expect(step6.nextLoaded.size).toBe(0);
   });
 });

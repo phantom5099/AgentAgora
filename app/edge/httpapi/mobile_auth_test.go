@@ -3,6 +3,10 @@ package httpapi
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/sha1"
+	"encoding/base32"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,63 +18,31 @@ import (
 	"time"
 
 	"github.com/phantom5099/AgentAgora/app/domain/harness"
+	"github.com/phantom5099/AgentAgora/app/domain/mobile"
 	"github.com/phantom5099/AgentAgora/app/domain/room"
 	"github.com/phantom5099/AgentAgora/app/domain/room/sqlite"
 	"github.com/phantom5099/AgentAgora/app/platform/paths"
 )
 
-type testHarnessBridge struct {
-	rooms *room.Service
-}
-
-func (b *testHarnessBridge) CheckSummonTarget(ctx context.Context, roomName, handle string) (string, string, error) {
-	return b.rooms.CheckSummonTarget(ctx, roomName, handle)
-}
-
-func (b *testHarnessBridge) StageSummon(ctx context.Context, in harness.StageInput) (harness.RollbackFunc, int64, error) {
-	st, msg, err := b.rooms.StageSummon(ctx, room.StageSummonParams{
-		Room:              in.Room,
-		Handle:            in.Handle,
-		CallerHandle:      in.CallerHandle,
-		Driver:            in.Driver,
-		ExternalSessionID: in.ExternalSessionID,
-		WakePolicy:        in.WakePolicy,
-		DriverMeta:        in.DriverMeta,
-		CWD:               in.CWD,
-		HandoffBody:       in.HandoffBody,
-		ReceiptStatus:     in.ReceiptStatus,
-	})
+// clientAuthenticatorCode simulates a phone 2FA authenticator app generating a 6-digit RFC 6238 code for HTTP integration tests.
+func clientAuthenticatorCode(t *testing.T, secretB32 string, at time.Time) string {
+	t.Helper()
+	norm := strings.ToUpper(strings.TrimRight(strings.ReplaceAll(strings.TrimSpace(secretB32), " ", ""), "="))
+	key, err := base32.StdEncoding.WithPadding(base32.NoPadding).DecodeString(norm)
 	if err != nil {
-		return nil, 0, err
+		t.Fatalf("decode client base32 secret: %v", err)
 	}
-	return func(rbCtx context.Context) error {
-		return b.rooms.RollbackSummon(rbCtx, st)
-	}, msg.Seq, nil
+	var msg [8]byte
+	binary.BigEndian.PutUint64(msg[:], uint64(at.Unix()/30))
+	mac := hmac.New(sha1.New, key)
+	_, _ = mac.Write(msg[:])
+	sum := mac.Sum(nil)
+	off := sum[len(sum)-1] & 0x0f
+	code := (binary.BigEndian.Uint32(sum[off:off+4]) & 0x7fffffff) % 1_000_000
+	return fmt.Sprintf("%06d", code)
 }
 
-func (b *testHarnessBridge) BindMemberDriver(ctx context.Context, roomName, handle, drv, extSessionID, wakePolicy string, meta map[string]string) error {
-	return b.rooms.BindMemberDriver(ctx, roomName, handle, drv, extSessionID, wakePolicy, meta)
-}
-
-func (b *testHarnessBridge) InspectWakeTarget(ctx context.Context, roomName, handle string) (harness.TargetCheckSnapshot, error) {
-	snap, err := b.rooms.InspectWakeMember(ctx, roomName, handle)
-	if err != nil {
-		return harness.TargetCheckSnapshot{}, err
-	}
-	return harness.TargetCheckSnapshot{
-		Waiting:           snap.Waiting,
-		LoopGuardPaused:   snap.Room.IsLoopGuardPaused(),
-		Closed:            snap.Room.Closed,
-		Driver:            snap.Member.Driver,
-		ExternalSessionID: snap.Member.ExternalSessionID,
-		WakePolicy:        snap.Member.WakePolicy,
-		CWD:               snap.Member.CWD,
-		DriverMeta:        snap.Member.DriverMeta,
-		ReadSeq:           snap.Member.ReadSeq,
-	}, nil
-}
-
-func newMobileTestServer(t *testing.T, mobileListen string) (*Server, *room.Service, string) {
+func newMobileTestServer(t *testing.T, rawListen string, clock func() time.Time) (*Server, *room.Service, *mobile.Service, string) {
 	t.Helper()
 	dir := t.TempDir()
 	st, err := sqlite.Open(t.Context(), ":memory:")
@@ -78,200 +50,40 @@ func newMobileTestServer(t *testing.T, mobileListen string) (*Server, *room.Serv
 		t.Fatalf("open sqlite: %v", err)
 	}
 	t.Cleanup(func() { _ = st.Close() })
-	rooms := room.NewService(st)
-	harnesses := harness.NewService(t.Context(), dir, &testHarnessBridge{rooms: rooms})
+	harnesses := harness.NewService(t.Context(), dir)
 	t.Cleanup(harnesses.Close)
-	srv := NewServer(rooms, harnesses, Options{
+	rooms := room.NewService(t.Context(), st, harnesses)
+	t.Cleanup(rooms.Shutdown)
+
+	mobiles, err := mobile.NewServiceWithClock(dir, clock)
+	if err != nil {
+		t.Fatalf("mobile.NewServiceWithClock: %v", err)
+	}
+	var listenAddr mobile.ListenAddr
+	if rawListen != "" {
+		listenAddr, err = mobile.ParseListenAddr(rawListen)
+		if err != nil {
+			t.Fatalf("ParseListenAddr(%q): %v", rawListen, err)
+		}
+	}
+	srv := NewServer(rooms, harnesses, mobiles, Options{
 		DataDir:      dir,
 		Host:         "127.0.0.1",
 		Port:         0,
-		MobileListen: mobileListen,
+		MobileListen: listenAddr,
 	})
-	return srv, rooms, dir
-}
-
-func TestTOTPRFC6238VectorsAndReplayProtection(t *testing.T) {
-	// Official IETF RFC 6238 Appendix B SHA-1 test secret ("12345678901234567890").
-	rfcSecret := []byte("12345678901234567890")
-	vectors := []struct {
-		unix int64
-		want string
-	}{
-		{59, "287082"},
-		{1111111109, "081804"},
-		{1111111111, "050471"},
-		{1234567890, "005924"},
-		{2000000000, "279037"},
-	}
-	for _, tc := range vectors {
-		got := totpCodeAt(rfcSecret, tc.unix/30)
-		if got != tc.want {
-			t.Fatalf("totpCodeAt(T=%d) = %s, want %s", tc.unix, got, tc.want)
-		}
-	}
-
-	dir := t.TempDir()
-	store, err := newMobileAuthStore(dir)
-	if err != nil {
-		t.Fatalf("newMobileAuthStore: %v", err)
-	}
-	clock := time.Now().UTC().Truncate(time.Minute)
-	store.now = func() time.Time { return clock }
-
-	setup, err := store.StartTOTPSetup(MobileTOTPSetupRequest{Account: "my-pc"})
-	if err != nil {
-		t.Fatalf("StartTOTPSetup: %v", err)
-	}
-	if !strings.HasPrefix(setup.OTPAuthURI, "otpauth://totp/AgentAgora") || !strings.Contains(setup.OTPAuthURI, "secret="+setup.Secret) {
-		t.Fatalf("unexpected otpauth URI: %s", setup.OTPAuthURI)
-	}
-
-	// Wrong code must fail confirmation and leave 2FA disabled.
-	if _, err := store.ConfirmTOTPSetup(MobileTOTPConfirmRequest{Code: "000000"}); !errors.Is(err, errMobileUnauthorized) {
-		t.Fatalf("expected errMobileUnauthorized for wrong confirm code, got %v", err)
-	}
-	if store.TOTPStatus().Enabled {
-		t.Fatalf("TOTP must remain disabled after failed confirm")
-	}
-
-	rawSec, err := decodeTOTPSecret(setup.Secret)
-	if err != nil {
-		t.Fatalf("decodeTOTPSecret: %v", err)
-	}
-	confirmCode := totpCodeAt(rawSec, clock.Unix()/30)
-	allow := true
-	status, err := store.ConfirmTOTPSetup(MobileTOTPConfirmRequest{Code: confirmCode, AllowSummon: &allow})
-	if err != nil {
-		t.Fatalf("ConfirmTOTPSetup: %v", err)
-	}
-	if !status.Enabled || !status.AllowSummon || status.Account != "my-pc" {
-		t.Fatalf("unexpected confirm status: %+v", status)
-	}
-
-	// Replaying the confirmation code immediately must be rejected.
-	if _, _, err := store.VerifyTOTPAndLogin("127.0.0.1", MobileVerifyTOTPRequest{Code: confirmCode}); !errors.Is(err, errMobileUnauthorized) {
-		t.Fatalf("expected replay rejection for confirm code, got %v", err)
-	}
-
-	// ±1 step tolerance: next window's code (+1 step) succeeds while still rejecting immediate replay.
-	futureStepCode := totpCodeAt(rawSec, clock.Unix()/30+1)
-	if _, _, err := store.VerifyTOTPAndLogin("127.0.0.1", MobileVerifyTOTPRequest{Code: futureStepCode, Label: "SkewPhone"}); err != nil {
-		t.Fatalf("expected +1 step tolerance login to succeed, got %v", err)
-	}
-	if _, _, err := store.VerifyTOTPAndLogin("127.0.0.1", MobileVerifyTOTPRequest{Code: futureStepCode}); !errors.Is(err, errMobileUnauthorized) {
-		t.Fatalf("expected replay rejection for +1 step code, got %v", err)
-	}
-
-	// Advance two 30s windows -> normal login succeeds, then immediate replay in same window fails.
-	clock = clock.Add(60 * time.Second)
-	loginCode := totpCodeAt(rawSec, clock.Unix()/30)
-	sess, tok, err := store.VerifyTOTPAndLogin("127.0.0.1", MobileVerifyTOTPRequest{Code: loginCode, Label: "Pixel"})
-	if err != nil {
-		t.Fatalf("VerifyTOTPAndLogin: %v", err)
-	}
-	if sess.Label != "Pixel" || sess.AuthMethod != string(mobileAuthMethodTOTP) || !sess.AllowSummon {
-		t.Fatalf("unexpected session: %+v", sess)
-	}
-	if _, _, err := store.VerifyTOTPAndLogin("127.0.0.1", MobileVerifyTOTPRequest{Code: loginCode}); !errors.Is(err, errMobileUnauthorized) {
-		t.Fatalf("expected replay rejection for same login code, got %v", err)
-	}
-
-	// Reload from disk simulates daemon restart: both session and TOTP state must persist.
-	reloaded, err := newMobileAuthStore(dir)
-	if err != nil {
-		t.Fatalf("reload store: %v", err)
-	}
-	reloaded.now = func() time.Time { return clock }
-	if !reloaded.TOTPStatus().Enabled {
-		t.Fatalf("expected TOTP to persist across restart")
-	}
-	if gotSess, err := reloaded.AuthenticateToken(tok.raw()); err != nil || gotSess.ID != sess.ID {
-		t.Fatalf("expected session to persist across restart, got sess=%+v err=%v", gotSess, err)
-	}
-	if _, _, err := reloaded.VerifyTOTPAndLogin("127.0.0.1", MobileVerifyTOTPRequest{Code: loginCode}); !errors.Is(err, errMobileUnauthorized) {
-		t.Fatalf("expected replay watermark to persist across restart, got %v", err)
-	}
-
-	// Disable wipes persisted secret and blocks TOTP login with errMobileForbidden.
-	if _, err := reloaded.DisableTOTP(); err != nil {
-		t.Fatalf("DisableTOTP: %v", err)
-	}
-	clock = clock.Add(30 * time.Second)
-	nextCode := totpCodeAt(rawSec, clock.Unix()/30)
-	if _, _, err := reloaded.VerifyTOTPAndLogin("127.0.0.1", MobileVerifyTOTPRequest{Code: nextCode}); !errors.Is(err, errMobileForbidden) {
-		t.Fatalf("expected errMobileForbidden after disable, got %v", err)
-	}
-}
-
-func TestTOTPPersistFailureRollsBackMemory(t *testing.T) {
-	dir := t.TempDir()
-	store, err := newMobileAuthStore(dir)
-	if err != nil {
-		t.Fatalf("newMobileAuthStore: %v", err)
-	}
-	clock := time.Now().UTC().Truncate(time.Minute)
-	store.now = func() time.Time { return clock }
-
-	setup, err := store.StartTOTPSetup(MobileTOTPSetupRequest{Account: "rollback-pc"})
-	if err != nil {
-		t.Fatalf("StartTOTPSetup: %v", err)
-	}
-	rawSec, err := decodeTOTPSecret(setup.Secret)
-	if err != nil {
-		t.Fatalf("decodeTOTPSecret: %v", err)
-	}
-	code := totpCodeAt(rawSec, clock.Unix()/30)
-
-	// Point filePath to an existing directory so atomic replace deterministically fails.
-	goodPath := store.filePath
-	store.filePath = t.TempDir()
-	if _, err := store.ConfirmTOTPSetup(MobileTOTPConfirmRequest{Code: code}); err == nil {
-		t.Fatalf("expected ConfirmTOTPSetup to fail when persistence path is a directory")
-	}
-	if store.TOTPStatus().Enabled {
-		t.Fatalf("ConfirmTOTPSetup must roll back memory state when disk persistence fails")
-	}
-
-	// Restoring valid path allows retrying the preserved pendingTOTP cleanly.
-	store.filePath = goodPath
-	if _, err := store.ConfirmTOTPSetup(MobileTOTPConfirmRequest{Code: code}); err != nil {
-		t.Fatalf("expected retry after persistence recovery to succeed, got %v", err)
-	}
-	if !store.TOTPStatus().Enabled {
-		t.Fatalf("expected TOTP enabled after retry")
-	}
-
-	// DisableTOTP disk failure must roll back memory so TOTP remains active.
-	store.filePath = t.TempDir()
-	if _, err := store.DisableTOTP(); err == nil {
-		t.Fatalf("expected DisableTOTP to fail when persistence path is a directory")
-	}
-	if !store.TOTPStatus().Enabled {
-		t.Fatalf("DisableTOTP must roll back memory state when disk persistence fails")
-	}
-}
-
-func TestRedactedSecretNeverLeaksPlaintext(t *testing.T) {
-	sec := newRedactedSecret("SUPER-SECRET-TOKEN-999")
-	if got := fmt.Sprint(sec); got != "[REDACTED]" {
-		t.Fatalf("String() = %q, want [REDACTED]", got)
-	}
-	if got := fmt.Sprintf("%#v", sec); got != "[REDACTED]" {
-		t.Fatalf("GoString() = %q, want [REDACTED]", got)
-	}
-	raw, err := json.Marshal(sec)
-	if err != nil || string(raw) != `"[REDACTED]"` {
-		t.Fatalf("MarshalJSON() = %s err=%v, want \"[REDACTED]\"", raw, err)
-	}
+	return srv, rooms, mobiles, dir
 }
 
 func TestMobileDualPortSecurityMatrixAndSSERevocation(t *testing.T) {
-	srv, rooms, _ := newMobileTestServer(t, "127.0.0.1:4319")
 	clock := time.Unix(1_700_000_000, 0).UTC()
-	srv.mobileAuth.now = func() time.Time { return clock }
+	srv, rooms, mobiles, _ := newMobileTestServer(t, "127.0.0.1:4319", func() time.Time { return clock })
 
 	if _, err := rooms.Join(t.Context(), room.JoinRequest{Room: "demo", Handle: "codex"}); err != nil {
 		t.Fatalf("seed room: %v", err)
+	}
+	if _, err := rooms.State(t.Context(), room.StateRequest{Room: "demo", Handle: "codex", Action: "set", Key: "plan", Summary: "移动端可见摘要", Value: "mobile body"}); err != nil {
+		t.Fatalf("seed state: %v", err)
 	}
 
 	localTS := httptest.NewServer(srv.Handler())
@@ -285,6 +97,7 @@ func TestMobileDualPortSecurityMatrixAndSSERevocation(t *testing.T) {
 		path   string
 	}{
 		{http.MethodGet, "/api/v1/rooms"},
+		{http.MethodGet, "/api/v1/rooms/demo/state?key=plan"},
 		{http.MethodGet, "/api/v1/events"},
 		{http.MethodPost, "/api/v1/rooms/post"},
 		{http.MethodPost, "/api/v1/rooms/summon"},
@@ -305,7 +118,7 @@ func TestMobileDualPortSecurityMatrixAndSSERevocation(t *testing.T) {
 
 	// 2. Create a pair code with allow_summon=false on 4318 and redeem on 4319 with X-Forwarded-Proto: https.
 	allowFalse := false
-	pairBody, _ := json.Marshal(MobileCreatePairRequest{
+	pairBody, _ := json.Marshal(mobile.CreatePairRequest{
 		Label:       "ReadOnlyPhone",
 		AllowSummon: &allowFalse,
 		BaseURL:     "https://pc.tail.ts.net",
@@ -314,7 +127,7 @@ func TestMobileDualPortSecurityMatrixAndSSERevocation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var created MobileCreatePairResponse
+	var created mobile.CreatePairResponse
 	if err := json.NewDecoder(pairResp.Body).Decode(&created); err != nil {
 		t.Fatal(err)
 	}
@@ -323,7 +136,7 @@ func TestMobileDualPortSecurityMatrixAndSSERevocation(t *testing.T) {
 		t.Fatalf("unexpected pair create response: status=%d body=%+v", pairResp.StatusCode, created)
 	}
 
-	redeemBody, _ := json.Marshal(MobileRedeemPairRequest{Code: created.Code})
+	redeemBody, _ := json.Marshal(mobile.RedeemPairRequest{Code: created.Code})
 	redeemReq, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, mobileTS.URL+"/api/v1/auth/pair", bytes.NewReader(redeemBody))
 	redeemReq.Header.Set("Content-Type", "application/json")
 	redeemReq.Header.Set("X-Forwarded-Proto", "https")
@@ -331,7 +144,7 @@ func TestMobileDualPortSecurityMatrixAndSSERevocation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var me MobileAuthMeResponse
+	var me mobile.AuthMe
 	if err := json.NewDecoder(redeemResp.Body).Decode(&me); err != nil {
 		t.Fatal(err)
 	}
@@ -383,8 +196,34 @@ func TestMobileDualPortSecurityMatrixAndSSERevocation(t *testing.T) {
 			t.Fatalf("control-plane route %s %s on mobile port = %d, want 404", tc.method, tc.path, resp.StatusCode)
 		}
 	}
+	// Unregistered POST /api/v1/rooms/state shares path pattern with GET /api/v1/rooms/{room}, so ServeMux must reject it with 405.
+	writeStateReq, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, mobileTS.URL+"/api/v1/rooms/state",
+		strings.NewReader(`{"room":"demo","action":"set","key":"plan","value":"hack"}`))
+	writeStateReq.Header.Set("Content-Type", "application/json")
+	writeStateReq.AddCookie(sessionCookie)
+	writeStateResp, err := http.DefaultClient.Do(writeStateReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = writeStateResp.Body.Close()
+	if writeStateResp.StatusCode != http.StatusMethodNotAllowed {
+		t.Fatalf("unregistered POST /api/v1/rooms/state on mobile port = %d, want 405", writeStateResp.StatusCode)
+	}
 
-	// 4. Cross-origin POST on 4319 must be blocked with 403 even WITH valid cookie.
+	// 4. Authenticated read-only state entry fetch succeeds on 4319; cross-origin POST on 4319 must be blocked with 403 even WITH valid cookie.
+	stateReq, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, mobileTS.URL+"/api/v1/rooms/demo/state?key=plan", nil)
+	stateReq.AddCookie(sessionCookie)
+	stateResp, err := http.DefaultClient.Do(stateReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mobEntry room.StateEntry
+	_ = json.NewDecoder(stateResp.Body).Decode(&mobEntry)
+	_ = stateResp.Body.Close()
+	if stateResp.StatusCode != http.StatusOK || mobEntry.Value != "mobile body" || mobEntry.Summary != "移动端可见摘要" {
+		t.Fatalf("authenticated mobile GET state entry = %d %+v, want 200 with body", stateResp.StatusCode, mobEntry)
+	}
+
 	postReq, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, mobileTS.URL+"/api/v1/rooms/post",
 		strings.NewReader(`{"room":"demo","handle":"human","body":"hi","wake":false}`))
 	postReq.Header.Set("Content-Type", "application/json")
@@ -415,16 +254,16 @@ func TestMobileDualPortSecurityMatrixAndSSERevocation(t *testing.T) {
 
 	// 6. allow_summon=true device succeeds on manual summon and can open SSE, which cuts off immediately upon revocation.
 	allowTrue := true
-	pair2, err := srv.mobileAuth.CreatePairCode(MobileCreatePairRequest{Label: "AdminPhone", AllowSummon: &allowTrue})
+	pair2, err := mobiles.CreatePairCode(mobile.CreatePairRequest{Label: "AdminPhone", AllowSummon: &allowTrue})
 	if err != nil {
 		t.Fatal(err)
 	}
-	redeem2Body, _ := json.Marshal(MobileRedeemPairRequest{Code: pair2.Code})
+	redeem2Body, _ := json.Marshal(mobile.RedeemPairRequest{Code: pair2.Code})
 	redeem2Resp, err := http.Post(mobileTS.URL+"/api/v1/auth/pair", "application/json", bytes.NewReader(redeem2Body))
 	if err != nil {
 		t.Fatal(err)
 	}
-	var me2 MobileAuthMeResponse
+	var me2 mobile.AuthMe
 	if err := json.NewDecoder(redeem2Resp.Body).Decode(&me2); err != nil {
 		t.Fatal(err)
 	}
@@ -447,7 +286,7 @@ func TestMobileDualPortSecurityMatrixAndSSERevocation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var summonOut harness.SummonResponse
+	var summonOut room.SummonResponse
 	if err := json.NewDecoder(summonOKResp.Body).Decode(&summonOut); err != nil {
 		t.Fatal(err)
 	}
@@ -480,7 +319,7 @@ func TestMobileDualPortSecurityMatrixAndSSERevocation(t *testing.T) {
 		}
 	}()
 
-	delReq, _ := http.NewRequestWithContext(t.Context(), http.MethodDelete, localTS.URL+"/api/v1/mobile/sessions/"+me2.SessionID, nil)
+	delReq, _ := http.NewRequestWithContext(t.Context(), http.MethodDelete, localTS.URL+"/api/v1/mobile/sessions/"+me2.SessionID.String(), nil)
 	delResp, err := http.DefaultClient.Do(delReq)
 	if err != nil {
 		t.Fatal(err)
@@ -508,12 +347,12 @@ func TestMobileDualPortSecurityMatrixAndSSERevocation(t *testing.T) {
 	}
 
 	// 7. Rate limiter must return 429 after 5 failed attempts even when submitting a valid pair code.
-	validPair, err := srv.mobileAuth.CreatePairCode(MobileCreatePairRequest{Label: "AfterLimit"})
+	validPair, err := mobiles.CreatePairCode(mobile.CreatePairRequest{Label: "AfterLimit"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	badBody := []byte(`{"code":"AAAAA-AAAAA"}`)
-	for range mobileMaxAuthFailures {
+	for range 5 {
 		resp, err := http.Post(mobileTS.URL+"/api/v1/auth/pair", "application/json", bytes.NewReader(badBody))
 		if err != nil {
 			t.Fatal(err)
@@ -523,7 +362,7 @@ func TestMobileDualPortSecurityMatrixAndSSERevocation(t *testing.T) {
 			t.Fatalf("failed attempt status = %d, want 401", resp.StatusCode)
 		}
 	}
-	goodBody, _ := json.Marshal(MobileRedeemPairRequest{Code: validPair.Code})
+	goodBody, _ := json.Marshal(mobile.RedeemPairRequest{Code: validPair.Code})
 	limitedResp, err := http.Post(mobileTS.URL+"/api/v1/auth/pair", "application/json", bytes.NewReader(goodBody))
 	if err != nil {
 		t.Fatal(err)
@@ -533,7 +372,7 @@ func TestMobileDualPortSecurityMatrixAndSSERevocation(t *testing.T) {
 		t.Fatalf("rate limited attempt = %d, want 429", limitedResp.StatusCode)
 	}
 	// After 1-minute cooldown window, valid code succeeds.
-	clock = clock.Add(mobileRateWindow + time.Second)
+	clock = clock.Add(61 * time.Second)
 	okAfterWait, err := http.Post(mobileTS.URL+"/api/v1/auth/pair", "application/json", bytes.NewReader(goodBody))
 	if err != nil {
 		t.Fatal(err)
@@ -544,8 +383,27 @@ func TestMobileDualPortSecurityMatrixAndSSERevocation(t *testing.T) {
 	}
 }
 
-func TestDualPortListenAndServeGracefulShutdown(t *testing.T) {
-	srv, _, dir := newMobileTestServer(t, "127.0.0.1:0")
+func TestDualPortListenAndServeGracefulShutdownAndFailClosed(t *testing.T) {
+	// Starting a mobile listener without mobile.Service must fail closed immediately.
+	stOnly, err := sqlite.Open(t.Context(), ":memory:")
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	t.Cleanup(func() { _ = stOnly.Close() })
+	zeroAddr, err := mobile.ParseListenAddr("127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("ParseListenAddr: %v", err)
+	}
+	badSrv := NewServer(room.NewService(t.Context(), stOnly, nil), nil, nil, Options{
+		Host:         "127.0.0.1",
+		Port:         0,
+		MobileListen: zeroAddr,
+	})
+	if err := badSrv.ListenAndServe(t.Context()); err == nil {
+		t.Fatalf("expected fail-closed error when mobile listener has nil mobile.Service")
+	}
+
+	srv, _, _, dir := newMobileTestServer(t, "127.0.0.1:0", nil)
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
 	go func() {
@@ -555,8 +413,8 @@ func TestDualPortListenAndServeGracefulShutdown(t *testing.T) {
 	var cli *Client
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
-		info, err := paths.ReadDaemonInfo(dir)
-		if err == nil {
+		info, rerr := paths.ReadDaemonInfo(dir)
+		if rerr == nil {
 			c := NewClient(info.BaseURL())
 			if herr := c.Health(t.Context()); herr == nil {
 				cli = c
@@ -586,7 +444,7 @@ func TestDualPortListenAndServeGracefulShutdown(t *testing.T) {
 		cancel()
 		t.Fatalf("GET mobile /auth/me: %v", err)
 	}
-	var me MobileAuthMeResponse
+	var me mobile.AuthMe
 	if err := json.NewDecoder(resp.Body).Decode(&me); err != nil {
 		cancel()
 		t.Fatalf("decode /auth/me: %v", err)
@@ -615,25 +473,36 @@ func TestMobileHTTPAuthTOTPLogoutRevokeAllAndUIFSIsolation(t *testing.T) {
 		t.Fatalf("open sqlite: %v", err)
 	}
 	t.Cleanup(func() { _ = st.Close() })
-	rooms := room.NewService(st)
-	harnesses := harness.NewService(t.Context(), dir, &testHarnessBridge{rooms: rooms})
+	harnesses := harness.NewService(t.Context(), dir)
 	t.Cleanup(harnesses.Close)
+	rooms := room.NewService(t.Context(), st, harnesses)
+	t.Cleanup(rooms.Shutdown)
 	if _, err := rooms.Join(t.Context(), room.JoinRequest{Room: "demo", Handle: "codex"}); err != nil {
 		t.Fatalf("seed room: %v", err)
 	}
+	if _, err := rooms.State(t.Context(), room.StateRequest{Room: "demo", Handle: "codex", Action: "set", Key: "plan", Summary: "移动端可见摘要", Value: "mobile body"}); err != nil {
+		t.Fatalf("seed state: %v", err)
+	}
 
+	clock := time.Now().UTC().Truncate(time.Minute)
+	mobiles, err := mobile.NewServiceWithClock(dir, func() time.Time { return clock })
+	if err != nil {
+		t.Fatalf("mobile.NewServiceWithClock: %v", err)
+	}
+	listenAddr, err := mobile.ParseListenAddr("127.0.0.1:4319")
+	if err != nil {
+		t.Fatalf("ParseListenAddr: %v", err)
+	}
 	uiFS := fstest.MapFS{
 		"index.html": {Data: []byte("<!doctype html><title>AgentAgora</title>")},
 	}
-	srv := NewServer(rooms, harnesses, Options{
+	srv := NewServer(rooms, harnesses, mobiles, Options{
 		DataDir:      dir,
 		Host:         "127.0.0.1",
 		Port:         0,
-		MobileListen: "127.0.0.1:4319",
+		MobileListen: listenAddr,
 		UIFS:         uiFS,
 	})
-	clock := time.Now().UTC().Truncate(time.Minute)
-	srv.mobileAuth.now = func() time.Time { return clock }
 
 	localTS := httptest.NewServer(srv.Handler())
 	defer localTS.Close()
@@ -642,39 +511,33 @@ func TestMobileHTTPAuthTOTPLogoutRevokeAllAndUIFSIsolation(t *testing.T) {
 
 	cli := NewClient(localTS.URL)
 
-	// 1. Client.MobileRevokeSession must reject path-traversal / dot IDs without silently succeeding via 301->GET.
-	for _, badID := range []string{"", " ", ".", "..", "a/b", "a\\b"} {
-		if err := cli.MobileRevokeSession(t.Context(), badID); !errors.Is(err, errMobileInvalidInput) {
-			t.Fatalf("MobileRevokeSession(%q) err = %v, want errMobileInvalidInput", badID, err)
-		}
+	// 1. Client.MobileRevokeSession must reject zero SessionID to prevent hitting DELETE /api/v1/mobile/sessions/.
+	if err := cli.MobileRevokeSession(t.Context(), mobile.SessionID{}); !errors.Is(err, mobile.ErrInvalidInput) {
+		t.Fatalf("MobileRevokeSession(zero) err = %v, want mobile.ErrInvalidInput", err)
 	}
 
 	// 2. Full HTTP 2FA setup -> confirm -> /api/v1/auth/totp login -> active-flow SSE revocation + logout + revoke-all.
-	setup, err := cli.MobileTOTPSetup(t.Context(), MobileTOTPSetupRequest{Account: "http-pc"})
+	setup, err := cli.MobileTOTPSetup(t.Context(), mobile.TOTPSetupRequest{Account: "http-pc"})
 	if err != nil {
 		t.Fatalf("MobileTOTPSetup: %v", err)
 	}
-	rawSec, err := decodeTOTPSecret(setup.Secret)
-	if err != nil {
-		t.Fatalf("decodeTOTPSecret: %v", err)
-	}
-	confirmCode := totpCodeAt(rawSec, clock.Unix()/30)
-	if _, err := cli.MobileTOTPConfirm(t.Context(), MobileTOTPConfirmRequest{Code: confirmCode}); err != nil {
+	confirmCode := clientAuthenticatorCode(t, setup.Secret, clock)
+	if _, err := cli.MobileTOTPConfirm(t.Context(), mobile.TOTPConfirmRequest{Code: confirmCode}); err != nil {
 		t.Fatalf("MobileTOTPConfirm: %v", err)
 	}
 
 	clock = clock.Add(30 * time.Second)
-	totpBody, _ := json.Marshal(MobileVerifyTOTPRequest{Code: totpCodeAt(rawSec, clock.Unix()/30), Label: "TOTPPhone"})
+	totpBody, _ := json.Marshal(mobile.VerifyTOTPRequest{Code: clientAuthenticatorCode(t, setup.Secret, clock), Label: "TOTPPhone"})
 	totpResp, err := http.Post(mobileTS.URL+"/api/v1/auth/totp", "application/json", bytes.NewReader(totpBody))
 	if err != nil {
 		t.Fatal(err)
 	}
-	var authMe MobileAuthMeResponse
+	var authMe mobile.AuthMe
 	if err := json.NewDecoder(totpResp.Body).Decode(&authMe); err != nil {
 		t.Fatal(err)
 	}
 	_ = totpResp.Body.Close()
-	if totpResp.StatusCode != http.StatusOK || !authMe.Authenticated || authMe.AuthMethod != "totp" {
+	if totpResp.StatusCode != http.StatusOK || !authMe.Authenticated || authMe.AuthMethod != mobile.AuthMethodTOTP {
 		t.Fatalf("unexpected /api/v1/auth/totp response: status=%d body=%+v", totpResp.StatusCode, authMe)
 	}
 	var ck *http.Cookie
@@ -762,7 +625,7 @@ func TestMobileHTTPAuthTOTPLogoutRevokeAllAndUIFSIsolation(t *testing.T) {
 
 	// 5. POST /api/v1/auth/logout clears cookie and revokes session.
 	clock = clock.Add(30 * time.Second)
-	totpBody2, _ := json.Marshal(MobileVerifyTOTPRequest{Code: totpCodeAt(rawSec, clock.Unix()/30), Label: "LogoutPhone"})
+	totpBody2, _ := json.Marshal(mobile.VerifyTOTPRequest{Code: clientAuthenticatorCode(t, setup.Secret, clock), Label: "LogoutPhone"})
 	login2Resp, err := http.Post(mobileTS.URL+"/api/v1/auth/totp", "application/json", bytes.NewReader(totpBody2))
 	if err != nil {
 		t.Fatal(err)

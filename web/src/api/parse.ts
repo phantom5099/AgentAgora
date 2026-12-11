@@ -28,6 +28,7 @@ import type {
   RoomDetailResponse,
   RoomSummary,
   StateEntry,
+  StateMeta,
   SummonResponse,
   SummonStatus,
   SyncEvent,
@@ -396,24 +397,48 @@ function parseMemberEvent(raw: unknown): MemberEvent | null {
   };
 }
 
-function parseStateEntry(raw: unknown): StateEntry | null {
+function parseStateMeta(raw: unknown): StateMeta | null {
   if (!isRecord(raw)) return null;
   const room = asString(raw['room']);
   const key = asString(raw['key']);
-  const value = asString(raw['value']);
+  const sizeBytes = asNumber(raw['size_bytes']);
+  const lines = asNumber(raw['lines']);
   const version = asNumber(raw['version']);
   const updatedAt = asString(raw['updated_at']);
-  if (!room || !key || value === undefined || version === undefined || updatedAt === undefined) {
+  if (
+    !room ||
+    !key ||
+    sizeBytes === undefined ||
+    sizeBytes < 0 ||
+    lines === undefined ||
+    lines < 0 ||
+    version === undefined ||
+    updatedAt === undefined
+  ) {
     return null;
   }
+  const summary = asString(raw['summary']);
   const updatedBy = asString(raw['updated_by']);
   return {
     room,
     key,
-    value,
+    ...(summary !== undefined && summary !== '' ? { summary } : {}),
+    size_bytes: sizeBytes,
+    lines,
     version,
-    ...(updatedBy !== undefined ? { updated_by: updatedBy } : {}),
+    ...(updatedBy !== undefined && updatedBy !== '' ? { updated_by: updatedBy } : {}),
     updated_at: updatedAt,
+  };
+}
+
+export function parseStateEntry(raw: unknown): StateEntry {
+  const meta = parseStateMeta(raw);
+  if (meta === null || !isRecord(raw)) fail('state entry');
+  const value = asString(raw['value']);
+  if (value === undefined) fail('state entry value');
+  return {
+    ...meta,
+    value,
   };
 }
 
@@ -493,7 +518,7 @@ export function parseRoomDetailResponse(raw: unknown): RoomDetailResponse {
   if (!isRecord(raw)) fail('room detail');
   const room = parseRoom(raw['room']);
   const members = parseOptionalArray(raw['members'], 'room detail members', parseMember);
-  const state = parseOptionalArray(raw['state'], 'room detail state', parseStateEntry);
+  const state = parseOptionalArray(raw['state'], 'room detail state', parseStateMeta);
   const recentMessages = parseOptionalArray(
     raw['recent_messages'],
     'room detail recent_messages',
@@ -594,13 +619,11 @@ export function parseAuthMeResponse(raw: unknown): AuthMeResponse {
   const authenticated = asBoolean(raw['authenticated']);
   const allowSummon = asBoolean(raw['allow_summon']);
   const totpEnabled = asBoolean(raw['totp_enabled']);
-  const mobileEnabled = asBoolean(raw['mobile_enabled']);
   if (
     mobileMode === undefined ||
     authenticated === undefined ||
     allowSummon === undefined ||
-    totpEnabled === undefined ||
-    mobileEnabled === undefined
+    totpEnabled === undefined
   ) {
     fail('auth me fields');
   }
@@ -612,7 +635,6 @@ export function parseAuthMeResponse(raw: unknown): AuthMeResponse {
     authenticated,
     allow_summon: allowSummon,
     totp_enabled: totpEnabled,
-    mobile_enabled: mobileEnabled,
     ...(sessionId !== undefined ? { session_id: sessionId } : {}),
     ...(label !== undefined ? { label } : {}),
     ...(authMethodRaw !== undefined ? { auth_method: parseMobileAuthMethod(authMethodRaw) } : {}),

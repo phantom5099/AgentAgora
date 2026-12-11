@@ -7,6 +7,7 @@ import {
   fetchRecentMessages,
   fetchRoomDetail,
   fetchRooms,
+  fetchRoomStateEntry,
   isAbortError,
   logoutMobile,
   postRoomMessage,
@@ -18,6 +19,7 @@ import {
 import type {
   AuthMeResponse,
   RoomDetailResponse,
+  StateEntry,
   SummonRequest,
   SummonResponse,
   SyncEvent,
@@ -646,6 +648,18 @@ export function App() {
     [handlePossibleAuthError],
   );
 
+  const handleFetchStateEntry = useCallback(
+    async (roomName: string, key: string, signal: AbortSignal): Promise<StateEntry> => {
+      try {
+        return await fetchRoomStateEntry(roomName, key, signal);
+      } catch (err) {
+        handlePossibleAuthError(err);
+        throw err;
+      }
+    },
+    [handlePossibleAuthError],
+  );
+
   const handleSummoned = (targetRoom: string) => {
     setRightDrawer({ kind: 'closed' });
     const alreadyViewing = routeRef.current.view === 'room' && routeRef.current.room === targetRoom;
@@ -985,6 +999,7 @@ export function App() {
                 }}
                 onSelectEdge={setEdgeFilter}
                 onOpenSummon={() => handleOpenSummon(detailMatchesRoom.room.name)}
+                onFetchStateEntry={handleFetchStateEntry}
                 onArchiveRoom={() => handleArchiveRoom(detailMatchesRoom.room.name)}
                 onClose={closeRightDrawer}
               />

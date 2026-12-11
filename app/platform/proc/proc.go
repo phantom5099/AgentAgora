@@ -3,14 +3,21 @@
 package proc
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
 )
 
+// WatchParent 派生在父进程退出时自动取消的子上下文，用于防止脱离终端的 sidecar 沦为孤儿进程；
+// 调用方结束时必须调用返回的清理函数以释放底层句柄与监听协程。
+func WatchParent(ctx context.Context) (context.Context, context.CancelFunc) {
+	return watchParent(ctx, os.Getppid())
+}
+
 // StartDetached 启动脱离父会话或作业对象生命周期的长驻后台进程，并返回其 PID。
 // 若 logPath 无法打开（例如处于只读沙盒环境），标准输出与错误流会优雅降级为空设备。
-func StartDetached(exe string, args []string, workDir string, env []string, logPath string) (int, error) {
+func StartDetached(exe string, args []string, logPath string) (int, error) {
 	startOnce := func(breakaway bool) (*exec.Cmd, error) {
 		var logFile *os.File
 		if logPath != "" {
@@ -21,20 +28,12 @@ func StartDetached(exe string, args []string, workDir string, env []string, logP
 		}
 
 		cmd := exec.Command(exe, args...)
-		if workDir != "" {
-			if info, err := os.Stat(workDir); err == nil && info.IsDir() {
-				cmd.Dir = workDir
-			}
-		}
-		if len(env) > 0 {
-			cmd.Env = env
-		}
 		if logFile != nil {
 			cmd.Stdout = logFile
 			cmd.Stderr = logFile
 		}
 		cmd.Stdin = nil
-		ConfigureDetached(cmd, breakaway)
+		configureDetached(cmd, breakaway)
 		if err := cmd.Start(); err != nil {
 			return nil, err
 		}

@@ -1,5 +1,5 @@
 // Package httpapi 提供本地回环 HTTP/JSON API、SSE 实时房间事件流，以及支持透明守护自启与断线自愈的回环客户端。
-// 独占设计秘密：本地回环路由与跨源保护、统一请求体限流与哨兵错误状态码映射、以及房间详情与活跃 L3 唤醒的边缘聚合。
+// 独占设计秘密：本地回环路由与跨源保护、统一请求体限流与哨兵错误状态码映射，以及独立移动端端口路由物理隔离。
 package httpapi
 
 import (
@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/phantom5099/AgentAgora/app/domain/harness"
+	"github.com/phantom5099/AgentAgora/app/domain/mobile"
 	"github.com/phantom5099/AgentAgora/app/domain/room"
 	"github.com/phantom5099/AgentAgora/app/platform/paths"
 )
@@ -46,8 +47,8 @@ type StatusResponse struct {
 	Rooms []room.Summary `json:"rooms"`
 }
 
-// DisconnectSessionRequest 请求将指定已断开 MCP 会话关联的全部成员标记为离线。
-type DisconnectSessionRequest struct {
+// disconnectSessionRequest 请求将指定已断开 MCP 会话关联的全部成员标记为离线。
+type disconnectSessionRequest struct {
 	// SessionID 为待注销的 MCP 会话标识符。
 	SessionID string `json:"session_id"`
 }
@@ -60,82 +61,59 @@ type Options struct {
 	Host string
 	// Port 为监听 TCP 端口，0 表示由内核分配临时端口，负数回落至默认端口。
 	Port int
-	// MobileListen 为可选的独立移动端受鉴权入口监听地址（如 127.0.0.1:4319 或 0.0.0.0:4319），留空则不开启。
-	MobileListen string
+	// MobileListen 为经入口铅封的可选独立移动端受鉴权入口监听地址，零值表示不开启。
+	MobileListen mobile.ListenAddr
 	// MCPHandler 为可选的 Streamable HTTP MCP 处理器（挂载于 /mcp）。
 	MCPHandler http.Handler
 	// UIFS 为可选的内嵌前端静态资源文件系统（挂载于 /）。
 	UIFS fs.FS
 }
 
-// mobileSessionCtxKey 用于在受鉴权移动端请求上下文中传递已验证的设备会话视图。
-type mobileSessionCtxKey struct{}
-
-// withMobileSession 将已认证的移动设备会话写入请求上下文。
-func withMobileSession(ctx context.Context, sess MobileSessionView) context.Context {
-	return context.WithValue(ctx, mobileSessionCtxKey{}, sess)
-}
-
-// mobileSessionFromContext 从请求上下文读取已认证的移动设备会话视图。
-func mobileSessionFromContext(ctx context.Context) (MobileSessionView, bool) {
-	sess, ok := ctx.Value(mobileSessionCtxKey{}).(MobileSessionView)
-	return sess, ok
-}
-
 // Server 承载本地回环 HTTP/JSON 路由、SSE 房间事件推送，以及可选的 MCP、Web UI 与独立移动端鉴权入口。
 type Server struct {
 	// rooms 为房间核心领域服务。
 	rooms *room.Service
-	// harnesses 为驱动与唤醒领域服务（允许为空以支持纯房间测试）。
+	// harnesses 为纯外部驱动探测与环境同步引擎（允许为空以支持纯房间测试）。
 	harnesses *harness.Service
+	// mobiles 为注入的移动端鉴权领域服务（开启独立移动端端口时必须非空）。
+	mobiles *mobile.Service
 	// opts 为服务端启动与挂载配置。
 	opts Options
 	// httpSrv 为底层本机控制面标准库 HTTP 服务实例。
 	httpSrv *http.Server
 	// mobileSrv 为可选的独立移动端受鉴权 HTTP 服务实例。
 	mobileSrv *http.Server
-	// mobileAuth 为移动端一次性配对、2FA 验证器与哈希会话存储。
-	mobileAuth *mobileAuthStore
-	// mobileInitErr 记录初始化移动端鉴权存储或解析监听地址时的错误，供启动阶段快速失败。
-	mobileInitErr error
 	// mobileMu 保护运行时解析后的移动端实际监听地址。
 	mobileMu sync.RWMutex
 	// mobileListen 记录当前生效的移动端监听地址（支持端口 0 动态绑定后回写）。
-	mobileListen string
+	mobileListen mobile.ListenAddr
 	// shutdown 为内部优雅停机通知通道，关闭后唤醒主循环与在途 SSE。
 	shutdown chan struct{}
 	// shutdownOnce 保证 shutdown 通道仅关闭一次。
 	shutdownOnce sync.Once
 }
 
-// NewServer 构造并初始化本地回环 HTTP 服务端及可选独立移动端鉴权入口实例。
-func NewServer(rooms *room.Service, harnesses *harness.Service, opts Options) *Server {
+// NewServer 使用外部注入的领域服务构造本地回环 HTTP 服务端及可选独立移动端鉴权入口实例。
+func NewServer(rooms *room.Service, harnesses *harness.Service, mobiles *mobile.Service, opts Options) *Server {
 	if opts.Host == "" {
 		opts.Host = paths.DefaultHost
 	}
 	if opts.Port < 0 {
 		opts.Port = paths.DefaultPort
 	}
-	authStore, authErr := newMobileAuthStore(opts.DataDir)
 	s := &Server{
-		rooms:         rooms,
-		harnesses:     harnesses,
-		opts:          opts,
-		mobileAuth:    authStore,
-		mobileInitErr: authErr,
-		shutdown:      make(chan struct{}),
+		rooms:        rooms,
+		harnesses:    harnesses,
+		mobiles:      mobiles,
+		opts:         opts,
+		mobileListen: opts.MobileListen,
+		shutdown:     make(chan struct{}),
 	}
-	if rawMobile := strings.TrimSpace(opts.MobileListen); rawMobile != "" {
-		parsedAddr, perr := parseMobileListenAddr(rawMobile)
-		if perr != nil {
-			s.mobileInitErr = errors.Join(s.mobileInitErr, perr)
-		} else {
-			s.mobileListen = parsedAddr.val
-			s.mobileSrv = &http.Server{
-				Handler:           s.mobileRoutes(),
-				ReadHeaderTimeout: 10 * time.Second,
-				IdleTimeout:       120 * time.Second,
-			}
+	if !opts.MobileListen.IsZero() {
+		s.mobileSrv = &http.Server{
+			Handler:           s.mobileRoutes(),
+			ReadHeaderTimeout: 10 * time.Second,
+			IdleTimeout:       120 * time.Second,
 		}
 	}
 	s.httpSrv = &http.Server{
@@ -157,8 +135,8 @@ func (s *Server) MobileHandler() http.Handler {
 	return s.mobileSrv.Handler
 }
 
-// mobileListenAddr 线程安全地返回当前生效的移动端监听地址（未开启时为空字符串）。
-func (s *Server) mobileListenAddr() string {
+// mobileListenAddr 线程安全地返回当前生效的移动端已铅封监听地址（未开启时为零值）。
+func (s *Server) mobileListenAddr() mobile.ListenAddr {
 	s.mobileMu.RLock()
 	addr := s.mobileListen
 	s.mobileMu.RUnlock()
@@ -167,8 +145,8 @@ func (s *Server) mobileListenAddr() string {
 
 // ListenAndServe 监听本机控制面与可选移动端端口、原子写入 daemon.json 并持续提供服务，直至 ctx 取消或收到停机请求。
 func (s *Server) ListenAndServe(ctx context.Context) error {
-	if s.mobileInitErr != nil {
-		return s.mobileInitErr
+	if s.mobileSrv != nil && s.mobiles == nil {
+		return errors.New("mobile listener requires mobile.Service")
 	}
 	addr := fmt.Sprintf("%s:%d", s.opts.Host, s.opts.Port)
 	ln, err := (&net.ListenConfig{}).Listen(ctx, "tcp", addr)
@@ -182,15 +160,21 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 
 	var mobileLn net.Listener
 	if s.mobileSrv != nil {
-		targetMobile := s.mobileListenAddr()
+		targetMobile := s.mobileListenAddr().String()
 		mln, merr := (&net.ListenConfig{}).Listen(ctx, "tcp", targetMobile)
 		if merr != nil {
 			_ = ln.Close()
 			return fmt.Errorf("listen mobile %s: %w", targetMobile, merr)
 		}
+		resolvedMobile, perr := mobile.ParseListenAddr(mln.Addr().String())
+		if perr != nil {
+			_ = mln.Close()
+			_ = ln.Close()
+			return perr
+		}
 		mobileLn = mln
 		s.mobileMu.Lock()
-		s.mobileListen = mln.Addr().String()
+		s.mobileListen = resolvedMobile
 		s.mobileMu.Unlock()
 	}
 
@@ -236,7 +220,7 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 		serveWG.Add(1)
 		go func() {
 			defer serveWG.Done()
-			log.Printf("agentagora mobile surface listening on http://%s (auth required)", s.mobileListenAddr())
+			log.Printf("agentagora mobile surface listening on http://%s (auth required)", s.mobileListenAddr().String())
 			if err := s.mobileSrv.Serve(mobileLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
 				errCh <- err
 			}
@@ -292,24 +276,30 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("POST /api/v1/shutdown", s.handleShutdown)
 	mux.HandleFunc("GET /api/v1/auth/me", s.handleLocalAuthMe)
 	// 移动端配对、设备吊销与 2FA 管理接口（物理隔离，仅在本机控制面端口注册）
-	mux.HandleFunc("GET /api/v1/mobile/status", s.withMobileStore(s.handleMobileStatus))
-	mux.HandleFunc("POST /api/v1/mobile/pair", s.withMobileStore(s.handleMobileCreatePair))
-	mux.HandleFunc("GET /api/v1/mobile/sessions", s.withMobileStore(s.handleMobileListSessions))
-	mux.HandleFunc("DELETE /api/v1/mobile/sessions/{id}", s.withMobileStore(s.handleMobileRevokeSession))
-	mux.HandleFunc("DELETE /api/v1/mobile/sessions", s.withMobileStore(s.handleMobileRevokeAllSessions))
-	mux.HandleFunc("GET /api/v1/mobile/totp", s.withMobileStore(s.handleMobileTOTPStatus))
-	mux.HandleFunc("POST /api/v1/mobile/totp/setup", s.withMobileStore(s.handleMobileTOTPSetup))
-	mux.HandleFunc("POST /api/v1/mobile/totp/confirm", s.withMobileStore(s.handleMobileTOTPConfirm))
-	mux.HandleFunc("DELETE /api/v1/mobile/totp", s.withMobileStore(s.handleMobileTOTPDisable))
+	mux.HandleFunc("GET /api/v1/mobile/status", s.withMobileService(s.handleMobileStatus))
+	mux.HandleFunc("POST /api/v1/mobile/pair", s.withMobileService(handleSyncPost(func(req mobile.CreatePairRequest) (mobile.CreatePairResponse, error) {
+		return s.mobiles.CreatePairCode(req)
+	})))
+	mux.HandleFunc("GET /api/v1/mobile/sessions", s.withMobileService(s.handleMobileListSessions))
+	mux.HandleFunc("DELETE /api/v1/mobile/sessions/{id}", s.withMobileService(s.handleMobileRevokeSession))
+	mux.HandleFunc("DELETE /api/v1/mobile/sessions", s.withMobileService(s.handleMobileRevokeAllSessions))
+	mux.HandleFunc("GET /api/v1/mobile/totp", s.withMobileService(s.handleMobileTOTPStatus))
+	mux.HandleFunc("POST /api/v1/mobile/totp/setup", s.withMobileService(handleSyncPost(func(req mobile.TOTPSetupRequest) (mobile.TOTPSetupResponse, error) {
+		return s.mobiles.StartTOTPSetup(req)
+	})))
+	mux.HandleFunc("POST /api/v1/mobile/totp/confirm", s.withMobileService(handleSyncPost(func(req mobile.TOTPConfirmRequest) (mobile.TOTPStatus, error) {
+		return s.mobiles.ConfirmTOTPSetup(req)
+	})))
+	mux.HandleFunc("DELETE /api/v1/mobile/totp", s.withMobileService(s.handleMobileTOTPDisable))
 	if s.harnesses != nil {
 		mux.HandleFunc("GET /api/v1/drivers", s.handleDrivers)
 		mux.HandleFunc("POST /api/v1/env/sync", s.handleSyncEnv)
-		mux.HandleFunc("POST /api/v1/rooms/summon", handlePost(s.harnesses.Summon))
 	}
 
 	// 只读 REST GET 接口（供浏览器与 Web 控制台消费）
 	mux.HandleFunc("GET /api/v1/rooms", s.handleGetRooms)
 	mux.HandleFunc("GET /api/v1/rooms/{room}", s.handleGetRoomDetail)
+	mux.HandleFunc("GET /api/v1/rooms/{room}/state", s.handleGetRoomStateEntry)
 	mux.HandleFunc("GET /api/v1/messages", s.handleGetRecentMessages)
 	mux.HandleFunc("GET /api/v1/events", s.handleEvents)
 
@@ -318,7 +308,7 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("POST /api/v1/rooms/join", handlePost(s.rooms.Join))
 	mux.HandleFunc("POST /api/v1/rooms/leave", handlePost(s.rooms.Leave))
 	mux.HandleFunc("POST /api/v1/rooms/close", handlePost(s.rooms.Close))
-	mux.HandleFunc("POST /api/v1/rooms/close-inactive", handlePost(s.rooms.CloseInactive))
+	mux.HandleFunc("POST /api/v1/rooms/close-inactive", s.handleCloseInactive)
 	mux.HandleFunc("POST /api/v1/rooms/who", handlePost(s.rooms.Who))
 	mux.HandleFunc("POST /api/v1/rooms/detail", handlePost(s.rooms.Detail))
 	mux.HandleFunc("POST /api/v1/rooms/post", handlePost(s.rooms.Post))
@@ -326,6 +316,7 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("POST /api/v1/rooms/wait", handlePost(s.rooms.Wait))
 	mux.HandleFunc("POST /api/v1/rooms/state", handlePost(s.rooms.State))
 	mux.HandleFunc("POST /api/v1/rooms/resume", handlePost(s.rooms.Resume))
+	mux.HandleFunc("POST /api/v1/rooms/summon", handlePost(s.rooms.Summon))
 	mux.HandleFunc("POST /api/v1/sessions/disconnect", s.handleDisconnectSession)
 
 	s.mountUI(mux)
@@ -337,22 +328,27 @@ func (s *Server) mobileRoutes() http.Handler {
 	mux := http.NewServeMux()
 
 	// 移动端公开入口：登录态探测、一次性配对码兑换与 2FA 动态码自助登录
-	mux.HandleFunc("GET /api/v1/auth/me", s.withMobileStore(s.handleMobileAuthMe))
-	mux.HandleFunc("POST /api/v1/auth/pair", s.withMobileStore(s.handleMobileRedeemPair))
-	mux.HandleFunc("POST /api/v1/auth/totp", s.withMobileStore(s.handleMobileVerifyTOTP))
+	mux.HandleFunc("GET /api/v1/auth/me", s.withMobileService(s.handleMobileAuthMe))
+	mux.HandleFunc("POST /api/v1/auth/pair", s.withMobileService(handleMobileLogin(s, func(rateKey string, req mobile.RedeemPairRequest) (mobile.AuthMe, string, error) {
+		return s.mobiles.RedeemPairCode(rateKey, req)
+	})))
+	mux.HandleFunc("POST /api/v1/auth/totp", s.withMobileService(handleMobileLogin(s, func(rateKey string, req mobile.VerifyTOTPRequest) (mobile.AuthMe, string, error) {
+		return s.mobiles.VerifyTOTPAndLogin(rateKey, req)
+	})))
 
 	// 移动端鉴权后只读与受控介入路由
-	mux.HandleFunc("POST /api/v1/auth/logout", s.requireMobileAuth(s.withMobileStore(s.handleMobileLogout)))
+	mux.HandleFunc("POST /api/v1/auth/logout", s.requireMobileAuth(s.withMobileService(s.handleMobileLogout)))
 	mux.HandleFunc("GET /api/v1/rooms", s.requireMobileAuth(s.handleGetRooms))
 	mux.HandleFunc("GET /api/v1/rooms/{room}", s.requireMobileAuth(s.handleGetRoomDetail))
+	mux.HandleFunc("GET /api/v1/rooms/{room}/state", s.requireMobileAuth(s.handleGetRoomStateEntry))
 	mux.HandleFunc("GET /api/v1/messages", s.requireMobileAuth(s.handleGetRecentMessages))
 	mux.HandleFunc("GET /api/v1/events", s.requireMobileAuth(s.handleEvents))
 	mux.HandleFunc("POST /api/v1/rooms/post", s.requireMobileAuth(handlePost(s.rooms.Post)))
 	mux.HandleFunc("POST /api/v1/rooms/resume", s.requireMobileAuth(handlePost(s.rooms.Resume)))
 	mux.HandleFunc("POST /api/v1/rooms/close", s.requireMobileAuth(handlePost(s.rooms.Close)))
+	mux.HandleFunc("POST /api/v1/rooms/summon", s.requireMobileSummonAuth(handlePost(s.rooms.Summon)))
 	if s.harnesses != nil {
 		mux.HandleFunc("GET /api/v1/drivers", s.requireMobileAuth(s.handleDrivers))
-		mux.HandleFunc("POST /api/v1/rooms/summon", s.requireMobileSummonAuth(handlePost(s.harnesses.Summon)))
 	}
 
 	s.mountUI(mux)
@@ -428,19 +424,19 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 func writeErr(w http.ResponseWriter, err error) {
 	status := http.StatusInternalServerError
 	switch {
-	case errors.Is(err, room.ErrInvalidArgument), errors.Is(err, harness.ErrInvalidArgument), errors.Is(err, errMobileInvalidInput):
+	case errors.Is(err, room.ErrInvalidArgument), errors.Is(err, harness.ErrInvalidArgument), errors.Is(err, mobile.ErrInvalidInput):
 		status = http.StatusBadRequest
-	case errors.Is(err, errMobileUnauthorized):
+	case errors.Is(err, mobile.ErrUnauthorized):
 		status = http.StatusUnauthorized
-	case errors.Is(err, errMobileForbidden):
+	case errors.Is(err, mobile.ErrForbidden):
 		status = http.StatusForbidden
-	case errors.Is(err, room.ErrRoomNotFound), errors.Is(err, room.ErrMemberNotFound), errors.Is(err, errMobileNotFound):
+	case errors.Is(err, room.ErrRoomNotFound), errors.Is(err, room.ErrMemberNotFound), errors.Is(err, room.ErrStateNotFound), errors.Is(err, mobile.ErrNotFound):
 		status = http.StatusNotFound
 	case errors.Is(err, room.ErrHandleInUse), errors.Is(err, room.ErrVersionConflict), errors.Is(err, room.ErrRoomPaused):
 		status = http.StatusConflict
-	case errors.Is(err, errMobileRateLimited):
+	case errors.Is(err, mobile.ErrRateLimited):
 		status = http.StatusTooManyRequests
-	case errors.Is(err, harness.ErrDriverUnavailable):
+	case errors.Is(err, room.ErrDriverUnavailable), errors.Is(err, harness.ErrDriverUnavailable):
 		status = http.StatusServiceUnavailable
 	case errors.Is(err, context.DeadlineExceeded):
 		status = http.StatusGatewayTimeout
@@ -475,7 +471,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		PID:          os.Getpid(),
 		StartedAt:    s.rooms.StartedAt(),
 		DataDir:      s.opts.DataDir,
-		MobileListen: s.mobileListenAddr(),
+		MobileListen: s.mobileListenAddr().String(),
 		RoomCount:    len(list.Rooms),
 		OnlineCount:  online,
 		Rooms:        list.Rooms,
@@ -520,7 +516,7 @@ func (s *Server) handleSyncEnv(w http.ResponseWriter, r *http.Request) {
 
 // handleDisconnectSession 处理 MCP 会话断开通知，将对应会话的成员租约标记为离线。
 func (s *Server) handleDisconnectSession(w http.ResponseWriter, r *http.Request) {
-	var req DisconnectSessionRequest
+	var req disconnectSessionRequest
 	if err := decodeJSON(w, r, &req); err != nil {
 		writeErr(w, err)
 		return
@@ -530,6 +526,16 @@ func (s *Server) handleDisconnectSession(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+// handleCloseInactive 批量软关闭当前零在线成员的闲置开放房间。
+func (s *Server) handleCloseInactive(w http.ResponseWriter, r *http.Request) {
+	resp, err := s.rooms.CloseInactive(r.Context())
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 // handleGetRooms 解析 URL 查询参数并以只读 REST 形式返回房间列表。
@@ -546,14 +552,6 @@ func (s *Server) handleGetRooms(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, resp)
-}
-
-// RoomDetailView 在 HTTP 边缘层将房间详情快照与内存中的活跃 L3 唤醒状态聚合输出。
-type RoomDetailView struct {
-	// DetailResponse 内嵌房间元信息、成员、黑板与分页消息响应。
-	room.DetailResponse
-	// ActiveWakes 为当前房间正在进行中的 L3 唤醒状态列表。
-	ActiveWakes []harness.ActiveWake `json:"active_wakes"`
 }
 
 // parsePositiveIntQuery 解析 URL 中的正整数查询参数；参数缺失时返回默认值，非法值标定为入参错误。
@@ -595,14 +593,17 @@ func (s *Server) handleGetRoomDetail(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, err)
 		return
 	}
-	activeWakes := []harness.ActiveWake{}
-	if s.harnesses != nil {
-		activeWakes = s.harnesses.ActiveWakes(resp.Room.Name)
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// handleGetRoomStateEntry 返回指定房间共享黑板单个键的完整只读条目，供 Web 控制台展开卡片按需拉取。
+func (s *Server) handleGetRoomStateEntry(w http.ResponseWriter, r *http.Request) {
+	entry, err := s.rooms.GetStateEntry(r.Context(), r.PathValue("room"), r.URL.Query().Get("key"))
+	if err != nil {
+		writeErr(w, err)
+		return
 	}
-	writeJSON(w, http.StatusOK, RoomDetailView{
-		DetailResponse: resp,
-		ActiveWakes:    activeWakes,
-	})
+	writeJSON(w, http.StatusOK, entry)
 }
 
 // handleGetRecentMessages 返回跨房间的近期全局消息流，供控制台总览视图展示。
@@ -640,14 +641,14 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	mobileSess, isMobile := mobileSessionFromContext(r.Context())
 	var revokeCh <-chan struct{}
 	if isMobile {
-		if s.mobileAuth == nil {
-			writeErr(w, errMobileUnauthorized)
+		if s.mobiles == nil {
+			writeErr(w, mobile.ErrUnauthorized)
 			return
 		}
 		var active bool
-		revokeCh, active = s.mobileAuth.WatchSession(mobileSess.ID)
+		revokeCh, active = s.mobiles.WatchSession(mobileSess.ID)
 		if !active {
-			writeErr(w, errMobileUnauthorized)
+			writeErr(w, mobile.ErrUnauthorized)
 			return
 		}
 	}
@@ -663,19 +664,28 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	keepalive := time.NewTicker(20 * time.Second)
 	defer keepalive.Stop()
 
+	checkMobileActive := func() bool {
+		nextCh, active := s.mobiles.WatchSession(mobileSess.ID)
+		if !active {
+			return false
+		}
+		revokeCh = nextCh
+		return true
+	}
+
 	for {
 		select {
 		case ev := <-sub.Ch:
-			switch e := ev.(type) {
-			case room.MessageEvent:
-				raw, err := json.Marshal(e.Message)
+			switch {
+			case ev.Message != nil:
+				raw, err := json.Marshal(ev.Message)
 				if err != nil {
 					continue
 				}
 				_, _ = fmt.Fprintf(w, "data: %s\n\n", raw)
 				flusher.Flush()
-			case room.SyncEvent:
-				raw, err := json.Marshal(e.Notice)
+			case ev.Sync != nil:
+				raw, err := json.Marshal(ev.Sync)
 				if err != nil {
 					continue
 				}
@@ -683,269 +693,19 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 				flusher.Flush()
 			}
 		case <-keepalive.C:
-			if isMobile {
-				nextCh, active := s.mobileAuth.WatchSession(mobileSess.ID)
-				if !active {
-					return
-				}
-				revokeCh = nextCh
+			if isMobile && !checkMobileActive() {
+				return
 			}
 			_, _ = fmt.Fprint(w, ": ping\n\n")
 			flusher.Flush()
 		case <-revokeCh:
-			nextCh, active := s.mobileAuth.WatchSession(mobileSess.ID)
-			if !active {
+			if !checkMobileActive() {
 				return
 			}
-			revokeCh = nextCh
 		case <-r.Context().Done():
 			return
 		case <-s.shutdown:
 			return
 		}
 	}
-}
-
-// withMobileStore 统一施加禁止缓存响应头并校验移动端鉴权存储就绪状态，收束重复前置守卫。
-func (s *Server) withMobileStore(next http.HandlerFunc) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Cache-Control", "no-store")
-		if s.mobileAuth == nil || s.mobileInitErr != nil {
-			writeErr(w, errors.New("mobile auth store unavailable"))
-			return
-		}
-		next(w, r)
-	}
-}
-
-// requireMobileAuth 校验独立移动端端口请求的 HttpOnly 会话 Cookie，失败默认拒绝返回 401。
-func (s *Server) requireMobileAuth(next http.HandlerFunc) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		if s.mobileAuth == nil || s.mobileInitErr != nil {
-			writeErr(w, errors.New("mobile auth store unavailable"))
-			return
-		}
-		ck, err := r.Cookie(mobileSessionCookieName)
-		if err != nil {
-			writeErr(w, errMobileUnauthorized)
-			return
-		}
-		sess, err := s.mobileAuth.AuthenticateToken(ck.Value)
-		if err != nil {
-			writeErr(w, err)
-			return
-		}
-		next(w, r.WithContext(withMobileSession(r.Context(), sess)))
-	}
-}
-
-// requireMobileSummonAuth 在基础移动端会话鉴权之上追加校验 allow_summon 设备级权限。
-func (s *Server) requireMobileSummonAuth(next http.HandlerFunc) http.HandlerFunc {
-	return s.requireMobileAuth(func(w http.ResponseWriter, r *http.Request) {
-		sess, ok := mobileSessionFromContext(r.Context())
-		if !ok || !sess.AllowSummon {
-			writeErr(w, fmt.Errorf("%w: this mobile device is not authorized to summon agents", errMobileForbidden))
-			return
-		}
-		next(w, r)
-	})
-}
-
-// handleLocalAuthMe 在本机控制面端口响应前端身份探测，始终返回非移动模式且具备完整本机权限。
-func (s *Server) handleLocalAuthMe(w http.ResponseWriter, _ *http.Request) {
-	w.Header().Set("Cache-Control", "no-store")
-	totpEnabled := s.mobileAuth != nil && s.mobileAuth.TOTPStatus().Enabled
-	writeJSON(w, http.StatusOK, MobileAuthMeResponse{
-		MobileMode:    false,
-		Authenticated: true,
-		AllowSummon:   true,
-		TOTPEnabled:   totpEnabled,
-		MobileEnabled: s.mobileSrv != nil,
-	})
-}
-
-// handleMobileAuthMe 在移动端端口响应前端身份探测，汇报当前 Cookie 是否有效以及是否支持 2FA 登录。
-func (s *Server) handleMobileAuthMe(w http.ResponseWriter, r *http.Request) {
-	totpEnabled := s.mobileAuth.TOTPStatus().Enabled
-	ck, err := r.Cookie(mobileSessionCookieName)
-	if err == nil {
-		if sess, aerr := s.mobileAuth.AuthenticateToken(ck.Value); aerr == nil {
-			writeJSON(w, http.StatusOK, MobileAuthMeResponse{
-				MobileMode:    true,
-				Authenticated: true,
-				AllowSummon:   sess.AllowSummon,
-				TOTPEnabled:   totpEnabled,
-				MobileEnabled: true,
-				SessionID:     sess.ID,
-				Label:         sess.Label,
-				AuthMethod:    sess.AuthMethod,
-			})
-			return
-		}
-	}
-	writeJSON(w, http.StatusOK, MobileAuthMeResponse{
-		MobileMode:    true,
-		Authenticated: false,
-		AllowSummon:   false,
-		TOTPEnabled:   totpEnabled,
-		MobileEnabled: true,
-	})
-}
-
-// handleMobileRedeemPair 在移动端入口验证一次性配对码并下发 HttpOnly 会话 Cookie。
-func (s *Server) handleMobileRedeemPair(w http.ResponseWriter, r *http.Request) {
-	var req MobileRedeemPairRequest
-	if err := decodeJSON(w, r, &req); err != nil {
-		writeErr(w, err)
-		return
-	}
-	sess, token, err := s.mobileAuth.RedeemPairCode(rateLimitKeyFromRequest(r), req)
-	if err != nil {
-		writeErr(w, err)
-		return
-	}
-	setMobileSessionCookie(w, r, token)
-	writeJSON(w, http.StatusOK, MobileAuthMeResponse{
-		MobileMode:    true,
-		Authenticated: true,
-		AllowSummon:   sess.AllowSummon,
-		TOTPEnabled:   s.mobileAuth.TOTPStatus().Enabled,
-		MobileEnabled: true,
-		SessionID:     sess.ID,
-		Label:         sess.Label,
-		AuthMethod:    sess.AuthMethod,
-	})
-}
-
-// handleMobileVerifyTOTP 在移动端入口验证 6 位 2FA 动态码并下发新的 HttpOnly 会话 Cookie。
-func (s *Server) handleMobileVerifyTOTP(w http.ResponseWriter, r *http.Request) {
-	var req MobileVerifyTOTPRequest
-	if err := decodeJSON(w, r, &req); err != nil {
-		writeErr(w, err)
-		return
-	}
-	sess, token, err := s.mobileAuth.VerifyTOTPAndLogin(rateLimitKeyFromRequest(r), req)
-	if err != nil {
-		writeErr(w, err)
-		return
-	}
-	setMobileSessionCookie(w, r, token)
-	writeJSON(w, http.StatusOK, MobileAuthMeResponse{
-		MobileMode:    true,
-		Authenticated: true,
-		AllowSummon:   sess.AllowSummon,
-		TOTPEnabled:   true,
-		MobileEnabled: true,
-		SessionID:     sess.ID,
-		Label:         sess.Label,
-		AuthMethod:    sess.AuthMethod,
-	})
-}
-
-// handleMobileLogout 吊销当前移动设备会话并立即清除客户端浏览器中的会话 Cookie。
-func (s *Server) handleMobileLogout(w http.ResponseWriter, r *http.Request) {
-	clearMobileSessionCookie(w, r)
-	if sess, ok := mobileSessionFromContext(r.Context()); ok {
-		if sid, perr := parseMobileSessionID(sess.ID); perr == nil {
-			if err := s.mobileAuth.RevokeSession(sid); err != nil && !errors.Is(err, errMobileNotFound) {
-				writeErr(w, err)
-				return
-			}
-		}
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
-}
-
-// handleMobileStatus 仅在本机控制面汇报移动端监听状态、活跃设备数、2FA 配置及局域网候选地址。
-func (s *Server) handleMobileStatus(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, s.mobileAuth.Status(s.mobileSrv != nil, s.mobileListenAddr()))
-}
-
-// handleMobileCreatePair 仅在本机控制面签发 5 分钟有效的一次性手机配对码。
-func (s *Server) handleMobileCreatePair(w http.ResponseWriter, r *http.Request) {
-	var req MobileCreatePairRequest
-	if err := decodeJSON(w, r, &req); err != nil {
-		writeErr(w, err)
-		return
-	}
-	resp, err := s.mobileAuth.CreatePairCode(req)
-	if err != nil {
-		writeErr(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, resp)
-}
-
-// handleMobileListSessions 仅在本机控制面列出全部有效已配对移动设备元数据。
-func (s *Server) handleMobileListSessions(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, MobileSessionsResponse{Sessions: s.mobileAuth.ListSessions()})
-}
-
-// handleMobileRevokeSession 仅在本机控制面校验会话 ID 边界后定向吊销指定移动设备。
-func (s *Server) handleMobileRevokeSession(w http.ResponseWriter, r *http.Request) {
-	sid, err := parseMobileSessionID(r.PathValue("id"))
-	if err != nil {
-		writeErr(w, err)
-		return
-	}
-	if err := s.mobileAuth.RevokeSession(sid); err != nil {
-		writeErr(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"revoked": true})
-}
-
-// handleMobileRevokeAllSessions 仅在本机控制面一键吊销全部已配对移动设备。
-func (s *Server) handleMobileRevokeAllSessions(w http.ResponseWriter, _ *http.Request) {
-	count, err := s.mobileAuth.RevokeAllSessions()
-	if err != nil {
-		writeErr(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"revoked_count": count})
-}
-
-// handleMobileTOTPStatus 仅在本机控制面查询当前 2FA 验证器启用状态。
-func (s *Server) handleMobileTOTPStatus(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, s.mobileAuth.TOTPStatus())
-}
-
-// handleMobileTOTPSetup 仅在本机控制面生成待验证激活的 2FA 密钥与 otpauth 二维码链接。
-func (s *Server) handleMobileTOTPSetup(w http.ResponseWriter, r *http.Request) {
-	var req MobileTOTPSetupRequest
-	if err := decodeJSON(w, r, &req); err != nil {
-		writeErr(w, err)
-		return
-	}
-	resp, err := s.mobileAuth.StartTOTPSetup(req)
-	if err != nil {
-		writeErr(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, resp)
-}
-
-// handleMobileTOTPConfirm 仅在本机控制面校验首个 6 位动态码并正式启用 2FA 登录能力。
-func (s *Server) handleMobileTOTPConfirm(w http.ResponseWriter, r *http.Request) {
-	var req MobileTOTPConfirmRequest
-	if err := decodeJSON(w, r, &req); err != nil {
-		writeErr(w, err)
-		return
-	}
-	resp, err := s.mobileAuth.ConfirmTOTPSetup(req)
-	if err != nil {
-		writeErr(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, resp)
-}
-
-// handleMobileTOTPDisable 仅在本机控制面停用并清除持久化的 2FA 密钥。
-func (s *Server) handleMobileTOTPDisable(w http.ResponseWriter, _ *http.Request) {
-	resp, err := s.mobileAuth.DisableTOTP()
-	if err != nil {
-		writeErr(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, resp)
 }

@@ -14,6 +14,7 @@ import {
   parseRecentMessagesResponse,
   parseRoomDetailResponse,
   parseRoomEnvelope,
+  parseStateEntry,
   parseSummonResponse,
   parseSyncEventFrame,
 } from './parse';
@@ -33,6 +34,7 @@ import type {
   RecentMessagesResponse,
   Room,
   RoomDetailResponse,
+  StateEntry,
   SummonRequest,
   SummonResponse,
   SyncEvent,
@@ -123,6 +125,19 @@ export function fetchRoomDetail(
   return requestJSON(
     `/api/v1/rooms/${encodeURIComponent(roomName)}${qs ? `?${qs}` : ''}`,
     parseRoomDetailResponse,
+    withOptionalSignal(signal),
+  );
+}
+
+export function fetchRoomStateEntry(
+  roomName: string,
+  key: string,
+  signal?: AbortSignal,
+): Promise<StateEntry> {
+  const q = new URLSearchParams({ key });
+  return requestJSON(
+    `/api/v1/rooms/${encodeURIComponent(roomName)}/state?${q.toString()}`,
+    parseStateEntry,
     withOptionalSignal(signal),
   );
 }

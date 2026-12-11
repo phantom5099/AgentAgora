@@ -112,13 +112,19 @@ export interface Message {
   readonly created_at: string;
 }
 
-export interface StateEntry {
+export interface StateMeta {
   readonly room: string;
   readonly key: string;
-  readonly value: string;
+  readonly summary?: string;
+  readonly size_bytes: number;
+  readonly lines: number;
   readonly version: number;
   readonly updated_by?: string;
   readonly updated_at: string;
+}
+
+export interface StateEntry extends StateMeta {
+  readonly value: string;
 }
 
 export interface ActiveWake {
@@ -142,7 +148,7 @@ export interface RoomDetailResponse {
   readonly daemon_version?: string;
   readonly room: Room;
   readonly members: readonly Member[];
-  readonly state: readonly StateEntry[];
+  readonly state: readonly StateMeta[];
   readonly recent_messages: readonly Message[];
   readonly events: readonly MemberEvent[];
   readonly has_more_history: boolean;
@@ -193,7 +199,6 @@ export interface AuthMeResponse {
   readonly authenticated: boolean;
   readonly allow_summon: boolean;
   readonly totp_enabled: boolean;
-  readonly mobile_enabled: boolean;
   readonly session_id?: string;
   readonly label?: string;
   readonly auth_method?: MobileAuthMethod;

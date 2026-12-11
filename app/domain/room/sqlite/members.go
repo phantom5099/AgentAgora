@@ -15,6 +15,21 @@ import (
 	"github.com/phantom5099/AgentAgora/app/domain/room"
 )
 
+// memberColumns 列出 members 表与 scanMember 严格对齐的全部查询列。
+const memberColumns = `room, handle, session_id, harness, driver, external_session_id, wake_policy, driver_meta_json,
+	cwd, summary,
+	read_seq, last_delivered_seq, last_posted_seq,
+	last_seen_at, lease_expires_at, left_at, leave_reason`
+
+// markExpiredMemberTx 在事务内把租约已更早过期的成员离线标记回填为原始过期时刻。
+func markExpiredMemberTx(ctx context.Context, tx *sql.Tx, roomStr, handleStr, leaseExp string) error {
+	_, err := tx.ExecContext(ctx, `
+		UPDATE members SET lease_expires_at = '', left_at = ?, leave_reason = 'expired'
+		WHERE room = ? AND handle = ?
+	`, leaseExp, roomStr, handleStr)
+	return err
+}
+
 // scanMember 将单行成员查询结果解码为 room.Member，包含驱动元数据 JSON 与可空时间戳反序列化。
 func scanMember(sc rowScanner) (room.Member, error) {
 	var m room.Member
@@ -159,13 +174,8 @@ func (s *Store) JoinMember(ctx context.Context, in room.JoinInput, isWaiting fun
 
 // GetMember 查询房内指定句柄的成员记录，未找到时返回 room.ErrMemberNotFound。
 func (s *Store) GetMember(ctx context.Context, rn room.RoomName, h room.Handle) (room.Member, error) {
-	row := s.db.QueryRowContext(ctx, `
-		SELECT room, handle, session_id, harness, driver, external_session_id, wake_policy, driver_meta_json,
-			cwd, summary,
-			read_seq, last_delivered_seq, last_posted_seq,
-			last_seen_at, lease_expires_at, left_at, leave_reason
-		FROM members WHERE room = ? AND handle = ?
-	`, rn.String(), h.String())
+	row := s.db.QueryRowContext(ctx, `SELECT `+memberColumns+` FROM members WHERE room = ? AND handle = ?`,
+		rn.String(), h.String())
 	m, err := scanMember(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return room.Member{}, room.ErrMemberNotFound
@@ -175,13 +185,8 @@ func (s *Store) GetMember(ctx context.Context, rn room.RoomName, h room.Handle) 
 
 // ListMembers 按句柄字典序升序列出房内全部成员记录。
 func (s *Store) ListMembers(ctx context.Context, rn room.RoomName) ([]room.Member, error) {
-	rows, err := s.db.QueryContext(ctx, `
-		SELECT room, handle, session_id, harness, driver, external_session_id, wake_policy, driver_meta_json,
-			cwd, summary,
-			read_seq, last_delivered_seq, last_posted_seq,
-			last_seen_at, lease_expires_at, left_at, leave_reason
-		FROM members WHERE room = ? ORDER BY handle ASC
-	`, rn.String())
+	rows, err := s.db.QueryContext(ctx, `SELECT `+memberColumns+` FROM members WHERE room = ? ORDER BY handle ASC`,
+		rn.String())
 	if err != nil {
 		return nil, err
 	}
@@ -315,10 +320,7 @@ func (s *Store) DisconnectSession(ctx context.Context, sessionID string) ([]room
 		}
 		exp := parseTime(t.leaseExp)
 		if !exp.IsZero() && !exp.After(now) {
-			if _, err := tx.ExecContext(ctx, `
-				UPDATE members SET lease_expires_at = '', left_at = ?, leave_reason = 'expired'
-				WHERE room = ? AND handle = ?
-			`, t.leaseExp, t.room, t.handle); err != nil {
+			if err := markExpiredMemberTx(ctx, tx, t.room, t.handle, t.leaseExp); err != nil {
 				return nil, err
 			}
 			continue
@@ -556,17 +558,23 @@ func (s *Store) StageSummon(ctx context.Context, in room.StagedSummonInput) (roo
 		Wake:          false,
 		CreatedAt:     now,
 	}
-	st := room.NewSummonStaging(rn, h, nextSeq, prev, prevCaller)
+	st := room.SummonStaging{
+		Room:       rn,
+		Handle:     h,
+		MessageSeq: nextSeq,
+		PrevMember: prev,
+		PrevCaller: prevCaller,
+	}
 	return st, msg, nil
 }
 
 // RollbackSummon 在召唤同步启动窗口失败且目标尚未真实入房或发言时，原子回滚预注册成员、孤儿交接消息与发起者游标。
 func (s *Store) RollbackSummon(ctx context.Context, st room.SummonStaging) error {
-	rn := st.Room()
-	h := st.Handle()
+	rn := st.Room
+	h := st.Handle
 	roomStr := rn.String()
 	handleStr := h.String()
-	prev := st.PrevMember()
+	prev := st.PrevMember
 
 	cur, err := s.GetMember(ctx, rn, h)
 	if err != nil && !errors.Is(err, room.ErrMemberNotFound) {
@@ -589,24 +597,24 @@ func (s *Store) RollbackSummon(ctx context.Context, st room.SummonStaging) error
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	if _, err := tx.ExecContext(ctx, `DELETE FROM messages WHERE room = ? AND seq = ?`, roomStr, st.MessageSeq()); err != nil {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM messages WHERE room = ? AND seq = ?`, roomStr, st.MessageSeq); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE rooms SET seq = seq - 1 WHERE name = ? AND seq = ?`, roomStr, st.MessageSeq()); err != nil {
+	if _, err := tx.ExecContext(ctx, `UPDATE rooms SET seq = seq - 1 WHERE name = ? AND seq = ?`, roomStr, st.MessageSeq); err != nil {
 		return err
 	}
 
-	if pc := st.PrevCaller(); pc != nil {
+	if pc := st.PrevCaller; pc != nil {
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE members
 			SET last_posted_seq = ?, read_seq = ?
 			WHERE room = ? AND handle = ? AND last_posted_seq = ?
-		`, pc.LastPostedSeq, pc.ReadSeq, roomStr, pc.Handle, st.MessageSeq()); err != nil {
+		`, pc.LastPostedSeq, pc.ReadSeq, roomStr, pc.Handle, st.MessageSeq); err != nil {
 			return err
 		}
 	}
 
-	if st.CreatedMember() {
+	if prev == nil {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM members WHERE room = ? AND handle = ? AND session_id = ''`, roomStr, handleStr); err != nil {
 			return err
 		}

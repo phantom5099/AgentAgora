@@ -1,4 +1,4 @@
-// 本文件定义协同房间领域的核心实体、请求/响应契约、召唤回滚快照以及存储与 L3 唤醒窄接口。
+// 本文件定义协同房间领域的核心实体、请求/响应契约、召唤回滚快照以及持久化存储接口。
 package room
 
 import (
@@ -179,14 +179,40 @@ type DeliveryReceipt struct {
 	Note string `json:"note,omitempty"`
 }
 
-// StateEntry 表示房间共享黑板上带乐观锁版本号的键值条目。
+// StateMeta 表示房间共享黑板条目的轻量元信息索引（不含正文 Value），用于入房冷启动、房间详情与目录列举。
+type StateMeta struct {
+	// Room 为所属房间规范化名称。
+	Room string `json:"room"`
+	// Key 为黑板条目唯一键名。
+	Key string `json:"key"`
+	// Summary 为作者可选填写的一句话摘要，允许为空。
+	Summary string `json:"summary,omitempty"`
+	// SizeBytes 为条目完整正文的 UTF-8 字节长度。
+	SizeBytes int `json:"size_bytes"`
+	// Lines 为条目完整正文的文本行数（空串为 0）。
+	Lines int `json:"lines"`
+	// Version 为单调递增的乐观锁版本号（新建为 1）。
+	Version int64 `json:"version"`
+	// UpdatedBy 为最后修改该条目的成员句柄。
+	UpdatedBy string `json:"updated_by,omitempty"`
+	// UpdatedAt 为最后一次修改的 UTC 时间戳。
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+// StateEntry 表示房间共享黑板上带正文内容、摘要、体积元信息与乐观锁版本号的键值条目。
 type StateEntry struct {
 	// Room 为所属房间规范化名称。
 	Room string `json:"room"`
 	// Key 为黑板条目唯一键名。
 	Key string `json:"key"`
-	// Value 为条目存储的内容字符串。
+	// Summary 为作者可选填写的一句话摘要，允许为空。
+	Summary string `json:"summary,omitempty"`
+	// Value 为条目存储的内容字符串（在 room_state get 分页场景下为当前行窗口切片）。
 	Value string `json:"value"`
+	// SizeBytes 为条目完整正文的 UTF-8 字节长度。
+	SizeBytes int `json:"size_bytes"`
+	// Lines 为条目完整正文的文本行数（空串为 0）。
+	Lines int `json:"lines"`
 	// Version 为单调递增的乐观锁版本号（新建为 1）。
 	Version int64 `json:"version"`
 	// UpdatedBy 为最后修改该条目的成员句柄。
@@ -259,8 +285,8 @@ type JoinResponse struct {
 	Member Member `json:"member"`
 	// Peers 为房内除自身外的其他成员列表（附带实时在线态）。
 	Peers []Member `json:"peers"`
-	// State 为房间共享黑板的全部键值条目。
-	State []StateEntry `json:"state"`
+	// State 为房间共享黑板的轻量目录索引列表（不含正文 Value）。
+	State []StateMeta `json:"state"`
 	// RecentMessages 为按序号升序排列的近期历史消息。
 	RecentMessages []Message `json:"recent_messages"`
 }
@@ -295,9 +321,6 @@ type CloseResponse struct {
 	Room Room `json:"room"`
 }
 
-// CloseInactiveRequest 表示批量归档所有当前零在线成员开放房间的请求。
-type CloseInactiveRequest struct{}
-
 // CloseInactiveResponse 返回批量归档闲置房间的执行结果。
 type CloseInactiveResponse struct {
 	// DaemonVersion 为当前守护进程版本号。
@@ -306,14 +329,16 @@ type CloseInactiveResponse struct {
 	Closed []string `json:"closed"`
 }
 
-// WakeMemberSnapshot 将房间、成员记录与 L1/L2 等待器状态聚合为单次领域快照，供 L3 唤醒决策读取。
-type WakeMemberSnapshot struct {
-	// Room 为目标房间当前状态。
-	Room Room
-	// Member 为目标成员持久化记录。
-	Member Member
-	// Waiting 标识目标成员当前是否持有活跃的 L1/L2 阻塞等待器。
-	Waiting bool
+// ActiveWake 描述当前正在执行中的单条 L3 唤醒任务，用于房间详情实时状态展示。
+type ActiveWake struct {
+	// Room 为正在唤醒的房间名。
+	Room string `json:"room"`
+	// Handle 为正在被唤醒的目标成员句柄。
+	Handle string `json:"handle"`
+	// TargetSeq 为本轮唤醒追踪到的最新目标消息序号。
+	TargetSeq int64 `json:"target_seq"`
+	// Coalesced 表示运行期间是否合并了后续新消息，结束后需追加复核轮次。
+	Coalesced bool `json:"coalesced"`
 }
 
 // WhoRequest 描述查询房间成员及在线态的请求参数。
@@ -352,14 +377,16 @@ type DetailResponse struct {
 	Room Room `json:"room"`
 	// Members 为房内全部成员列表（附带实时在线态与超时离场回填）。
 	Members []Member `json:"members"`
-	// State 为房间共享黑板全部条目。
-	State []StateEntry `json:"state"`
+	// State 为房间共享黑板轻量目录索引列表（不含正文 Value）。
+	State []StateMeta `json:"state"`
 	// RecentMessages 为当前分页窗口内按序号升序排列的消息列表。
 	RecentMessages []Message `json:"recent_messages"`
 	// Events 为与当前消息分页窗口对齐的成员离场与关房事件列表。
 	Events []MemberEvent `json:"events,omitempty"`
 	// HasMoreHistory 标识当前窗口之前是否还有更早的历史消息。
 	HasMoreHistory bool `json:"has_more_history,omitempty"`
+	// ActiveWakes 为当前房间正在执行中的 L3 自动唤醒状态列表。
+	ActiveWakes []ActiveWake `json:"active_wakes"`
 }
 
 // FeedResponse 返回跨开放房间的近期全局消息，供 Web 控制台 Firehose 首屏加载。
@@ -466,31 +493,45 @@ type WaitResponse struct {
 	Hint string `json:"hint,omitempty"`
 }
 
-// StateRequest 描述读取、写入或删除房间共享黑板条目的请求参数。
+// StateRequest 描述列举、读取、写入或删除房间共享黑板条目的请求参数。
 type StateRequest struct {
 	// Room 为目标房间名。
 	Room string `json:"room"`
 	// Handle 为操作者句柄，在 set 写入时记为 UpdatedBy。
 	Handle string `json:"handle,omitempty"`
-	// Action 为黑板动作，支持 "get"（默认）、"set" 与 "delete"。
+	// Action 为黑板动作，支持 "list"（默认）、"get"、"set" 与 "delete"。
 	Action string `json:"action,omitempty"`
-	// Key 为目标键名；get 时为空表示查询房间全部黑板条目。
+	// Key 为目标键名；get/set/delete 时必填，list 时禁止传入。
 	Key string `json:"key,omitempty"`
+	// Summary 为 set 操作可选填写的简短摘要（允许为空，上限 MaxStateSummaryBytes 字节）。
+	Summary string `json:"summary,omitempty"`
 	// Value 为 set 操作写入的值内容。
 	Value string `json:"value,omitempty"`
 	// ExpectedVersion 为 set 操作的可选乐观锁期望版本号，不匹配则返回 ErrVersionConflict。
 	ExpectedVersion *int64 `json:"expected_version,omitempty"`
+	// StartLine 为 get 操作可选的 1-based 起始行号，非正数时默认从第 1 行开始。
+	StartLine int `json:"start_line,omitempty"`
+	// MaxLines 为 get 操作可选的单次最大返回行数，0 或省略表示不限制并返回至文末。
+	MaxLines int `json:"max_lines,omitempty"`
 }
 
-// StateResponse 封装共享黑板读写或删除操作的返回结果。
+// StateResponse 封装共享黑板列举、读取、写入或删除操作的返回结果。
 type StateResponse struct {
 	// Room 为规范化后的房间名。
 	Room string `json:"room"`
-	// Entry 为单键 get 或 set 的条目指针（单键不存在时为 nil）。
+	// Entries 为 action="list" 返回的按键名升序轻量黑板目录索引（不含正文 Value）。
+	Entries []StateMeta `json:"entries,omitempty"`
+	// Entry 为 action="get" 返回的单键条目指针（不存在时为 nil）。
 	Entry *StateEntry `json:"entry,omitempty"`
-	// Entries 为全量 get 返回的按键名升序排列条目列表。
-	Entries []StateEntry `json:"entries,omitempty"`
-	// Deleted 标识 delete 操作是否实际移除了既有条目。
+	// Meta 为 action="set" 写入成功后返回的轻量元信息指针（不回显正文 Value）。
+	Meta *StateMeta `json:"meta,omitempty"`
+	// StartLine 为 action="get" 本次返回正文对应的 1-based 起始行号（空正文或超出范围时为 0）。
+	StartLine int `json:"start_line,omitempty"`
+	// EndLine 为 action="get" 本次返回正文对应的 1-based 结束行号（空正文或超出范围时为 0）。
+	EndLine int `json:"end_line,omitempty"`
+	// HasMore 标识 action="get" 受行窗口截断后是否仍有未读后续行。
+	HasMore bool `json:"has_more,omitempty"`
+	// Deleted 标识 action="delete" 是否实际移除了既有条目。
 	Deleted bool `json:"deleted,omitempty"`
 }
 
@@ -508,72 +549,62 @@ type ResumeResponse struct {
 	Room Room `json:"room"`
 }
 
-// SummonStaging 保存召唤阶段 B 的预注册快照，供阶段 C 同步启动失败时干净回滚。
-// 字段全部私有，从类型层面防止外部构造矛盾状态（例如新创建标记与旧成员快照并存）。
+// SummonRequest 描述将外部 Harness 新会话召入指定房间的请求参数。
+type SummonRequest struct {
+	// Room 为目标协同房间名称。
+	Room string `json:"room"`
+	// Handle 为分配给被召入成员的房间句柄名。
+	Handle string `json:"handle"`
+	// CallerHandle 为可选的发起召入方句柄，用于记录交接消息发送者。
+	CallerHandle string `json:"caller_handle,omitempty"`
+	// Driver 为目标驱动名或别名（如 codex、claude、gemini）。
+	Driver string `json:"driver"`
+	// Prompt 为下发给新会话的首轮任务指令文本。
+	Prompt string `json:"prompt"`
+	// CWD 为被召入会话的工作目录，留空时回退至当前进程目录。
+	CWD string `json:"cwd,omitempty"`
+	// Model 为可选的模型覆盖参数，写入模板变量与驱动元数据。
+	Model string `json:"model,omitempty"`
+	// BaseURL 为可选的本地 HTTP 驱动基准地址覆盖值。
+	BaseURL string `json:"base_url,omitempty"`
+	// WakePolicy 为可选唤醒策略（"auto" 或 "manual"），留空时按驱动是否支持唤醒自动推导。
+	WakePolicy string `json:"wake_policy,omitempty"`
+}
+
+// SummonResponse 返回三阶段召入的执行结果、绑定的外部会话 ID 与入队交接消息序号。
+type SummonResponse struct {
+	// DaemonVersion 为执行本次召入的守护进程版本号。
+	DaemonVersion string `json:"daemon_version,omitempty"`
+	// Status 为召入状态（如 "spawned"、"spawning" 或 "manual_invite_required"）。
+	Status string `json:"status"`
+	// Room 为规范化后的目标房间名。
+	Room string `json:"room"`
+	// Handle 为规范化后的被召入成员句柄。
+	Handle string `json:"handle"`
+	// Driver 为解析别名后的规范驱动主名称。
+	Driver string `json:"driver"`
+	// ExternalSessionID 为已捕获或预分配的外部会话 ID，异步捕获场景可能暂为空。
+	ExternalSessionID string `json:"external_session_id,omitempty"`
+	// MessageSeq 为阶段 B 写入房间的交接提示消息序号。
+	MessageSeq int64 `json:"message_seq"`
+	// InvitePrompt 为手动模式驱动生成的复制粘贴邀请提示词。
+	InvitePrompt string `json:"invite_prompt,omitempty"`
+	// Note 为补充说明信息（如后台异步绑定提示或手动操作指引）。
+	Note string `json:"note,omitempty"`
+}
+
+// SummonStaging 保存召唤阶段 B 的预注册快照，供阶段 C 同步启动失败时干净回滚（PrevMember == nil 表示本次新建）。
 type SummonStaging struct {
-	// room 为被召唤目标所属的规范化房间名。
-	room RoomName
-	// handle 为被召唤目标的规范化成员句柄。
-	handle Handle
-	// messageSeq 为阶段 B 写入的交接消息序号，用于回滚删除与游标校准。
-	messageSeq int64
-	// prevMember 为预注册前目标成员的既有快照；为 nil 表示目标成员系本次新建。
-	prevMember *Member
-	// prevCaller 为预注册前召唤发起者的成员快照，用于回滚发起者发言与阅读游标。
-	prevCaller *Member
-}
-
-// NewSummonStaging 构造合法的 SummonStaging 回滚快照（prevMember == nil 表示目标成员为本次新建）。
-func NewSummonStaging(rn RoomName, h Handle, messageSeq int64, prevMember, prevCaller *Member) SummonStaging {
-	return SummonStaging{
-		room:       rn,
-		handle:     h,
-		messageSeq: messageSeq,
-		prevMember: prevMember,
-		prevCaller: prevCaller,
-	}
-}
-
-// Room 返回暂存快照关联的规范化房间名。
-func (s SummonStaging) Room() RoomName { return s.room }
-
-// Handle 返回暂存快照关联的目标成员句柄。
-func (s SummonStaging) Handle() Handle { return s.handle }
-
-// MessageSeq 返回阶段 B 写入的交接消息序号。
-func (s SummonStaging) MessageSeq() int64 { return s.messageSeq }
-
-// CreatedMember 报告目标成员是否为本次召唤新建（即 prevMember 为空）。
-func (s SummonStaging) CreatedMember() bool { return s.prevMember == nil }
-
-// PrevMember 返回预注册前目标成员的快照指针，新建成员时为 nil。
-func (s SummonStaging) PrevMember() *Member { return s.prevMember }
-
-// PrevCaller 返回预注册前召唤发起者的成员快照指针，系统召唤或发起者不在房内时为 nil。
-func (s SummonStaging) PrevCaller() *Member { return s.prevCaller }
-
-// StageSummonParams 描述预检通过后发起召唤阶段 B 预注册与交接消息写入的原始入参。
-type StageSummonParams struct {
-	// Room 为目标房间名原始字符串。
-	Room string
-	// Handle 为被召唤目标句柄原始字符串。
-	Handle string
-	// CallerHandle 为发起召唤的成员句柄，为空时以系统身份 "summon" 发送交接消息。
-	CallerHandle string
-	// Driver 为执行本次拉起的驱动名称。
-	Driver string
-	// ExternalSessionID 为预分配或既有的外部宿主会话 ID。
-	ExternalSessionID string
-	// WakePolicy 为目标成员的 L3 唤醒策略原始字符串。
-	WakePolicy string
-	// DriverMeta 为需合并写入的驱动扩展元数据。
-	DriverMeta map[string]string
-	// CWD 为目标会话的工作目录。
-	CWD string
-	// HandoffBody 为写入房内日志的初始任务交接消息正文。
-	HandoffBody string
-	// ReceiptStatus 为交接消息附带的初始回执状态码，为空时默认 "summoned"。
-	ReceiptStatus string
+	// Room 为被召唤目标所属的规范化房间名。
+	Room RoomName
+	// Handle 为被召唤目标的规范化成员句柄。
+	Handle Handle
+	// MessageSeq 为阶段 B 写入的交接消息序号，用于回滚删除与游标校准。
+	MessageSeq int64
+	// PrevMember 为预注册前目标成员的既有快照；为 nil 表示目标成员系本次新建。
+	PrevMember *Member
+	// PrevCaller 为预注册前召唤发起者的成员快照，用于回滚发起者发言与阅读游标。
+	PrevCaller *Member
 }
 
 // StagedSummonInput 是经服务层边界校验并铅封后的召唤预注册载荷，由 Store.StageSummon 消费。
@@ -652,26 +683,6 @@ type PostInput struct {
 	ResetLoopGuard bool
 }
 
-// WakeDispatchRequest 携带可选 L3 唤醒派发器所需的目标成员实时快照与消息上下文。
-type WakeDispatchRequest struct {
-	// Room 为目标房间规范化名称。
-	Room string
-	// Member 为附带实时在线态与驱动绑定的目标成员记录。
-	Member Member
-	// HasLiveSession 标识目标成员当前是否持有未离线的活跃连接会话。
-	HasLiveSession bool
-	// Sender 为触发本次唤醒的消息发送者句柄。
-	Sender string
-	// Seq 为触发本次唤醒的消息序号。
-	Seq int64
-}
-
-// WakeDispatcher 是消费方定义的 L3 自动唤醒窄接口，在目标未处于 L1/L2 等待时由 Service.Post 委派。
-type WakeDispatcher interface {
-	// DispatchWake 尝试对目标成员调度 L3 自动唤醒；返回处置回执以及是否已由该派发器接管。
-	DispatchWake(req WakeDispatchRequest) (DeliveryReceipt, bool)
-}
-
 // Store 定义 room.Service 所需的持久化存储契约（由 room/sqlite 适配器实现）。
 // 所有房间名、成员句柄与唤醒策略均已在服务边界解析为真铅封值对象。
 type Store interface {
@@ -721,12 +732,12 @@ type Store interface {
 	// AdvanceCursor 单调推进成员的阅读游标（delivered 为真时同步推进投递游标）并续约在线租约。
 	AdvanceCursor(ctx context.Context, rn RoomName, h Handle, seq int64, delivered bool) error
 
-	// ListState 列出房间共享黑板的全部键值对条目，按键名升序排列。
-	ListState(ctx context.Context, rn RoomName) ([]StateEntry, error)
-	// GetState 读取房间共享黑板的单个键值条目，不存在时返回 ErrStateNotFound。
+	// ListStateMeta 列出房间共享黑板的全部轻量元信息索引（不含正文 Value），按键名升序排列。
+	ListStateMeta(ctx context.Context, rn RoomName) ([]StateMeta, error)
+	// GetState 读取房间共享黑板的单个键值完整条目，不存在时返回 ErrStateNotFound。
 	GetState(ctx context.Context, rn RoomName, key string) (StateEntry, error)
-	// SetState 在事务内校验可选乐观锁版本并写入或更新黑板条目，返回新版本条目。
-	SetState(ctx context.Context, rn RoomName, key, value, updatedBy string, expectedVersion *int64) (StateEntry, error)
+	// SetState 在事务内校验可选乐观锁版本并覆盖写入黑板正文与摘要，返回新版本轻量元信息。
+	SetState(ctx context.Context, rn RoomName, key, value, summary string, updatedBy Handle, expectedVersion *int64) (StateMeta, error)
 	// DeleteState 删除房间共享黑板中的指定键，返回是否实际删除了既有记录。
 	DeleteState(ctx context.Context, rn RoomName, key string) (bool, error)
 }

@@ -4,6 +4,7 @@ import {
   fetchAuthMe,
   fetchRoomDetail,
   fetchRooms,
+  fetchRoomStateEntry,
   isAbortError,
   postRoomMessage,
   revokeMobileSession,
@@ -17,6 +18,7 @@ import {
   parsePostMessageResponse,
   parseRecentMessagesResponse,
   parseRoomDetailResponse,
+  parseStateEntry,
   parseSummonResponse,
   parseSyncEventFrame,
 } from './parse';
@@ -211,7 +213,6 @@ describe('HTTP client error envelope and AbortSignal handling', () => {
       authenticated: true,
       allow_summon: true,
       totp_enabled: true,
-      mobile_enabled: true,
       session_id: 'abc123',
       label: 'iPhone',
       auth_method: 'future_method',
@@ -259,5 +260,102 @@ describe('HTTP client error envelope and AbortSignal handling', () => {
       status: 400,
     });
     expect(spy).not.toHaveBeenCalled();
+  });
+
+  it('parses lightweight StateMeta in room detail and fetches full StateEntry with encoded key', async () => {
+    const detail = parseRoomDetailResponse({
+      room: {
+        name: 'demo',
+        seq: 1,
+        max_hops: 20,
+        consecutive_wakes: 0,
+        closed: false,
+        updated_at: '2026-12-11T00:00:00Z',
+      },
+      state: [
+        {
+          room: 'demo',
+          key: 'plan',
+          summary: '核心架构规划',
+          size_bytes: 1280,
+          lines: 42,
+          version: 3,
+          updated_by: 'codex',
+          updated_at: '2026-12-11T00:00:00Z',
+        },
+        {
+          room: 'demo',
+          key: 'legacy',
+          size_bytes: 12,
+          lines: 1,
+          version: 1,
+          updated_at: '2026-12-11T00:00:00Z',
+        },
+        {
+          room: 'demo',
+          key: 'bad-negative',
+          size_bytes: -1,
+          lines: 1,
+          version: 1,
+          updated_at: '2026-12-11T00:00:00Z',
+        },
+      ],
+    });
+    expect(detail.state).toEqual([
+      {
+        room: 'demo',
+        key: 'plan',
+        summary: '核心架构规划',
+        size_bytes: 1280,
+        lines: 42,
+        version: 3,
+        updated_by: 'codex',
+        updated_at: '2026-12-11T00:00:00Z',
+      },
+      {
+        room: 'demo',
+        key: 'legacy',
+        size_bytes: 12,
+        lines: 1,
+        version: 1,
+        updated_at: '2026-12-11T00:00:00Z',
+      },
+    ]);
+
+    expect(() =>
+      parseStateEntry({
+        room: 'demo',
+        key: 'plan',
+        size_bytes: 12,
+        lines: 2,
+        version: 2,
+        updated_at: '2026-12-11T00:00:00Z',
+      }),
+    ).toThrow();
+
+    const ac = new AbortController();
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          room: 'demo',
+          key: 'docs/api spec',
+          summary: '接口规范',
+          value: '# Title\nBody',
+          size_bytes: 12,
+          lines: 2,
+          version: 2,
+          updated_by: 'agy',
+          updated_at: '2026-12-11T00:00:00Z',
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      ),
+    );
+    const entry = await fetchRoomStateEntry('demo', 'docs/api spec', ac.signal);
+    expect(entry.value).toBe('# Title\nBody');
+    expect(entry.summary).toBe('接口规范');
+    expect(fetchSpy).toHaveBeenCalledWith(
+      '/api/v1/rooms/demo/state?key=docs%2Fapi+spec',
+      { signal: ac.signal },
+    );
   });
 });
