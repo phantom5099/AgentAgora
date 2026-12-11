@@ -108,7 +108,7 @@ func cmdEnvSync(ctx context.Context, args []string, hooks Hooks) error {
 		if len(env) == 0 {
 			return 0, nil
 		}
-		// 先原子落盘至 ambient_env.json，再向运行中的本地守护进程推送同步。
+		// 先原子落盘至 ambient_env.json，再向运行中的守护进程推送同步。
 		if err := harness.PersistAmbientEnv(dir, env); err != nil {
 			return 0, err
 		}
@@ -157,7 +157,7 @@ func cmdEnvSync(ctx context.Context, args []string, hooks Hooks) error {
 	}
 }
 
-// cmdStatus 实现 `agora status` 子命令，探查本地守护进程存活状态并输出活跃房间概览。
+// cmdStatus 实现 `agora status` 子命令，探查守护进程存活状态并输出活跃房间概览。
 func cmdStatus(ctx context.Context, args []string, hooks Hooks) error {
 	fs := flag.NewFlagSet("status", flag.ContinueOnError)
 	cm := bindCommon(fs, true)
@@ -206,7 +206,7 @@ func cmdStatus(ctx context.Context, args []string, hooks Hooks) error {
 	return nil
 }
 
-// cmdStop 实现 `agora stop` 子命令，向运行中的本地守护进程发送优雅停机请求。
+// cmdStop 实现 `agora stop` 子命令，向运行中的守护进程发送优雅停机请求。
 func cmdStop(ctx context.Context, args []string, hooks Hooks) error {
 	fs := flag.NewFlagSet("stop", flag.ContinueOnError)
 	cm := bindCommon(fs, true)

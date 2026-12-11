@@ -7,7 +7,6 @@ import (
 	"errors"
 	"io"
 	"net/http"
-	"net/http/httptest"
 	"net/url"
 	"strings"
 	"sync"
@@ -21,18 +20,62 @@ import (
 	"github.com/phantom5099/AgentAgora/app/platform/paths"
 )
 
-func newTestHTTPServer(t *testing.T) (*httptest.Server, *room.Service) {
+type liveTestServer struct {
+	URL   string
+	Close func()
+}
+
+func newTestHTTPServer(t *testing.T) (*liveTestServer, *room.Service) {
 	t.Helper()
+	dir := t.TempDir()
 	st, err := sqlite.Open(t.Context(), ":memory:")
 	if err != nil {
 		t.Fatalf("sqlite.Open: %v", err)
 	}
 	t.Cleanup(func() { _ = st.Close() })
 	roomSvc := room.NewService(t.Context(), st, nil)
-	srv := httpapi.NewServer(roomSvc, nil, nil, httpapi.Options{})
-	ts := httptest.NewServer(srv.Handler())
-	t.Cleanup(ts.Close)
-	return ts, roomSvc
+	srv := httpapi.NewServer(roomSvc, nil, nil, httpapi.Options{
+		DataDir: dir,
+		Host:    "127.0.0.1",
+		Port:    0,
+	})
+	srvCtx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() {
+		done <- srv.ListenAndServe(srvCtx)
+	}()
+	var closeOnce sync.Once
+	closeFn := func() {
+		closeOnce.Do(func() {
+			cancel()
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Errorf("ListenAndServe shutdown error: %v", err)
+				}
+			case <-time.After(4 * time.Second):
+				t.Errorf("test HTTP server did not shut down within 4s")
+			}
+		})
+	}
+	t.Cleanup(closeFn)
+
+	var baseURL string
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if info, rerr := paths.ReadDaemonInfo(dir); rerr == nil && info.Port > 0 {
+			cli := httpapi.NewClient(info.BaseURL())
+			if herr := cli.Health(t.Context()); herr == nil {
+				baseURL = info.BaseURL()
+				break
+			}
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if baseURL == "" {
+		t.Fatalf("test HTTP server did not become ready")
+	}
+	return &liveTestServer{URL: baseURL, Close: closeFn}, roomSvc
 }
 
 func TestLoopbackClientAutoHealAndWebDetailEndpoint(t *testing.T) {

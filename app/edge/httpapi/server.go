@@ -1,5 +1,5 @@
-// Package httpapi 提供本地回环 HTTP/JSON API、SSE 实时房间事件流，以及支持透明守护自启与断线自愈的回环客户端。
-// 独占设计秘密：本地回环路由与跨源保护、统一请求体限流与哨兵错误状态码映射，以及独立移动端端口路由物理隔离。
+// Package httpapi 提供守护进程 HTTP/JSON API、SSE 实时房间事件流，以及支持透明自启与断线自愈的 HTTP 客户端。
+// 独占设计秘密：控制面路由与跨源保护、统一请求体限流与哨兵错误状态码映射，以及独立移动端端口路由物理隔离。
 package httpapi
 
 import (
@@ -27,7 +27,7 @@ import (
 // maxRequestBodyBytes 限制单个 HTTP JSON 请求体的最大字节数（4 MiB），防止恶意或异常大包耗尽内存。
 const maxRequestBodyBytes = 4 << 20
 
-// StatusResponse 汇报本地守护进程运行健康状态与活跃房间统计。
+// StatusResponse 汇报守护进程运行健康状态与活跃房间统计。
 type StatusResponse struct {
 	// Version 为守护进程版本号。
 	Version string `json:"version"`
@@ -53,7 +53,7 @@ type disconnectSessionRequest struct {
 	SessionID string `json:"session_id"`
 }
 
-// Options 配置本地 HTTP 服务的绑定参数及可选挂载点（Streamable HTTP MCP、内嵌 Web 控制台与独立移动端入口）。
+// Options 配置守护进程 HTTP 服务的绑定参数及可选挂载点（Streamable HTTP MCP、内嵌 Web 控制台与独立移动端入口）。
 type Options struct {
 	// DataDir 为本地数据目录，非空时启动写入并退出清理 daemon.json。
 	DataDir string
@@ -69,7 +69,7 @@ type Options struct {
 	UIFS fs.FS
 }
 
-// Server 承载本地回环 HTTP/JSON 路由、SSE 房间事件推送，以及可选的 MCP、Web UI 与独立移动端鉴权入口。
+// Server 承载守护进程 HTTP/JSON 路由、SSE 房间事件推送，以及可选的 MCP、Web UI 与独立移动端鉴权入口。
 type Server struct {
 	// rooms 为房间核心领域服务。
 	rooms *room.Service
@@ -93,7 +93,7 @@ type Server struct {
 	shutdownOnce sync.Once
 }
 
-// NewServer 使用外部注入的领域服务构造本地回环 HTTP 服务端及可选独立移动端鉴权入口实例。
+// NewServer 使用外部注入的领域服务构造守护进程 HTTP 服务端及可选独立移动端鉴权入口实例。
 func NewServer(rooms *room.Service, harnesses *harness.Service, mobiles *mobile.Service, opts Options) *Server {
 	if opts.Host == "" {
 		opts.Host = paths.DefaultHost
@@ -122,17 +122,6 @@ func NewServer(rooms *room.Service, harnesses *harness.Service, mobiles *mobile.
 		IdleTimeout:       120 * time.Second,
 	}
 	return s
-}
-
-// Handler 返回已装配跨源保护中间件的本机控制面根 HTTP 路由处理器（供集成测试直接挂载）。
-func (s *Server) Handler() http.Handler { return s.httpSrv.Handler }
-
-// MobileHandler 返回已装配跨源保护与强制鉴权的独立移动端路由处理器（未开启移动端入口时返回 nil）。
-func (s *Server) MobileHandler() http.Handler {
-	if s.mobileSrv == nil {
-		return nil
-	}
-	return s.mobileSrv.Handler
 }
 
 // mobileListenAddr 线程安全地返回当前生效的移动端已铅封监听地址（未开启时为零值）。
@@ -446,7 +435,7 @@ func writeErr(w http.ResponseWriter, err error) {
 	writeJSON(w, status, apiError{Error: err.Error()})
 }
 
-// handleHealth 响应本地守护进程存活探活请求，返回版本号与当前进程 PID。
+// handleHealth 响应守护进程存活探活请求，返回版本号与当前进程 PID。
 func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":      true,

@@ -11,7 +11,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"net/http/httptest"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -75,9 +74,42 @@ func newMobileTestServer(t *testing.T, rawListen string, clock func() time.Time)
 	return srv, rooms, mobiles, dir
 }
 
+func startDualPortTestServer(t *testing.T, srv *Server, dir string) (localURL, mobileURL string) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() {
+		done <- srv.ListenAndServe(ctx)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Errorf("dual-port ListenAndServe shutdown error: %v", err)
+			}
+		case <-time.After(4 * time.Second):
+			t.Errorf("dual-port server did not shut down cleanly")
+		}
+	})
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if info, rerr := paths.ReadDaemonInfo(dir); rerr == nil && info.Port > 0 {
+			cli := NewClient(info.BaseURL())
+			if st, serr := cli.Status(t.Context()); serr == nil && st.MobileListen != "" {
+				return info.BaseURL(), "http://" + st.MobileListen
+			}
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatalf("dual-port server did not become ready")
+	return "", ""
+}
+
 func TestMobileDualPortSecurityMatrixAndSSERevocation(t *testing.T) {
 	clock := time.Unix(1_700_000_000, 0).UTC()
-	srv, rooms, mobiles, _ := newMobileTestServer(t, "127.0.0.1:4319", func() time.Time { return clock })
+	srv, rooms, mobiles, dir := newMobileTestServer(t, "127.0.0.1:0", func() time.Time { return clock })
 
 	if _, err := rooms.Join(t.Context(), room.JoinRequest{Room: "demo", Handle: "codex"}); err != nil {
 		t.Fatalf("seed room: %v", err)
@@ -86,10 +118,9 @@ func TestMobileDualPortSecurityMatrixAndSSERevocation(t *testing.T) {
 		t.Fatalf("seed state: %v", err)
 	}
 
-	localTS := httptest.NewServer(srv.Handler())
-	defer localTS.Close()
-	mobileTS := httptest.NewServer(srv.MobileHandler())
-	defer mobileTS.Close()
+	localURL, mobileURL := startDualPortTestServer(t, srv, dir)
+	localTS := struct{ URL string }{URL: localURL}
+	mobileTS := struct{ URL string }{URL: mobileURL}
 
 	// 1. Unauthenticated mobile API calls must return 401.
 	for _, tc := range []struct {
@@ -489,7 +520,7 @@ func TestMobileHTTPAuthTOTPLogoutRevokeAllAndUIFSIsolation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("mobile.NewServiceWithClock: %v", err)
 	}
-	listenAddr, err := mobile.ParseListenAddr("127.0.0.1:4319")
+	listenAddr, err := mobile.ParseListenAddr("127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("ParseListenAddr: %v", err)
 	}
@@ -504,10 +535,9 @@ func TestMobileHTTPAuthTOTPLogoutRevokeAllAndUIFSIsolation(t *testing.T) {
 		UIFS:         uiFS,
 	})
 
-	localTS := httptest.NewServer(srv.Handler())
-	defer localTS.Close()
-	mobileTS := httptest.NewServer(srv.MobileHandler())
-	defer mobileTS.Close()
+	localURL, mobileURL := startDualPortTestServer(t, srv, dir)
+	localTS := struct{ URL string }{URL: localURL}
+	mobileTS := struct{ URL string }{URL: mobileURL}
 
 	cli := NewClient(localTS.URL)
 

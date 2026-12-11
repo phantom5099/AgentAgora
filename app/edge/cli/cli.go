@@ -23,13 +23,13 @@ import (
 // 编译期校验 *httpapi.Client 原生满足 Daemon 接口，杜绝组合根手工编写字段拷贝适配器。
 var _ Daemon = (*httpapi.Client)(nil)
 
-// Daemon 定义 CLI 子命令依赖的本地回环守护进程操作集，由 *httpapi.Client 原生实现并支持单测注入替身。
+// Daemon 定义 CLI 子命令依赖的守护进程操作集，由 *httpapi.Client 原生实现并支持单测注入替身。
 type Daemon interface {
-	// BaseURL 返回当前连接的本地守护进程基础 HTTP 地址。
+	// BaseURL 返回当前连接的守护进程基础 HTTP 地址。
 	BaseURL() string
 	// Status 查询守护进程健康状态、运行元数据及活跃房间摘要。
 	Status(ctx context.Context) (httpapi.StatusResponse, error)
-	// Stop 向运行中的本地守护进程发送优雅停机指令。
+	// Stop 向运行中的守护进程发送优雅停机指令。
 	Stop(ctx context.Context) error
 	// ListDrivers 请求守护进程探测全部已注册外部驱动的可用状态。
 	ListDrivers(ctx context.Context) (harness.ListDriversResponse, error)
@@ -79,7 +79,7 @@ type Daemon interface {
 	MobileTOTPDisable(ctx context.Context) (mobile.TOTPStatus, error)
 }
 
-// Hooks 允许测试替换本地回环守护进程的连接发现与自动拉起工厂；零值默认走 httpapi 回环客户端。
+// Hooks 允许测试替换守护进程的连接发现与自动拉起工厂；零值默认走 httpapi 客户端。
 type Hooks struct {
 	// Ensure 可选的守护进程发现与自动拉起替身；留空时默认使用 httpapi.EnsureDaemon。
 	Ensure func(ctx context.Context, dataDir, explicitURL string, port int) (Daemon, error)
@@ -87,7 +87,7 @@ type Hooks struct {
 	Discover func(ctx context.Context, dataDir, explicitURL string) (Daemon, error)
 }
 
-// ensureDaemon 优先调用测试注入的 Ensure 钩子，否则使用默认回环守护客户端自启连接。
+// ensureDaemon 优先调用测试注入的 Ensure 钩子，否则使用默认客户端发现或自启守护进程。
 func (h Hooks) ensureDaemon(ctx context.Context, dataDir, explicitURL string, port int) (Daemon, error) {
 	if h.Ensure != nil {
 		return h.Ensure(ctx, dataDir, explicitURL, port)
@@ -211,7 +211,7 @@ func (c *commonOpts) resolveDataDir() (string, error) {
 	return paths.ResolveDataDir(c.dataDir)
 }
 
-// connect 确保本地守护进程可用并建立连接（生产路径经 httpapi.EnsureDaemon 同步白名单宿主环境）。
+// connect 确保守护进程可用并建立连接（生产路径经 httpapi.EnsureDaemon 同步白名单宿主环境）。
 func (c *commonOpts) connect(ctx context.Context, hooks Hooks) (Daemon, string, error) {
 	dir, err := c.resolveDataDir()
 	if err != nil {

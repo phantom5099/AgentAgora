@@ -33,7 +33,7 @@ func cmdMobile(ctx context.Context, args []string, hooks Hooks) error {
 	}
 }
 
-// connectRunningMobile 仅连接已运行的本地守护进程（不触发静默拉起），用于移动端状态与设备管理。
+// connectRunningMobile 仅连接已运行的守护进程（不触发静默拉起），用于移动端状态与设备管理。
 func connectRunningMobile(ctx context.Context, cm *commonOpts, hooks Hooks) (Daemon, error) {
 	dir, err := cm.resolveDataDir()
 	if err != nil {

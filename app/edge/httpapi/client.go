@@ -1,4 +1,4 @@
-// Package httpapi 的本地回环守护进程发现、按需后台自启、断线自愈 HTTP 客户端与 SSE 实时尾随实现。
+// Package httpapi 的守护进程发现、按需后台自启、断线自愈 HTTP 客户端与 SSE 实时尾随实现。
 package httpapi
 
 import (
@@ -28,7 +28,7 @@ import (
 // maxClientResponseBytes 限制非流式守护响应体的最大读取字节数（16 MiB），防止异常大响应耗尽客户端内存。
 const maxClientResponseBytes = 16 << 20
 
-// RemoteError 保留本地守护进程返回的 HTTP 状态码与结构化错误文案。
+// RemoteError 保留守护进程返回的 HTTP 状态码与结构化错误文案。
 type RemoteError struct {
 	// StatusCode 为守护进程返回的 HTTP 状态码。
 	StatusCode int
@@ -39,11 +39,11 @@ type RemoteError struct {
 // Error 实现 error 接口，返回守护进程的结构化错误描述。
 func (e *RemoteError) Error() string { return e.Message }
 
-// Client 负责与本地回环 AgentAgora 守护进程通信，并支持在守护重启后按需自动重连自愈。
+// Client 负责与 AgentAgora 守护进程通信，并支持在本地守护重启后按需自动重连自愈。
 type Client struct {
 	// mu 保护 baseURL 与 autoHeal 回调的并发读写。
 	mu sync.RWMutex
-	// baseURL 为当前连接的守护进程回环基础地址（无末尾斜杠）。
+	// baseURL 为当前连接的守护进程基础 HTTP 地址（无末尾斜杠）。
 	baseURL string
 	// autoHeal 为拨号失败时触发的守护进程重发现/自启恢复钩子。
 	autoHeal func(ctx context.Context) (string, error)
@@ -55,12 +55,12 @@ type Client struct {
 	waitClient *http.Client
 }
 
-// noRedirect 禁止本地回环 RPC 客户端自动跟随 3xx 重定向，防止 DELETE/POST 被静默降级为 GET 掩盖路径错误。
+// noRedirect 禁止 RPC 客户端自动跟随 3xx 重定向，防止 DELETE/POST 被静默降级为 GET 掩盖路径错误。
 func noRedirect(*http.Request, []*http.Request) error {
 	return http.ErrUseLastResponse
 }
 
-// NewClient 构造指向指定 baseURL 的本地回环 HTTP 客户端。
+// NewClient 构造指向指定 baseURL 的守护进程 HTTP 客户端。
 func NewClient(baseURL string) *Client {
 	return &Client{
 		baseURL:      strings.TrimRight(baseURL, "/"),
@@ -70,7 +70,7 @@ func NewClient(baseURL string) *Client {
 	}
 }
 
-// BaseURL 线程安全地返回当前生效的守护进程回环基础地址。
+// BaseURL 线程安全地返回当前生效的守护进程基础 HTTP 地址。
 func (c *Client) BaseURL() string {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
@@ -84,7 +84,7 @@ func (c *Client) SetAutoHeal(fn func(ctx context.Context) (string, error)) {
 	c.mu.Unlock()
 }
 
-// DiscoverClient 按显式 URL、daemon.json 与默认回环端口顺序探测已运行的本地守护进程，不触发后台拉起。
+// DiscoverClient 按显式 URL、daemon.json 与默认回环端口顺序探测已运行的守护进程，不触发后台拉起。
 func DiscoverClient(ctx context.Context, dataDir, explicitURL string) (*Client, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -127,7 +127,7 @@ func probeHealth(ctx context.Context, cli *Client, timeout time.Duration) error 
 	return cli.Health(hctx)
 }
 
-// EnsureDaemon 发现已运行的本地守护进程，或在未指定显式 URL 时透明后台自启、装配断线自愈钩子，
+// EnsureDaemon 发现已运行的守护进程，或在未指定显式 URL 时透明后台自启本机守护、装配断线自愈钩子，
 // 并尽力同步当前进程的白名单宿主环境变量（非取消错误仅告警不阻断，ctx 取消则立即返回）。
 func EnsureDaemon(ctx context.Context, dataDir, explicitURL string, port int) (*Client, error) {
 	cli, err := ensureDaemonOnce(ctx, dataDir, explicitURL, port)
@@ -297,12 +297,12 @@ func (c *Client) Health(ctx context.Context) error {
 	return c.doJSON(ctx, c.httpClient, http.MethodGet, "/api/v1/health", nil, nil)
 }
 
-// Status 查询本地守护进程的详细运行指标与开放房间列表。
+// Status 查询守护进程的详细运行指标与开放房间列表。
 func (c *Client) Status(ctx context.Context) (StatusResponse, error) {
 	return callGet[StatusResponse](ctx, c, "/api/v1/status")
 }
 
-// Stop 请求本地守护进程执行优雅停机。
+// Stop 请求守护进程执行优雅停机。
 func (c *Client) Stop(ctx context.Context) error {
 	return c.doJSON(ctx, c.httpClient, http.MethodPost, "/api/v1/shutdown", nil, nil)
 }
@@ -312,7 +312,7 @@ func (c *Client) ListDrivers(ctx context.Context) (harness.ListDriversResponse, 
 	return callGet[harness.ListDriversResponse](ctx, c, "/api/v1/drivers")
 }
 
-// SyncEnv 将白名单宿主环境变量同步至本地守护进程；映射为空时直接跳过网络调用。
+// SyncEnv 将白名单宿主环境变量同步至守护进程；映射为空时直接跳过网络调用。
 func (c *Client) SyncEnv(ctx context.Context, env map[string]string) error {
 	if len(env) == 0 {
 		return nil
