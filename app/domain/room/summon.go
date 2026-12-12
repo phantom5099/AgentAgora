@@ -246,7 +246,7 @@ func buildSpawnPrompt(room, handle, cwd, task string) string {
 	return fmt.Sprintf(
 		"You have been summoned into local AgentAgora collaboration room #%s as @%s. "+
 			"Immediately connect to the `agentagora` MCP tools (if tools are deferred/lazy-loaded, search/activate `agentagora` first), "+
-			"call `room_join` with room=%q, handle=%q%s (returns blackboard index `state`), read relevant keys via `room_state(action=\"get\", key=...)` and unread messages, complete the task below, and report back in #%s via `room_post`.\n\nTask:\n%s",
+			"call `room_join` with room=%q, handle=%q%s (returns page 1 of the blackboard index: 16 most recent entries in `state`; if `state_older_count > 0`, jump to older pages via `room_state(action=\"list\", page=2..state_total_pages)` at 32 entries/page), read relevant keys via `room_state(action=\"get\", key=...)` and unread messages, complete the task below, and report back in #%s via `room_post`.\n\nTask:\n%s",
 		room, handle, room, handle, cwdPart, room, strings.TrimSpace(task),
 	)
 }
@@ -271,7 +271,7 @@ func buildManualInvite(room, handle, cwd string) string {
 		cwdHint = fmt.Sprintf(" (cwd: %s)", cwd)
 	}
 	return fmt.Sprintf(
-		"Join AgentAgora room %q with handle %q%s using the `agentagora` MCP tools (`room_join`, which returns the blackboard index), read queued messages and relevant keys via `room_state(action=\"get\", key=...)`, and collaborate in the room.",
+		"Join AgentAgora room %q with handle %q%s using the `agentagora` MCP tools (`room_join`, which returns page 1 of the blackboard index: 16 most recent entries; if `state_older_count > 0`, jump to older pages via `room_state(action=\"list\", page=2..state_total_pages)` at 32 entries/page), read queued messages and relevant keys via `room_state(action=\"get\", key=...)`, and collaborate in the room.",
 		room, handle, cwdHint,
 	)
 }

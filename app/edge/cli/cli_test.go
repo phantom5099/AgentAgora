@@ -3,6 +3,9 @@ package cli_test
 import (
 	"context"
 	"errors"
+	"io"
+	"os"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -20,6 +23,7 @@ type stubDaemon struct {
 	syncEnvErr          error
 	closeInactiveCalled bool
 	closeInactiveResp   room.CloseInactiveResponse
+	detailReq           room.DetailRequest
 	detailResp          room.DetailResponse
 	waitResp            room.WaitResponse
 	mobileStatusCalled  bool
@@ -57,7 +61,8 @@ func (s *stubDaemon) CloseInactive(context.Context) (room.CloseInactiveResponse,
 func (s *stubDaemon) Who(context.Context, room.WhoRequest) (room.WhoResponse, error) {
 	return room.WhoResponse{}, nil
 }
-func (s *stubDaemon) Detail(context.Context, room.DetailRequest) (room.DetailResponse, error) {
+func (s *stubDaemon) Detail(_ context.Context, req room.DetailRequest) (room.DetailResponse, error) {
+	s.detailReq = req
 	return s.detailResp, nil
 }
 func (s *stubDaemon) Post(context.Context, room.PostRequest) (room.PostResponse, error) {
@@ -168,6 +173,13 @@ func TestDriversFallbackAndDetailModes(t *testing.T) {
 	stub := &stubDaemon{
 		detailResp: room.DetailResponse{
 			Room: room.Room{Name: "dev", Seq: 1, Topic: "sync"},
+			State: []room.StateMeta{
+				{Key: "plan", Summary: "current plan", SizeBytes: 42, Lines: 3, Version: 2, UpdatedSeq: 20},
+			},
+			StatePage:       1,
+			StateTotalPages: 2,
+			StateTotal:      20,
+			StateOlderCount: 4,
 		},
 	}
 	hooks := cli.Hooks{
@@ -179,12 +191,42 @@ func TestDriversFallbackAndDetailModes(t *testing.T) {
 		},
 	}
 
-	// Detail supports both human summary and --json without error.
-	if err := cli.RunContext(t.Context(), []string{"detail", "--data-dir", dir, "dev"}, hooks); err != nil {
-		t.Fatalf("detail text mode: %v", err)
+	// Detail supports both human summary (including paginated state header + older footer) and --json.
+	origStdout := os.Stdout
+	rPipe, wPipe, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe: %v", err)
 	}
-	if err := cli.RunContext(t.Context(), []string{"detail", "--data-dir", dir, "--json", "dev"}, hooks); err != nil {
-		t.Fatalf("detail json mode: %v", err)
+	os.Stdout = wPipe
+	runErr := cli.RunContext(t.Context(), []string{"detail", "--data-dir", dir, "dev"}, hooks)
+	_ = wPipe.Close()
+	os.Stdout = origStdout
+	outBytes, readErr := io.ReadAll(rPipe)
+	_ = rPipe.Close()
+	if runErr != nil {
+		t.Fatalf("detail text mode: %v", runErr)
+	}
+	if readErr != nil {
+		t.Fatalf("read captured stdout: %v", readErr)
+	}
+	outText := string(outBytes)
+	for _, want := range []string{
+		"State keys (20, page 1/2)",
+		"seq=20",
+		"... and 4 older state key(s) (next: --state-page 2, 32/page)",
+	} {
+		if !strings.Contains(outText, want) {
+			t.Fatalf("detail output missing %q:\n%s", want, outText)
+		}
+	}
+	if stub.detailReq.StatePage == nil || *stub.detailReq.StatePage != 1 {
+		t.Fatalf("expected default detail --state-page=1, got %+v", stub.detailReq.StatePage)
+	}
+	if err := cli.RunContext(t.Context(), []string{"detail", "--data-dir", dir, "--state-page", "2", "--json", "dev"}, hooks); err != nil {
+		t.Fatalf("detail json mode with --state-page 2: %v", err)
+	}
+	if stub.detailReq.StatePage == nil || *stub.detailReq.StatePage != 2 {
+		t.Fatalf("expected detail --state-page=2 forwarded, got %+v", stub.detailReq.StatePage)
 	}
 
 	// Drivers falls back cleanly to local in-process probe when both Discover and Ensure fail without --url.

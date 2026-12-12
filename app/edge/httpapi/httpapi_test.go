@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -402,7 +403,7 @@ func TestWebUIEndpointsPaginationSSESyncAndCSRF(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GET detail page 1: %v", err)
 	}
-	var view1 room.DetailResponse
+	var view1 room.ConsoleDetailResponse
 	_ = json.NewDecoder(page1Resp.Body).Decode(&view1)
 	_ = page1Resp.Body.Close()
 	if !view1.HasMoreHistory || len(view1.RecentMessages) != 2 || view1.RecentMessages[0].Seq != 3 || view1.RecentMessages[1].Seq != 4 || view1.ActiveWakes == nil {
@@ -411,8 +412,10 @@ func TestWebUIEndpointsPaginationSSESyncAndCSRF(t *testing.T) {
 	if len(view1.Events) != 1 || view1.Events[0].Handle != "a" || view1.Events[0].Kind != "left" || view1.Events[0].AfterSeq != 4 {
 		t.Fatalf("expected leave event in page 1 detail view, got %+v", view1.Events)
 	}
-	if len(view1.State) != 2 || view1.State[1].Key != "plan" || view1.State[1].Summary != "接口计划" || view1.State[1].Lines != 2 || view1.State[1].SizeBytes != len("v1\nv2") {
-		t.Fatalf("expected lightweight StateMeta in GET detail view, got %+v", view1.State)
+	if len(view1.State) != 2 ||
+		view1.State[0].Key != "docs/api spec" || view1.State[1].Key != "plan" ||
+		view1.State[1].Summary != "接口计划" || view1.State[1].Lines != 2 || view1.State[1].SizeBytes != len("v1\nv2") {
+		t.Fatalf("expected newest-first lightweight StateMeta in GET console detail view, got state=%+v", view1.State)
 	}
 
 	// Verify GET /api/v1/rooms/{room}/state?key=... returns full single entry (including slash/space keys), 404 on missing, 400 on empty key.
@@ -509,5 +512,72 @@ func TestWebUIEndpointsPaginationSSESyncAndCSRF(t *testing.T) {
 	activeDetail, err := cli.Detail(ctx, room.DetailRequest{Room: "active-http"})
 	if err != nil || activeDetail.Room.Closed {
 		t.Fatalf("expected active-http to remain open after CloseInactive, err=%v closed=%v", err, activeDetail.Room.Closed)
+	}
+}
+
+func TestHTTPConsoleDetailAllStateAndStrictStatePagination(t *testing.T) {
+	ts, _ := newTestHTTPServer(t)
+	cli := httpapi.NewClient(ts.URL)
+	ctx := t.Context()
+
+	for i := 1; i <= 50; i++ {
+		if _, err := cli.State(ctx, room.StateRequest{
+			Room: "idx-paged", Handle: "a", Action: "set", Key: fmt.Sprintf("k%02d", i), Value: "v",
+		}); err != nil {
+			t.Fatalf("seed idx-paged k%02d: %v", i, err)
+		}
+	}
+
+	// 1. Web Console GET /api/v1/rooms/{room} returns ALL 50 lightweight entries newest-first (no pagination cutoff).
+	consoleResp, err := http.Get(ts.URL + "/api/v1/rooms/idx-paged")
+	if err != nil {
+		t.Fatalf("GET console detail: %v", err)
+	}
+	var consoleView room.ConsoleDetailResponse
+	_ = json.NewDecoder(consoleResp.Body).Decode(&consoleView)
+	_ = consoleResp.Body.Close()
+	if consoleResp.StatusCode != http.StatusOK || len(consoleView.State) != 50 || consoleView.State[0].Key != "k50" || consoleView.State[49].Key != "k01" {
+		t.Fatalf("unexpected Web console detail state: status=%d len=%d", consoleResp.StatusCode, len(consoleView.State))
+	}
+
+	// 2. Removed GET /api/v1/rooms/{room}/state/index must NOT exist (404).
+	removedIdxResp, err := http.Get(ts.URL + "/api/v1/rooms/idx-paged/state/index")
+	if err != nil {
+		t.Fatalf("GET removed state/index: %v", err)
+	}
+	_ = removedIdxResp.Body.Close()
+	if removedIdxResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 for removed GET /state/index, got %d", removedIdxResp.StatusCode)
+	}
+
+	// 3. CLI / Agent RPC POST /api/v1/rooms/detail & POST /api/v1/rooms/state enforce fixed 16 / 32 page numbers.
+	p2, p3 := 2, 3
+	det1, err := cli.Detail(ctx, room.DetailRequest{Room: "idx-paged"})
+	if err != nil || len(det1.State) != 16 || det1.StatePage != 1 || det1.StateTotalPages != 3 || det1.StateTotal != 50 || det1.StateOlderCount != 34 || det1.State[0].Key != "k50" || det1.State[15].Key != "k35" {
+		t.Fatalf("unexpected RPC detail page 1: err=%v resp=%+v", err, det1)
+	}
+	det2, err := cli.Detail(ctx, room.DetailRequest{Room: "idx-paged", StatePage: &p2})
+	if err != nil || len(det2.State) != 32 || det2.StatePage != 2 || det2.StateTotalPages != 3 || det2.StateTotal != 50 || det2.StateOlderCount != 2 || det2.State[0].Key != "k34" || det2.State[31].Key != "k03" {
+		t.Fatalf("unexpected RPC detail page 2: err=%v resp=%+v", err, det2)
+	}
+	st3, err := cli.State(ctx, room.StateRequest{Room: "idx-paged", Action: "list", Page: &p3})
+	if err != nil || len(st3.Entries) != 2 || st3.Page != 3 || st3.TotalPages != 3 || st3.TotalCount != 50 || st3.OlderCount != 0 || st3.Entries[0].Key != "k02" || st3.Entries[1].Key != "k01" {
+		t.Fatalf("unexpected RPC state page 3: err=%v resp=%+v", err, st3)
+	}
+
+	// 4. POST /api/v1/rooms/state strictly rejects removed fields (limit / before_seq) and non-positive page.
+	for _, removedPayload := range []string{
+		`{"room":"idx-paged","action":"list","limit":50}`,
+		`{"room":"idx-paged","action":"list","before_seq":10}`,
+		`{"room":"idx-paged","action":"list","page":0}`,
+	} {
+		pr, perr := http.Post(ts.URL+"/api/v1/rooms/state", "application/json", strings.NewReader(removedPayload))
+		if perr != nil {
+			t.Fatalf("POST %s: %v", removedPayload, perr)
+		}
+		_ = pr.Body.Close()
+		if pr.StatusCode != http.StatusBadRequest {
+			t.Fatalf("expected 400 for invalid payload %s, got %d", removedPayload, pr.StatusCode)
+		}
 	}
 }

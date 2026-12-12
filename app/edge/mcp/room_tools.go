@@ -122,7 +122,7 @@ type roomStateInput struct {
 	// Handle 为操作者句柄，在写入时记为 updated_by。
 	Handle string `json:"handle,omitempty" jsonschema:"Your handle (recorded as updated_by on set)"`
 	// Action 为操作类型（list 默认、get、set 或 delete）。
-	Action string `json:"action,omitempty" jsonschema:"'list' (default, returns lightweight index without values), 'get' (read one key's value with optional line slicing), 'set', or 'delete'"`
+	Action string `json:"action,omitempty" jsonschema:"'list' (default, returns lightweight index newest-first without values: page 1 returns the 16 most recent entries, page 2+ returns 32 entries per page), 'get' (read one key's value with optional line slicing), 'set', or 'delete'"`
 	// Key 为黑板条目键名；get/set/delete 必填，list 禁止传入。
 	Key string `json:"key,omitempty" jsonschema:"State key (e.g. 'goal', 'plan', 'contracts'). Required for 'get', 'set', and 'delete'; omit for 'list'."`
 	// Summary 为 set 模式可选填写的简短摘要（允许为空，上限 512 字节）。
@@ -135,6 +135,8 @@ type roomStateInput struct {
 	StartLine int `json:"start_line,omitempty" jsonschema:"Optional 1-based starting line for action='get' (default 1)"`
 	// MaxLines 为 get 模式可选的单次最大返回行数（0 或省略表示返回至文末）。
 	MaxLines int `json:"max_lines,omitempty" jsonschema:"Optional max lines to return for action='get' (omit or 0 for full content to end)"`
+	// Page 为 list 模式可选的 1-based 页码（省略或 1 为最近 16 条，2 及以上每页固定 32 条）。
+	Page *int `json:"page,omitempty" jsonschema:"Optional 1-based page number for action='list' (omitted or 1: 16 most recent entries; page >= 2: 32 entries per page)"`
 }
 
 // roomSummonInput 定义 room_summon 工具的跨宿主召入入参。
@@ -177,7 +179,7 @@ func (i *Instance) registerRoomTools() {
 
 	sdkmcp.AddTool(i.Server, &sdkmcp.Tool{
 		Name:        "room_join",
-		Description: "Join, create, or reopen a collaboration room with your handle and workspace metadata. Returns daemon_version, lightweight blackboard index (keys, summaries, sizes), peers, and recent messages.",
+		Description: "Join, create, or reopen a collaboration room with your handle and workspace metadata. Returns daemon_version, page 1 of lightweight blackboard indexes (fixed 16 most recent, with state_page, state_total_pages, state_total, state_older_count; use room_state(action='list', page=2..state_total_pages) for older pages at fixed 32 entries/page), peers, and recent messages.",
 		Annotations: localWriteAnn("Join or create room", true),
 	}, func(ctx context.Context, req *sdkmcp.CallToolRequest, in roomJoinInput) (*sdkmcp.CallToolResult, room.JoinResponse, error) {
 		sessID := i.sessionIDFor(req)
@@ -324,7 +326,7 @@ func (i *Instance) registerRoomTools() {
 
 	sdkmcp.AddTool(i.Server, &sdkmcp.Tool{
 		Name:        "room_state",
-		Description: "List lightweight blackboard indexes (action='list'), read a single key (action='get', full content by default with optional start_line/max_lines slicing), write with optional summary and optimistic version lock (action='set', returns lightweight meta), or delete a key (action='delete').",
+		Description: "List paginated lightweight blackboard indexes newest-first (action='list': page 1 returns 16 most recent entries, page >= 2 returns 32 entries per page, with page/total_pages/total_count/older_count), read a single key (action='get', full content by default with optional start_line/max_lines slicing), write with optional summary and optimistic version lock (action='set', returns lightweight meta), or delete a key (action='delete').",
 		Annotations: localWriteAnn("Read or update room shared blackboard", false),
 	}, func(ctx context.Context, req *sdkmcp.CallToolRequest, in roomStateInput) (*sdkmcp.CallToolResult, room.StateResponse, error) {
 		sessID := i.sessionIDFor(req)
@@ -342,6 +344,7 @@ func (i *Instance) registerRoomTools() {
 			ExpectedVersion: in.ExpectedVersion,
 			StartLine:       in.StartLine,
 			MaxLines:        in.MaxLines,
+			Page:            in.Page,
 		})
 		return nil, resp, err
 	})
