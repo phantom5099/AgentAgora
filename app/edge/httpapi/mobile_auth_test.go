@@ -254,6 +254,18 @@ func TestMobileDualPortSecurityMatrixAndSSERevocation(t *testing.T) {
 	if stateResp.StatusCode != http.StatusOK || mobEntry.Value != "mobile body" || mobEntry.Summary != "移动端可见摘要" {
 		t.Fatalf("authenticated mobile GET state entry = %d %+v, want 200 with body", stateResp.StatusCode, mobEntry)
 	}
+	detReq, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, mobileTS.URL+"/api/v1/rooms/demo", nil)
+	detReq.AddCookie(sessionCookie)
+	detResp, err := http.DefaultClient.Do(detReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mobDet room.ConsoleDetailResponse
+	_ = json.NewDecoder(detResp.Body).Decode(&mobDet)
+	_ = detResp.Body.Close()
+	if detResp.StatusCode != http.StatusOK || len(mobDet.State) != 1 || mobDet.State[0].Key != "plan" {
+		t.Fatalf("authenticated mobile GET console detail = %d %+v, want 200 with 1 state entry", detResp.StatusCode, mobDet)
+	}
 
 	postReq, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, mobileTS.URL+"/api/v1/rooms/post",
 		strings.NewReader(`{"room":"demo","handle":"human","body":"hi","wake":false}`))
@@ -586,8 +598,8 @@ func TestMobileHTTPAuthTOTPLogoutRevokeAllAndUIFSIsolation(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = rootResp.Body.Close()
-	if rootResp.StatusCode != http.StatusOK {
-		t.Fatalf("GET / on mobile port with UIFS = %d, want 200", rootResp.StatusCode)
+	if rootResp.StatusCode != http.StatusOK || rootResp.Header.Get("Cache-Control") != "no-cache" {
+		t.Fatalf("GET / on mobile port with UIFS = %d (Cache-Control=%q), want 200 with no-cache", rootResp.StatusCode, rootResp.Header.Get("Cache-Control"))
 	}
 	for _, tc := range []struct {
 		method string

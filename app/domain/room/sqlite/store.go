@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -94,6 +95,7 @@ CREATE TABLE IF NOT EXISTS rooms (
 	name TEXT PRIMARY KEY,
 	topic TEXT NOT NULL DEFAULT '',
 	seq INTEGER NOT NULL DEFAULT 0,
+	state_seq INTEGER NOT NULL DEFAULT 0,
 	max_hops INTEGER NOT NULL DEFAULT 20,
 	consecutive_wakes INTEGER NOT NULL DEFAULT 0,
 	closed INTEGER NOT NULL DEFAULT 0,
@@ -158,6 +160,7 @@ CREATE TABLE IF NOT EXISTS room_state (
 	summary TEXT NOT NULL DEFAULT '',
 	value TEXT NOT NULL,
 	version INTEGER NOT NULL DEFAULT 1,
+	updated_seq INTEGER NOT NULL DEFAULT 0,
 	updated_by TEXT NOT NULL DEFAULT '',
 	updated_at TEXT NOT NULL,
 	PRIMARY KEY (room, key),
@@ -171,15 +174,115 @@ CREATE TABLE IF NOT EXISTS room_state (
 	migrations := []struct {
 		table, column, def string
 	}{
+		{"rooms", "state_seq", "INTEGER NOT NULL DEFAULT 0"},
 		{"members", "left_at", "TEXT NOT NULL DEFAULT ''"},
 		{"members", "leave_reason", "TEXT NOT NULL DEFAULT ''"},
 		{"messages", "receipts_json", "TEXT NOT NULL DEFAULT '[]'"},
 		{"room_state", "summary", "TEXT NOT NULL DEFAULT ''"},
+		{"room_state", "updated_seq", "INTEGER NOT NULL DEFAULT 0"},
 	}
 	for _, m := range migrations {
 		if err := s.ensureColumn(ctx, m.table, m.column, m.def); err != nil {
 			return err
 		}
+	}
+	if _, err := s.db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_room_state_room_seq ON room_state(room, updated_seq DESC)`); err != nil {
+		return fmt.Errorf("create idx_room_state_room_seq: %w", err)
+	}
+	if err := s.backfillStateSeq(ctx); err != nil {
+		return err
+	}
+	return nil
+}
+
+// backfillStateSeq 在单一写事务内按真实 updated_at 时间顺序幂等回填存量黑板的单调 updated_seq，并同步各房间的 state_seq 水位。
+func (s *Store) backfillStateSeq(ctx context.Context) error {
+	// stateSeqSeed 保存存量未编号黑板行排序所需的最小字段快照。
+	type stateSeqSeed struct {
+		// key 为黑板条目键名。
+		key string
+		// updatedAt 为解析后的真实 UTC 时间戳，避免 RFC3339Nano 变长文本字典序错排。
+		updatedAt time.Time
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin backfill state_seq tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	// 先在事务开头执行水位对齐写语句，在读取存量快照前获取 SQLite 写锁，避免多进程冷启动 TOCTOU 覆盖已编号行。
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE rooms
+		SET state_seq = COALESCE((SELECT MAX(updated_seq) FROM room_state WHERE room_state.room = rooms.name), 0)
+		WHERE state_seq < COALESCE((SELECT MAX(updated_seq) FROM room_state WHERE room_state.room = rooms.name), 0)
+	`); err != nil {
+		return fmt.Errorf("sync rooms.state_seq watermark: %w", err)
+	}
+
+	rows, err := tx.QueryContext(ctx, `
+		SELECT room, key, updated_at
+		FROM room_state
+		WHERE updated_seq <= 0
+	`)
+	if err != nil {
+		return fmt.Errorf("query unsequenced room_state: %w", err)
+	}
+	byRoom := make(map[string][]stateSeqSeed)
+	for rows.Next() {
+		var rn, key, updatedAtStr string
+		if err := rows.Scan(&rn, &key, &updatedAtStr); err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("scan unsequenced room_state: %w", err)
+		}
+		byRoom[rn] = append(byRoom[rn], stateSeqSeed{
+			key:       key,
+			updatedAt: parseTime(updatedAtStr),
+		})
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return fmt.Errorf("iterate unsequenced room_state: %w", err)
+	}
+	if err := rows.Close(); err != nil {
+		return fmt.Errorf("close unsequenced room_state: %w", err)
+	}
+
+	if len(byRoom) > 0 {
+		roomNames := make([]string, 0, len(byRoom))
+		for rn := range byRoom {
+			roomNames = append(roomNames, rn)
+		}
+		slices.Sort(roomNames)
+
+		for _, rn := range roomNames {
+			var nextSeq int64
+			if err := tx.QueryRowContext(ctx, `SELECT state_seq FROM rooms WHERE name = ?`, rn).Scan(&nextSeq); err != nil {
+				return fmt.Errorf("read rooms.state_seq for %q: %w", rn, err)
+			}
+			unsequenced := byRoom[rn]
+			slices.SortFunc(unsequenced, func(a, b stateSeqSeed) int {
+				if cmp := a.updatedAt.Compare(b.updatedAt); cmp != 0 {
+					return cmp
+				}
+				return strings.Compare(a.key, b.key)
+			})
+			for _, item := range unsequenced {
+				nextSeq++
+				if _, err := tx.ExecContext(ctx, `
+					UPDATE room_state SET updated_seq = ? WHERE room = ? AND key = ? AND updated_seq <= 0
+				`, nextSeq, rn, item.key); err != nil {
+					return fmt.Errorf("backfill room_state.updated_seq for %q/%q: %w", rn, item.key, err)
+				}
+			}
+			if _, err := tx.ExecContext(ctx, `UPDATE rooms SET state_seq = ? WHERE name = ? AND state_seq < ?`, nextSeq, rn, nextSeq); err != nil {
+				return fmt.Errorf("update rooms.state_seq for %q: %w", rn, err)
+			}
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit backfill state_seq tx: %w", err)
 	}
 	return nil
 }

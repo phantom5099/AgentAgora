@@ -1,4 +1,4 @@
-// 本文件实现房间共享黑板键值对（含轻量目录索引、摘要字段与乐观锁版本校验）的 SQLite 持久化操作。
+// 本文件实现房间共享黑板键值对（含单调 updated_seq 固定页码分页索引、摘要字段与乐观锁版本校验）的 SQLite 持久化操作。
 package sqlite
 
 import (
@@ -30,28 +30,99 @@ func measureStateValue(value string) (int, int) {
 	return len(value), lines
 }
 
-// ListStateMeta 按键名字典序升序列出指定房间共享黑板的轻量目录索引（不含正文 Value）。
-func (s *Store) ListStateMeta(ctx context.Context, rn room.RoomName) ([]room.StateMeta, error) {
-	rows, err := s.db.QueryContext(ctx, `
-		SELECT room, key, summary,`+stateMetricSelect+`, version, updated_by, updated_at
-		FROM room_state WHERE room = ? ORDER BY key ASC
-	`, rn.String())
+// ListStateMeta 按 updated_seq 倒序列出指定房间共享黑板的轻量目录索引（不含正文 Value）：
+// 当 q.IsAll() 为真时返回全部轻量条目（供 Web 控制台）；否则按固定分页（第 1 页 16 条，第 2 页起每页 32 条）返回当前页及统计计数。
+func (s *Store) ListStateMeta(ctx context.Context, rn room.RoomName, q room.StateQuery) (room.StateMetaPage, error) {
+	roomStr := rn.String()
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
-		return nil, err
+		return room.StateMetaPage{}, err
 	}
-	defer func() { _ = rows.Close() }()
+	defer func() { _ = tx.Rollback() }()
 
-	var out []room.StateMeta
+	var (
+		rows       *sql.Rows
+		page       = 1
+		totalPages = 1
+		totalCount int
+		offset     int
+	)
+	if q.IsAll() {
+		rows, err = tx.QueryContext(ctx, `
+			SELECT room, key, summary,`+stateMetricSelect+`, version, updated_seq, updated_by, updated_at
+			FROM room_state
+			WHERE room = ?
+			ORDER BY updated_seq DESC
+		`, roomStr)
+	} else {
+		page = q.Page()
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM room_state WHERE room = ?`, roomStr).Scan(&totalCount); err != nil {
+			return room.StateMetaPage{}, err
+		}
+		totalPages = room.StateTotalPages(totalCount)
+		if totalCount == 0 || page > totalPages {
+			return room.StateMetaPage{
+				Entries:    []room.StateMeta{},
+				Page:       page,
+				TotalPages: totalPages,
+				TotalCount: totalCount,
+				OlderCount: 0,
+			}, nil
+		}
+		var limit int
+		limit, offset = room.StatePageWindow(page)
+		rows, err = tx.QueryContext(ctx, `
+			SELECT room, key, summary,`+stateMetricSelect+`, version, updated_seq, updated_by, updated_at
+			FROM room_state
+			WHERE room = ?
+			ORDER BY updated_seq DESC
+			LIMIT ? OFFSET ?
+		`, roomStr, limit, offset)
+	}
+	if err != nil {
+		return room.StateMetaPage{}, err
+	}
+
+	var entries []room.StateMeta
 	for rows.Next() {
 		var m room.StateMeta
 		var updatedAt string
-		if err := rows.Scan(&m.Room, &m.Key, &m.Summary, &m.SizeBytes, &m.Lines, &m.Version, &m.UpdatedBy, &updatedAt); err != nil {
-			return nil, err
+		if err := rows.Scan(&m.Room, &m.Key, &m.Summary, &m.SizeBytes, &m.Lines, &m.Version, &m.UpdatedSeq, &m.UpdatedBy, &updatedAt); err != nil {
+			_ = rows.Close()
+			return room.StateMetaPage{}, err
 		}
 		m.UpdatedAt = parseTime(updatedAt)
-		out = append(out, m)
+		entries = append(entries, m)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return room.StateMetaPage{}, err
+	}
+	if err := rows.Close(); err != nil {
+		return room.StateMetaPage{}, err
+	}
+	if entries == nil {
+		entries = []room.StateMeta{}
+	}
+
+	if q.IsAll() {
+		totalCount = len(entries)
+		return room.StateMetaPage{
+			Entries:    entries,
+			Page:       1,
+			TotalPages: 1,
+			TotalCount: totalCount,
+			OlderCount: 0,
+		}, nil
+	}
+	olderCount := max(0, totalCount-(offset+len(entries)))
+	return room.StateMetaPage{
+		Entries:    entries,
+		Page:       page,
+		TotalPages: totalPages,
+		TotalCount: totalCount,
+		OlderCount: olderCount,
+	}, nil
 }
 
 // GetState 读取指定房间共享黑板中的单个键完整条目，不存在时返回 room.ErrStateNotFound。
@@ -59,9 +130,9 @@ func (s *Store) GetState(ctx context.Context, rn room.RoomName, key string) (roo
 	var e room.StateEntry
 	var updatedAt string
 	err := s.db.QueryRowContext(ctx, `
-		SELECT room, key, summary, value,`+stateMetricSelect+`, version, updated_by, updated_at
+		SELECT room, key, summary, value,`+stateMetricSelect+`, version, updated_seq, updated_by, updated_at
 		FROM room_state WHERE room = ? AND key = ?
-	`, rn.String(), key).Scan(&e.Room, &e.Key, &e.Summary, &e.Value, &e.SizeBytes, &e.Lines, &e.Version, &e.UpdatedBy, &updatedAt)
+	`, rn.String(), key).Scan(&e.Room, &e.Key, &e.Summary, &e.Value, &e.SizeBytes, &e.Lines, &e.Version, &e.UpdatedSeq, &e.UpdatedBy, &updatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return room.StateEntry{}, room.ErrStateNotFound
 	}
@@ -72,7 +143,7 @@ func (s *Store) GetState(ctx context.Context, rn room.RoomName, key string) (roo
 	return e, nil
 }
 
-// SetState 在单事务内校验可选的乐观锁期望版本、覆盖写入正文与摘要并递增版本号，冲突时返回 room.ErrVersionConflict。
+// SetState 在单事务内校验可选乐观锁版本、递增房内单调 updated_seq、覆盖写入正文与摘要并返回轻量元信息，冲突时返回 room.ErrVersionConflict。
 func (s *Store) SetState(ctx context.Context, rn room.RoomName, key, value, summary string, updatedBy room.Handle, expectedVersion *int64) (room.StateMeta, error) {
 	roomStr := rn.String()
 	updatedByStr := updatedBy.String()
@@ -100,24 +171,30 @@ func (s *Store) SetState(ctx context.Context, rn room.RoomName, key, value, summ
 		return room.StateMeta{}, fmt.Errorf("%w: key %q has version %d, expected %d", room.ErrVersionConflict, key, curVersion, *expectedVersion)
 	}
 
+	var curRoomStateSeq int64
+	if err := tx.QueryRowContext(ctx, `SELECT state_seq FROM rooms WHERE name = ?`, roomStr).Scan(&curRoomStateSeq); err != nil {
+		return room.StateMeta{}, err
+	}
+	nextStateSeq := curRoomStateSeq + 1
+
 	now := time.Now().UTC()
 	nowStr := fmtTime(now)
 	nextVersion := curVersion + 1
 	if !exists {
 		_, err = tx.ExecContext(ctx, `
-			INSERT INTO room_state (room, key, summary, value, version, updated_by, updated_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?)
-		`, roomStr, key, summary, value, nextVersion, updatedByStr, nowStr)
+			INSERT INTO room_state (room, key, summary, value, version, updated_seq, updated_by, updated_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+		`, roomStr, key, summary, value, nextVersion, nextStateSeq, updatedByStr, nowStr)
 	} else {
 		_, err = tx.ExecContext(ctx, `
-			UPDATE room_state SET summary = ?, value = ?, version = ?, updated_by = ?, updated_at = ?
+			UPDATE room_state SET summary = ?, value = ?, version = ?, updated_seq = ?, updated_by = ?, updated_at = ?
 			WHERE room = ? AND key = ?
-		`, summary, value, nextVersion, updatedByStr, nowStr, roomStr, key)
+		`, summary, value, nextVersion, nextStateSeq, updatedByStr, nowStr, roomStr, key)
 	}
 	if err != nil {
 		return room.StateMeta{}, err
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE rooms SET updated_at = ? WHERE name = ?`, nowStr, roomStr); err != nil {
+	if _, err := tx.ExecContext(ctx, `UPDATE rooms SET state_seq = ?, updated_at = ? WHERE name = ?`, nextStateSeq, nowStr, roomStr); err != nil {
 		return room.StateMeta{}, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -125,14 +202,15 @@ func (s *Store) SetState(ctx context.Context, rn room.RoomName, key, value, summ
 	}
 	sizeBytes, lines := measureStateValue(value)
 	return room.StateMeta{
-		Room:      roomStr,
-		Key:       key,
-		Summary:   summary,
-		SizeBytes: sizeBytes,
-		Lines:     lines,
-		Version:   nextVersion,
-		UpdatedBy: updatedByStr,
-		UpdatedAt: now,
+		Room:       roomStr,
+		Key:        key,
+		Summary:    summary,
+		SizeBytes:  sizeBytes,
+		Lines:      lines,
+		Version:    nextVersion,
+		UpdatedSeq: nextStateSeq,
+		UpdatedBy:  updatedByStr,
+		UpdatedAt:  now,
 	}, nil
 }
 

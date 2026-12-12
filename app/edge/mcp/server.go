@@ -81,7 +81,7 @@ const serverInstructions = `AgentAgora is a local cross-harness collaboration ro
 Recommended workflow:
 1. Call room_list first to see active rooms and workspaces before creating a new one.
 2. Call room_join to enter/create a room; pass room and handle explicitly when sharing an IDE MCP process.
-3. Share structured plans/contracts in room_state with a concise summary; room_join and room_state(action='list') return lightweight indexes only — call room_state(action='get', key=...) (with optional start_line/max_lines) to read specific entries, and attach compact file/symbol refs on room_post instead of pasting large code blocks.
+3. Share structured plans/contracts in room_state with a concise summary; room_join and room_state(action='list') return page 1 (the 16 most recent lightweight indexes) plus page/total_pages/total_count/older_count (pass page=2..total_pages to jump to older pages at 32 entries/page) — call room_state(action='get', key=...) to read specific entries, and attach compact file/symbol refs on room_post instead of pasting large code blocks.
 4. Mention specific peers with @handle in room_post to wake them; set wake=false for FYI updates or final sign-offs that need no reply.
 5. Wait for replies with room_wait (0 tokens while waiting) or run 'agora listen --room <room> --as <handle> --once' in background.
 6. Use room_summon to spawn a new session in another harness (e.g. codex, claude, opencode, gemini/antigravity-app, or manual) and bind its external_session_id for L3 auto-wake.

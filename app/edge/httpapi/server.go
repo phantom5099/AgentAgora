@@ -344,10 +344,16 @@ func (s *Server) mobileRoutes() http.Handler {
 	return http.NewCrossOriginProtection().Handler(mux)
 }
 
-// mountUI 在目标路由表根路径挂载内嵌 Web 控制台静态资源或构建缺失提示页。
+// mountUI 在目标路由表根路径挂载内嵌 Web 控制台静态资源或构建缺失提示页，并对 HTML 入口禁止浏览器缓存以防升级滞留旧版前端。
 func (s *Server) mountUI(mux *http.ServeMux) {
 	if s.opts.UIFS != nil {
-		mux.Handle("/", http.FileServerFS(s.opts.UIFS))
+		fsHandler := http.FileServerFS(s.opts.UIFS)
+		mux.Handle("/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/" || strings.HasSuffix(r.URL.Path, ".html") {
+				w.Header().Set("Cache-Control", "no-cache")
+			}
+			fsHandler.ServeHTTP(w, r)
+		}))
 		return
 	}
 	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, _ *http.Request) {
@@ -386,7 +392,9 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) error {
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
 	defer func() { _ = r.Body.Close() }()
-	if err := json.NewDecoder(r.Body).Decode(dst); err != nil {
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
 		if errors.Is(err, io.EOF) {
 			return nil
 		}
@@ -556,24 +564,34 @@ func parsePositiveIntQuery(r *http.Request, name string, defaultVal int) (int, e
 	return n, nil
 }
 
-// handleGetRoomDetail 返回指定房间的完整详情快照，支持按 before_seq 与 limit 向上分页并附带活跃唤醒信息。
+// parseOptionalPositiveInt64Query 解析可选的正 64 位整数查询参数；留空返回 (0, false, nil)，合法正整数返回 (n, true, nil)，非法或非正整数返回 ErrInvalidArgument。
+func parseOptionalPositiveInt64Query(r *http.Request, name string) (int64, bool, error) {
+	raw := strings.TrimSpace(r.URL.Query().Get(name))
+	if raw == "" {
+		return 0, false, nil
+	}
+	n, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || n <= 0 {
+		return 0, false, fmt.Errorf("%w: invalid %s %q", room.ErrInvalidArgument, name, raw)
+	}
+	return n, true, nil
+}
+
+// handleGetRoomDetail 返回面向 Web 控制台的房间详情快照，支持消息按 before_seq/limit 向上翻页并返回全量轻量黑板索引。
 func (s *Server) handleGetRoomDetail(w http.ResponseWriter, r *http.Request) {
-	q := r.URL.Query()
 	limit, err := parsePositiveIntQuery(r, "limit", 50)
 	if err != nil {
 		writeErr(w, err)
 		return
 	}
 	var beforePtr *int64
-	if rawBefore := strings.TrimSpace(q.Get("before_seq")); rawBefore != "" {
-		n, perr := strconv.ParseInt(rawBefore, 10, 64)
-		if perr != nil || n <= 0 {
-			writeErr(w, fmt.Errorf("%w: invalid before_seq %q", room.ErrInvalidArgument, rawBefore))
-			return
-		}
-		beforePtr = &n
+	if beforeSeq, ok, err := parseOptionalPositiveInt64Query(r, "before_seq"); err != nil {
+		writeErr(w, err)
+		return
+	} else if ok {
+		beforePtr = &beforeSeq
 	}
-	resp, err := s.rooms.Detail(r.Context(), room.DetailRequest{
+	resp, err := s.rooms.ConsoleDetail(r.Context(), room.ConsoleDetailRequest{
 		Room:         r.PathValue("room"),
 		BeforeSeq:    beforePtr,
 		HistoryLimit: limit,

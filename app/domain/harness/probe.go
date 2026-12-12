@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/phantom5099/AgentAgora/app/platform/lockscope"
 	"github.com/phantom5099/AgentAgora/app/platform/paths"
 )
 
@@ -50,12 +51,12 @@ func (s *Service) mergeAmbientEnvMemory(vars map[string]string) bool {
 func (s *Service) updateAmbientEnv(vars map[string]string) error {
 	changed := s.mergeAmbientEnvMemory(vars)
 	if changed && s.dataDir != "" {
-		s.persistMu.Lock()
-		s.mu.RLock()
-		snap := maps.Clone(s.ambientEnv)
-		s.mu.RUnlock()
-		err := paths.WriteAmbientEnv(s.dataDir, snap)
-		s.persistMu.Unlock()
+		var err error
+		lockscope.Do(&s.persistMu, func() {
+			var snap map[string]string
+			lockscope.Do(s.mu.RLocker(), func() { snap = maps.Clone(s.ambientEnv) })
+			err = paths.WriteAmbientEnv(s.dataDir, snap)
+		})
 		return err
 	}
 	return nil
@@ -69,9 +70,7 @@ func (s *Service) mergedEnv() map[string]string {
 			out[k] = v
 		}
 	}
-	s.mu.RLock()
-	maps.Copy(out, s.ambientEnv)
-	s.mu.RUnlock()
+	lockscope.Do(s.mu.RLocker(), func() { maps.Copy(out, s.ambientEnv) })
 	return out
 }
 

@@ -3,6 +3,7 @@ package mcp_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -196,5 +197,67 @@ func TestMCPAnnotationsSharedConnectionGuardAndClose(t *testing.T) {
 	getPage1Raw, _ := json.Marshal(getPage1.StructuredContent)
 	if !strings.Contains(string(getPage1Raw), "line-1-secret") || strings.Contains(string(getPage1Raw), "line-3-secret") || !strings.Contains(string(getPage1Raw), `"has_more":true`) {
 		t.Fatalf("unexpected room_state paginated get page 1: %s", string(getPage1Raw))
+	}
+
+	// Blackboard index pagination via MCP: 20 entries -> room_join returns page 1/2 (16 recent, older=4), then list(page=2) returns remaining 4.
+	for i := 1; i <= 20; i++ {
+		res, err := cliSess.CallTool(ctx, &sdkmcp.CallToolParams{
+			Name: "room_state",
+			Arguments: map[string]any{
+				"room": "bb-page", "handle": "alice", "action": "set",
+				"key": fmt.Sprintf("k%02d", i), "summary": fmt.Sprintf("s%02d", i), "value": "body",
+			},
+		})
+		if err != nil || res.IsError {
+			t.Fatalf("seed bb-page k%02d failed: %v %+v", i, err, res)
+		}
+	}
+	joinPaged, err := cliSess.CallTool(ctx, &sdkmcp.CallToolParams{
+		Name:      "room_join",
+		Arguments: map[string]any{"room": "bb-page", "handle": "bob"},
+	})
+	if err != nil || joinPaged.IsError {
+		t.Fatalf("room_join bb-page failed: %v %+v", err, joinPaged)
+	}
+	var joinParsed room.JoinResponse
+	joinPagedRaw, _ := json.Marshal(joinPaged.StructuredContent)
+	if err := json.Unmarshal(joinPagedRaw, &joinParsed); err != nil {
+		t.Fatalf("unmarshal joinPaged: %v", err)
+	}
+	if len(joinParsed.State) != 16 || joinParsed.StatePage != 1 || joinParsed.StateTotalPages != 2 || joinParsed.StateTotal != 20 || joinParsed.StateOlderCount != 4 {
+		t.Fatalf("unexpected MCP room_join state pagination: len=%d page=%d/%d total=%d older=%d",
+			len(joinParsed.State), joinParsed.StatePage, joinParsed.StateTotalPages, joinParsed.StateTotal, joinParsed.StateOlderCount)
+	}
+
+	olderListRes, err := cliSess.CallTool(ctx, &sdkmcp.CallToolParams{
+		Name: "room_state",
+		Arguments: map[string]any{
+			"room": "bb-page", "action": "list", "page": 2,
+		},
+	})
+	if err != nil || olderListRes.IsError {
+		t.Fatalf("room_state page 2 failed: %v %+v", err, olderListRes)
+	}
+	var olderParsed room.StateResponse
+	olderListRaw, _ := json.Marshal(olderListRes.StructuredContent)
+	if err := json.Unmarshal(olderListRaw, &olderParsed); err != nil {
+		t.Fatalf("unmarshal olderList: %v", err)
+	}
+	if len(olderParsed.Entries) != 4 || olderParsed.Page != 2 || olderParsed.TotalPages != 2 || olderParsed.TotalCount != 20 || olderParsed.OlderCount != 0 || olderParsed.Entries[0].Key != "k04" || olderParsed.Entries[3].Key != "k01" {
+		t.Fatalf("unexpected MCP page 2: %+v", olderParsed)
+	}
+
+	// Removed parameters (limit / before_seq) MUST be rejected by MCP schema validation.
+	for _, badArgs := range []map[string]any{
+		{"room": "bb-page", "action": "list", "limit": 50},
+		{"room": "bb-page", "action": "list", "before_seq": 5},
+	} {
+		badRes, badErr := cliSess.CallTool(ctx, &sdkmcp.CallToolParams{
+			Name:      "room_state",
+			Arguments: badArgs,
+		})
+		if badErr == nil && (badRes == nil || !badRes.IsError) {
+			t.Fatalf("expected MCP room_state to reject removed arg %+v, got %+v", badArgs, badRes)
+		}
 	}
 }

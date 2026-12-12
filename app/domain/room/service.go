@@ -184,12 +184,12 @@ func (s *Service) Join(ctx context.Context, req JoinRequest) (JoinResponse, erro
 		}
 	}
 
-	entries, err := s.store.ListStateMeta(ctx, rn)
+	statePage, err := s.store.ListStateMeta(ctx, rn, StateQueryPage(1))
 	if err != nil {
 		return JoinResponse{}, err
 	}
-	if entries == nil {
-		entries = []StateMeta{}
+	if statePage.Entries == nil {
+		statePage.Entries = []StateMeta{}
 	}
 
 	histLimit := req.HistoryLimit
@@ -206,12 +206,16 @@ func (s *Service) Join(ctx context.Context, req JoinRequest) (JoinResponse, erro
 	s.hub.notifySync(rn, "member")
 
 	return JoinResponse{
-		DaemonVersion:  paths.Version,
-		Room:           rm,
-		Member:         member,
-		Peers:          peers,
-		State:          entries,
-		RecentMessages: recent,
+		DaemonVersion:   paths.Version,
+		Room:            rm,
+		Member:          member,
+		Peers:           peers,
+		State:           statePage.Entries,
+		StatePage:       statePage.Page,
+		StateTotalPages: statePage.TotalPages,
+		StateTotal:      statePage.TotalCount,
+		StateOlderCount: statePage.OlderCount,
+		RecentMessages:  recent,
 	}, nil
 }
 
@@ -334,42 +338,53 @@ func (s *Service) Who(ctx context.Context, req WhoRequest) (WhoResponse, error) 
 	}, nil
 }
 
-// Detail 返回房间的完整只读快照（元数据、成员、黑板、分页消息与对齐事件），供详情接口与 Web 控制台使用。
-func (s *Service) Detail(ctx context.Context, req DetailRequest) (DetailResponse, error) {
-	rn, err := ParseRoomName(req.Room)
+// detailBase 汇聚房间详情与 Web 控制台详情共享的基础只读快照，避免重复查询成员、消息、事件与活跃唤醒。
+type detailBase struct {
+	// rn 为规范化后的房间名。
+	rn RoomName
+	// rm 为房间元数据。
+	rm Room
+	// members 为补齐实时在线态后的成员列表。
+	members []Member
+	// recent 为当前窗口内按序号升序排列的历史消息。
+	recent []Message
+	// events 为与消息窗口对齐的成员生命周期事件。
+	events []MemberEvent
+	// hasMore 标识消息窗口前是否仍有更早历史。
+	hasMore bool
+	// activeWakes 为房间内正在执行的 L3 唤醒列表。
+	activeWakes []ActiveWake
+}
+
+// loadDetailBase 统一加载房间元数据、成员、历史消息分页窗口、成员事件与活跃唤醒。
+func (s *Service) loadDetailBase(ctx context.Context, rawRoom string, beforeSeqPtr *int64, historyLimit int) (detailBase, error) {
+	rn, err := ParseRoomName(rawRoom)
 	if err != nil {
-		return DetailResponse{}, err
+		return detailBase{}, err
 	}
 	rm, err := s.store.GetRoom(ctx, rn)
 	if err != nil {
-		return DetailResponse{}, err
+		return detailBase{}, err
 	}
 	rawMembers, err := s.store.ListMembers(ctx, rn)
 	if err != nil {
-		return DetailResponse{}, err
+		return detailBase{}, err
 	}
 	members := s.enrichMembers(rawMembers)
-	entries, err := s.store.ListStateMeta(ctx, rn)
-	if err != nil {
-		return DetailResponse{}, err
-	}
-	if entries == nil {
-		entries = []StateMeta{}
-	}
-	limit := req.HistoryLimit
+	limit := historyLimit
 	if limit <= 0 {
 		limit = 50
 	}
 	var beforeSeq int64
-	if req.BeforeSeq != nil {
-		if *req.BeforeSeq <= 0 {
-			return DetailResponse{}, fmt.Errorf("%w: before_seq must be positive", ErrInvalidArgument)
+	if beforeSeqPtr != nil {
+		if *beforeSeqPtr <= 0 {
+			return detailBase{}, fmt.Errorf("%w: before_seq must be positive", ErrInvalidArgument)
 		}
-		beforeSeq = *req.BeforeSeq
+		beforeSeq = *beforeSeqPtr
 	}
 	recent, hasMore, err := s.store.RecentMessages(ctx, rn, beforeSeq, limit)
 	if err != nil {
-		return DetailResponse{}, err
+		return detailBase{}, err
 	}
 	if recent == nil {
 		recent = []Message{}
@@ -387,22 +402,82 @@ func (s *Service) Detail(ctx context.Context, req DetailRequest) (DetailResponse
 		}
 		events, err = s.store.ListMemberEvents(ctx, rn, evMinSeq, evMaxSeq, 200)
 		if err != nil {
-			return DetailResponse{}, err
+			return detailBase{}, err
 		}
 	}
 	activeWakes := []ActiveWake{}
 	if s.waker != nil {
 		activeWakes = s.waker.activeWakes(rn)
 	}
+	return detailBase{
+		rn:          rn,
+		rm:          rm,
+		members:     members,
+		recent:      recent,
+		events:      events,
+		hasMore:     hasMore,
+		activeWakes: activeWakes,
+	}, nil
+}
+
+// Detail 返回指定房间的只读详情快照（面向 CLI 与 Agent 终端调用，黑板索引按固定 16/32 页码分页）。
+func (s *Service) Detail(ctx context.Context, req DetailRequest) (DetailResponse, error) {
+	statePageNum := 1
+	if req.StatePage != nil {
+		if *req.StatePage <= 0 {
+			return DetailResponse{}, fmt.Errorf("%w: state_page must be positive", ErrInvalidArgument)
+		}
+		statePageNum = *req.StatePage
+	}
+	base, err := s.loadDetailBase(ctx, req.Room, req.BeforeSeq, req.HistoryLimit)
+	if err != nil {
+		return DetailResponse{}, err
+	}
+	statePage, err := s.store.ListStateMeta(ctx, base.rn, StateQueryPage(statePageNum))
+	if err != nil {
+		return DetailResponse{}, err
+	}
+	if statePage.Entries == nil {
+		statePage.Entries = []StateMeta{}
+	}
 	return DetailResponse{
+		DaemonVersion:   paths.Version,
+		Room:            base.rm,
+		Members:         base.members,
+		State:           statePage.Entries,
+		StatePage:       statePage.Page,
+		StateTotalPages: statePage.TotalPages,
+		StateTotal:      statePage.TotalCount,
+		StateOlderCount: statePage.OlderCount,
+		RecentMessages:  base.recent,
+		Events:          base.events,
+		HasMoreHistory:  base.hasMore,
+		ActiveWakes:     base.activeWakes,
+	}, nil
+}
+
+// ConsoleDetail 返回面向 Web 控制台的只读房间详情快照，附带全部轻量黑板索引（按 updated_seq 倒序、不含正文 Value）。
+func (s *Service) ConsoleDetail(ctx context.Context, req ConsoleDetailRequest) (ConsoleDetailResponse, error) {
+	base, err := s.loadDetailBase(ctx, req.Room, req.BeforeSeq, req.HistoryLimit)
+	if err != nil {
+		return ConsoleDetailResponse{}, err
+	}
+	statePage, err := s.store.ListStateMeta(ctx, base.rn, StateQueryAll())
+	if err != nil {
+		return ConsoleDetailResponse{}, err
+	}
+	if statePage.Entries == nil {
+		statePage.Entries = []StateMeta{}
+	}
+	return ConsoleDetailResponse{
 		DaemonVersion:  paths.Version,
-		Room:           rm,
-		Members:        members,
-		State:          entries,
-		RecentMessages: recent,
-		Events:         events,
-		HasMoreHistory: hasMore,
-		ActiveWakes:    activeWakes,
+		Room:           base.rm,
+		Members:        base.members,
+		State:          statePage.Entries,
+		RecentMessages: base.recent,
+		Events:         base.events,
+		HasMoreHistory: base.hasMore,
+		ActiveWakes:    base.activeWakes,
 	}, nil
 }
 
@@ -903,21 +978,35 @@ func (s *Service) State(ctx context.Context, req StateRequest) (StateResponse, e
 		if req.Summary != "" || req.Value != "" || req.ExpectedVersion != nil || req.StartLine != 0 || req.MaxLines != 0 {
 			return StateResponse{}, fmt.Errorf("%w: action='list' does not accept summary, value, expected_version, start_line, or max_lines", ErrInvalidArgument)
 		}
-		entries, err := s.store.ListStateMeta(ctx, rn)
+		pageNum := 1
+		if req.Page != nil {
+			if *req.Page <= 0 {
+				return StateResponse{}, fmt.Errorf("%w: page must be positive", ErrInvalidArgument)
+			}
+			pageNum = *req.Page
+		}
+		page, err := s.store.ListStateMeta(ctx, rn, StateQueryPage(pageNum))
 		if err != nil {
 			return StateResponse{}, err
 		}
-		if entries == nil {
-			entries = []StateMeta{}
+		if page.Entries == nil {
+			page.Entries = []StateMeta{}
 		}
-		return StateResponse{Room: rn.String(), Entries: entries}, nil
+		return StateResponse{
+			Room:       rn.String(),
+			Entries:    page.Entries,
+			Page:       page.Page,
+			TotalPages: page.TotalPages,
+			TotalCount: page.TotalCount,
+			OlderCount: page.OlderCount,
+		}, nil
 
 	case stateActionGet:
 		if key == "" {
 			return StateResponse{}, fmt.Errorf("%w: state key is required for action='get'; use action='list' to inspect all keys", ErrInvalidArgument)
 		}
-		if req.Summary != "" || req.Value != "" || req.ExpectedVersion != nil {
-			return StateResponse{}, fmt.Errorf("%w: action='get' does not accept summary, value, or expected_version", ErrInvalidArgument)
+		if req.Summary != "" || req.Value != "" || req.ExpectedVersion != nil || req.Page != nil {
+			return StateResponse{}, fmt.Errorf("%w: action='get' does not accept summary, value, expected_version, or page", ErrInvalidArgument)
 		}
 		if req.StartLine < 0 {
 			return StateResponse{}, fmt.Errorf("%w: start_line must be non-negative", ErrInvalidArgument)
@@ -946,8 +1035,8 @@ func (s *Service) State(ctx context.Context, req StateRequest) (StateResponse, e
 		if key == "" {
 			return StateResponse{}, fmt.Errorf("%w: state key cannot be empty", ErrInvalidArgument)
 		}
-		if req.StartLine != 0 || req.MaxLines != 0 {
-			return StateResponse{}, fmt.Errorf("%w: action='set' does not accept start_line or max_lines", ErrInvalidArgument)
+		if req.StartLine != 0 || req.MaxLines != 0 || req.Page != nil {
+			return StateResponse{}, fmt.Errorf("%w: action='set' does not accept start_line, max_lines, or page", ErrInvalidArgument)
 		}
 		summary := strings.TrimSpace(req.Summary)
 		if len(summary) > MaxStateSummaryBytes {
@@ -964,8 +1053,8 @@ func (s *Service) State(ctx context.Context, req StateRequest) (StateResponse, e
 		if key == "" {
 			return StateResponse{}, fmt.Errorf("%w: state key is required for action='delete'", ErrInvalidArgument)
 		}
-		if req.Summary != "" || req.Value != "" || req.ExpectedVersion != nil || req.StartLine != 0 || req.MaxLines != 0 {
-			return StateResponse{}, fmt.Errorf("%w: action='delete' does not accept summary, value, expected_version, start_line, or max_lines", ErrInvalidArgument)
+		if req.Summary != "" || req.Value != "" || req.ExpectedVersion != nil || req.StartLine != 0 || req.MaxLines != 0 || req.Page != nil {
+			return StateResponse{}, fmt.Errorf("%w: action='delete' does not accept summary, value, expected_version, start_line, max_lines, or page", ErrInvalidArgument)
 		}
 		deleted, err := s.store.DeleteState(ctx, rn, key)
 		if err != nil {

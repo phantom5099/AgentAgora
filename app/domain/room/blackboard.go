@@ -9,6 +9,65 @@ import (
 // MaxStateSummaryBytes 限制共享黑板条目摘要的最大 UTF-8 字节数，确保索引快照保持轻量。
 const MaxStateSummaryBytes = 512
 
+const (
+	// StateRecentPageSize 为入房、CLI 详情与第 1 页黑板索引固定返回的最近条目数。
+	StateRecentPageSize = 16
+	// StateOlderPageSize 为第 2 页及之后每页黑板索引固定返回的条目数。
+	StateOlderPageSize = 32
+)
+
+// StateQuery 封装黑板索引的查询模式（仅通过 StateQueryPage 或 StateQueryAll 构造，零值安全默认第 1 页 16 条）。
+type StateQuery struct {
+	// page 为分页模式下的 1-based 目标页码（<=0 时按第 1 页处理）。
+	page int
+	// all 显式标识不分页全量拉取模式（仅限 Web 控制台只读视图使用）。
+	all bool
+}
+
+// StateQueryPage 构造按固定 16/32 页码分页查询黑板索引的查询条件。
+func StateQueryPage(page int) StateQuery {
+	if page <= 0 {
+		page = 1
+	}
+	return StateQuery{page: page}
+}
+
+// StateQueryAll 构造拉取房间全部轻量黑板索引（不含正文 Value）的查询条件。
+func StateQueryAll() StateQuery {
+	return StateQuery{all: true}
+}
+
+// IsAll 报告当前查询是否为不分页全量拉取模式。
+func (q StateQuery) IsAll() bool {
+	return q.all
+}
+
+// Page 返回分页模式下的 1-based 目标页码（始终 >= 1）。
+func (q StateQuery) Page() int {
+	if q.page <= 0 {
+		return 1
+	}
+	return q.page
+}
+
+// StateTotalPages 根据房间黑板总条目数计算固定分页（第 1 页 16 条，第 2 页起每页 32 条）的总页数；空黑板返回 1。
+func StateTotalPages(total int) int {
+	if total <= StateRecentPageSize {
+		return 1
+	}
+	older := total - StateRecentPageSize
+	return 2 + (older-1)/StateOlderPageSize
+}
+
+// StatePageWindow 返回指定 1-based 页码对应的固定 SQL (limit, offset) 窗口（page<=1 为第 1 页：16 条，offset 0；page>=2 为 32 条，offset 16+(page-2)*32）。
+// 调用方须在 page <= StateTotalPages(total) 时调用以保证乘法不溢出。
+func StatePageWindow(page int) (int, int) {
+	if page <= 1 {
+		return StateRecentPageSize, 0
+	}
+	return StateOlderPageSize, StateRecentPageSize + (page-2)*StateOlderPageSize
+}
+
 // stateAction 是经入口边界解析铅封后的共享黑板操作类型，仅限包内构造。
 type stateAction struct {
 	// val 保存规范化后的动作名（"list"、"get"、"set" 或 "delete"）。

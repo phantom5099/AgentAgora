@@ -45,7 +45,7 @@ type Daemon interface {
 	CloseInactive(ctx context.Context) (room.CloseInactiveResponse, error)
 	// Who 查询指定房间的成员在线态与驱动绑定信息。
 	Who(ctx context.Context, req room.WhoRequest) (room.WhoResponse, error)
-	// Detail 查询指定房间的完整快照（成员、黑板状态与近期消息）。
+	// Detail 查询指定房间的只读快照（成员、固定 16/32 分页黑板索引与近期消息）。
 	Detail(ctx context.Context, req room.DetailRequest) (room.DetailResponse, error)
 	// Post 向指定房间发布一条消息并获取投递回执。
 	Post(ctx context.Context, req room.PostRequest) (room.PostResponse, error)
@@ -173,7 +173,7 @@ Core commands:
 Room & inspection commands:
   rooms     List open rooms (--closed to include archived, --online for online-only)
   who       Show room members, presence, and driver bindings
-  detail    Show complete room snapshot (members, state, recent messages)
+  detail    Show room snapshot (members, fixed-page state index: page 1=16, page 2+=32 via --state-page, recent messages)
   post      Post a message to a room
   read      Read messages from a room
   tail      Stream real-time messages via SSE

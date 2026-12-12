@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/phantom5099/AgentAgora/app/domain/driver"
+	"github.com/phantom5099/AgentAgora/app/platform/lockscope"
 )
 
 // 后台召入回合与同步握手窗口的默认超时常量。
@@ -161,28 +162,27 @@ func (s *Service) startPreparedSpawn(reqCtx, backgroundCtx context.Context, prep
 		if id == "" || id == prep.preAssignedID {
 			return
 		}
-		sidMu.Lock()
-		switch state {
+		var prev spawnSessionState
+		lockscope.Do(&sidMu, func() {
+			prev = state
+			if prev == spawnStateSyncWaiting || prev == spawnStateBackground {
+				state = spawnStateConfirmed
+			}
+		})
+		switch prev {
 		case spawnStateSyncWaiting:
-			state = spawnStateConfirmed
-			sidMu.Unlock()
 			sidCh <- id
 		case spawnStateBackground:
-			state = spawnStateConfirmed
-			sidMu.Unlock()
 			if onLateSessionID != nil {
 				onLateSessionID(cbCtx, id)
 			}
 		case spawnStateConfirmed, spawnStateCanceled:
-			sidMu.Unlock()
 		}
 	}
 
 	spawnCtx, cancelSpawn := context.WithCancel(backgroundCtx)
 	abortSync := func() {
-		sidMu.Lock()
-		state = spawnStateCanceled
-		sidMu.Unlock()
+		lockscope.Do(&sidMu, func() { state = spawnStateCanceled })
 		cancelSpawn()
 	}
 
@@ -237,13 +237,17 @@ func (s *Service) startPreparedSpawn(reqCtx, backgroundCtx context.Context, prep
 		abortSync()
 		return "", err
 	case <-waitTimer.C:
-		sidMu.Lock()
-		if state == spawnStateConfirmed {
-			sidMu.Unlock()
+		var confirmed bool
+		lockscope.Do(&sidMu, func() {
+			if state == spawnStateConfirmed {
+				confirmed = true
+				return
+			}
+			state = spawnStateBackground
+		})
+		if confirmed {
 			return <-sidCh, nil
 		}
-		state = spawnStateBackground
-		sidMu.Unlock()
 		return prep.preAssignedID, nil
 	case <-reqCtx.Done():
 		abortSync()
