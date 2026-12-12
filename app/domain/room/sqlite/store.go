@@ -11,6 +11,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -35,6 +36,9 @@ func Open(ctx context.Context, dbPath string) (*Store, error) {
 		abs, err := filepath.Abs(dbPath)
 		if err != nil {
 			return nil, fmt.Errorf("resolve db path: %w", err)
+		}
+		if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
+			return nil, fmt.Errorf("create sqlite parent dir: %w", err)
 		}
 		dsn = abs
 	}
@@ -151,6 +155,7 @@ CREATE INDEX IF NOT EXISTS idx_member_events_room ON member_events(room, id);
 CREATE TABLE IF NOT EXISTS room_state (
 	room TEXT NOT NULL,
 	key TEXT NOT NULL,
+	summary TEXT NOT NULL DEFAULT '',
 	value TEXT NOT NULL,
 	version INTEGER NOT NULL DEFAULT 1,
 	updated_by TEXT NOT NULL DEFAULT '',
@@ -169,6 +174,7 @@ CREATE TABLE IF NOT EXISTS room_state (
 		{"members", "left_at", "TEXT NOT NULL DEFAULT ''"},
 		{"members", "leave_reason", "TEXT NOT NULL DEFAULT ''"},
 		{"messages", "receipts_json", "TEXT NOT NULL DEFAULT '[]'"},
+		{"room_state", "summary", "TEXT NOT NULL DEFAULT ''"},
 	}
 	for _, m := range migrations {
 		if err := s.ensureColumn(ctx, m.table, m.column, m.def); err != nil {
@@ -403,10 +409,7 @@ func (s *Store) CloseRoom(ctx context.Context, rn room.RoomName) (room.Room, err
 		exp := parseTime(lm.leaseExp)
 		if !exp.IsZero() && !exp.After(now) {
 			// 保留成员更早实际过期的租约截止时间，不篡改历史离场时间线为关房时刻。
-			if _, err := tx.ExecContext(ctx, `
-				UPDATE members SET lease_expires_at = '', left_at = ?, leave_reason = 'expired'
-				WHERE room = ? AND handle = ?
-			`, lm.leaseExp, name, lm.handle); err != nil {
+			if err := markExpiredMemberTx(ctx, tx, name, lm.handle, lm.leaseExp); err != nil {
 				return room.Room{}, err
 			}
 			continue

@@ -13,6 +13,23 @@ import (
 	"github.com/phantom5099/AgentAgora/app/domain/room"
 )
 
+// messageColumns 列出 messages 表与 scanMessage 严格对齐的全部查询列。
+const messageColumns = `seq, room, sender_handle, sender_harness, body, mentions_json, refs_json, receipts_json, wake, created_at`
+
+// scanMessages 扫描并关闭消息查询结果集，返回解码后的消息切片。
+func scanMessages(rows *sql.Rows) ([]room.Message, error) {
+	defer func() { _ = rows.Close() }()
+	var msgs []room.Message
+	for rows.Next() {
+		m, err := scanMessage(rows)
+		if err != nil {
+			return nil, err
+		}
+		msgs = append(msgs, m)
+	}
+	return msgs, rows.Err()
+}
+
 // scanMessage 将单行消息查询结果解码为 room.Message，并反序列化 mentions、refs 与 receipts JSON 字段。
 func scanMessage(sc rowScanner) (room.Message, error) {
 	var m room.Message
@@ -204,25 +221,14 @@ func (s *Store) ReadMessages(ctx context.Context, rn room.RoomName, afterSeq int
 		limit = 200
 	}
 
-	rows, err := s.db.QueryContext(ctx, `
-		SELECT seq, room, sender_handle, sender_harness, body, mentions_json, refs_json, receipts_json, wake, created_at
-		FROM messages WHERE room = ? AND seq > ?
-		ORDER BY seq ASC LIMIT ?
-	`, rn.String(), afterSeq, limit+1)
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT `+messageColumns+` FROM messages WHERE room = ? AND seq > ? ORDER BY seq ASC LIMIT ?`,
+		rn.String(), afterSeq, limit+1)
 	if err != nil {
 		return nil, rm.Seq, false, err
 	}
-	defer func() { _ = rows.Close() }()
-
-	var msgs []room.Message
-	for rows.Next() {
-		m, err := scanMessage(rows)
-		if err != nil {
-			return nil, rm.Seq, false, err
-		}
-		msgs = append(msgs, m)
-	}
-	if err := rows.Err(); err != nil {
+	msgs, err := scanMessages(rows)
+	if err != nil {
 		return nil, rm.Seq, false, err
 	}
 	hasMore := len(msgs) > limit
@@ -244,30 +250,19 @@ func (s *Store) RecentMessages(ctx context.Context, rn room.RoomName, beforeSeq 
 		err  error
 	)
 	if beforeSeq > 0 {
-		rows, err = s.db.QueryContext(ctx, `
-			SELECT seq, room, sender_handle, sender_harness, body, mentions_json, refs_json, receipts_json, wake, created_at
-			FROM messages WHERE room = ? AND seq < ? ORDER BY seq DESC LIMIT ?
-		`, rn.String(), beforeSeq, limit+1)
+		rows, err = s.db.QueryContext(ctx,
+			`SELECT `+messageColumns+` FROM messages WHERE room = ? AND seq < ? ORDER BY seq DESC LIMIT ?`,
+			rn.String(), beforeSeq, limit+1)
 	} else {
-		rows, err = s.db.QueryContext(ctx, `
-			SELECT seq, room, sender_handle, sender_harness, body, mentions_json, refs_json, receipts_json, wake, created_at
-			FROM messages WHERE room = ? ORDER BY seq DESC LIMIT ?
-		`, rn.String(), limit+1)
+		rows, err = s.db.QueryContext(ctx,
+			`SELECT `+messageColumns+` FROM messages WHERE room = ? ORDER BY seq DESC LIMIT ?`,
+			rn.String(), limit+1)
 	}
 	if err != nil {
 		return nil, false, err
 	}
-	defer func() { _ = rows.Close() }()
-
-	var msgs []room.Message
-	for rows.Next() {
-		m, err := scanMessage(rows)
-		if err != nil {
-			return nil, false, err
-		}
-		msgs = append(msgs, m)
-	}
-	if err := rows.Err(); err != nil {
+	msgs, err := scanMessages(rows)
+	if err != nil {
 		return nil, false, err
 	}
 	hasMore := len(msgs) > limit
@@ -296,17 +291,8 @@ func (s *Store) RecentGlobalMessages(ctx context.Context, limit int) ([]room.Mes
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = rows.Close() }()
-
-	var msgs []room.Message
-	for rows.Next() {
-		m, err := scanMessage(rows)
-		if err != nil {
-			return nil, err
-		}
-		msgs = append(msgs, m)
-	}
-	if err := rows.Err(); err != nil {
+	msgs, err := scanMessages(rows)
+	if err != nil {
 		return nil, err
 	}
 	slices.Reverse(msgs)

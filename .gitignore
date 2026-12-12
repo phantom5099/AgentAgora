@@ -9,6 +9,7 @@
 daemon.json
 daemon.log
 ambient_env.json
+mobile_auth.json
 driver-*.log
 *.tmp.*
 tmp/

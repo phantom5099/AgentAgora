@@ -1,12 +1,25 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { ApiError, fetchRoomDetail, fetchRooms, isAbortError, postRoomMessage } from './client';
 import {
+  ApiError,
+  fetchAuthMe,
+  fetchRoomDetail,
+  fetchRooms,
+  fetchRoomStateEntry,
+  isAbortError,
+  postRoomMessage,
+  revokeMobileSession,
+} from './client';
+import {
+  parseAuthMeResponse,
   parseListDriversResponse,
   parseListRoomsResponse,
   parseMessageFrame,
+  parseMobileStatusResponse,
   parsePostMessageResponse,
   parseRecentMessagesResponse,
   parseRoomDetailResponse,
+  parseStateEntry,
+  parseSummonResponse,
   parseSyncEventFrame,
 } from './parse';
 
@@ -192,5 +205,157 @@ describe('HTTP client error envelope and AbortSignal handling', () => {
       expect(isAbortError(err)).toBe(true);
       expect(err).not.toBeInstanceOf(ApiError);
     }
+  });
+
+  it('parses mobile auth, status, and summon envelopes strictly and surfaces 401 ApiError', async () => {
+    const auth = parseAuthMeResponse({
+      mobile_mode: true,
+      authenticated: true,
+      allow_summon: true,
+      totp_enabled: true,
+      session_id: 'abc123',
+      label: 'iPhone',
+      auth_method: 'future_method',
+    });
+    expect(auth.auth_method).toBe('unknown');
+
+    const status = parseMobileStatusResponse({
+      enabled: true,
+      listen_addr: '0.0.0.0:4319',
+      active_sessions: 2,
+      totp_enabled: true,
+      totp_allow_summon: true,
+      suggested_urls: ['http://192.168.1.10:4319'],
+    });
+    expect(status.suggested_urls).toEqual(['http://192.168.1.10:4319']);
+
+    const summon = parseSummonResponse({
+      status: 'future_status',
+      room: 'demo',
+      handle: 'codex',
+      driver: 'codex',
+      message_seq: 9,
+    });
+    expect(summon.status).toBe('unknown');
+
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response(JSON.stringify({ error: 'mobile authentication required' }), {
+        status: 401,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+    await expect(fetchAuthMe()).rejects.toMatchObject({
+      name: 'ApiError',
+      status: 401,
+      message: 'mobile authentication required',
+    });
+
+    const spy = vi.spyOn(globalThis, 'fetch');
+    await expect(revokeMobileSession('.')).rejects.toMatchObject({
+      name: 'ApiError',
+      status: 400,
+    });
+    await expect(revokeMobileSession('..')).rejects.toMatchObject({
+      name: 'ApiError',
+      status: 400,
+    });
+    expect(spy).not.toHaveBeenCalled();
+  });
+
+  it('parses lightweight StateMeta in room detail and fetches full StateEntry with encoded key', async () => {
+    const detail = parseRoomDetailResponse({
+      room: {
+        name: 'demo',
+        seq: 1,
+        max_hops: 20,
+        consecutive_wakes: 0,
+        closed: false,
+        updated_at: '2026-12-11T00:00:00Z',
+      },
+      state: [
+        {
+          room: 'demo',
+          key: 'plan',
+          summary: '核心架构规划',
+          size_bytes: 1280,
+          lines: 42,
+          version: 3,
+          updated_by: 'codex',
+          updated_at: '2026-12-11T00:00:00Z',
+        },
+        {
+          room: 'demo',
+          key: 'legacy',
+          size_bytes: 12,
+          lines: 1,
+          version: 1,
+          updated_at: '2026-12-11T00:00:00Z',
+        },
+        {
+          room: 'demo',
+          key: 'bad-negative',
+          size_bytes: -1,
+          lines: 1,
+          version: 1,
+          updated_at: '2026-12-11T00:00:00Z',
+        },
+      ],
+    });
+    expect(detail.state).toEqual([
+      {
+        room: 'demo',
+        key: 'plan',
+        summary: '核心架构规划',
+        size_bytes: 1280,
+        lines: 42,
+        version: 3,
+        updated_by: 'codex',
+        updated_at: '2026-12-11T00:00:00Z',
+      },
+      {
+        room: 'demo',
+        key: 'legacy',
+        size_bytes: 12,
+        lines: 1,
+        version: 1,
+        updated_at: '2026-12-11T00:00:00Z',
+      },
+    ]);
+
+    expect(() =>
+      parseStateEntry({
+        room: 'demo',
+        key: 'plan',
+        size_bytes: 12,
+        lines: 2,
+        version: 2,
+        updated_at: '2026-12-11T00:00:00Z',
+      }),
+    ).toThrow();
+
+    const ac = new AbortController();
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          room: 'demo',
+          key: 'docs/api spec',
+          summary: '接口规范',
+          value: '# Title\nBody',
+          size_bytes: 12,
+          lines: 2,
+          version: 2,
+          updated_by: 'agy',
+          updated_at: '2026-12-11T00:00:00Z',
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      ),
+    );
+    const entry = await fetchRoomStateEntry('demo', 'docs/api spec', ac.signal);
+    expect(entry.value).toBe('# Title\nBody');
+    expect(entry.summary).toBe('接口规范');
+    expect(fetchSpy).toHaveBeenCalledWith(
+      '/api/v1/rooms/demo/state?key=docs%2Fapi+spec',
+      { signal: ac.signal },
+    );
   });
 });

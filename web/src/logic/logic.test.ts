@@ -1,11 +1,25 @@
 import { isValidElement, type ComponentChildren } from 'preact';
 import { describe, expect, it } from 'vitest';
-import type { Member, MemberEvent, Message, RoomDetailResponse, RoomSummary } from '../api/types';
+import type {
+  Member,
+  MemberEvent,
+  Message,
+  RoomDetailResponse,
+  RoomSummary,
+  StateMeta,
+} from '../api/types';
+import {
+  reconcileBlackboardCache,
+  stateRevisionKey,
+  type LoadedEntryState,
+} from './blackboard';
 import {
   buildRoomTimeline,
   filterRooms,
+  formatByteSize,
   formatHarnessLabel,
   formatReadWatermark,
+  formatStateMetrics,
   isLoopGuardPaused,
   isPendingSummon,
   isSafeHttpUrl,
@@ -20,7 +34,8 @@ import {
   workspaceBaseName,
 } from './format';
 import { renderMarkdown, tryPrettyJSON } from './markdown';
-import { buildRouteQuery, parseRoute } from './routing';
+import { encodeQrMatrix, encodeQrSvgPath } from './qr';
+import { buildRouteQuery, extractPairCodeFromSearch, parseRoute } from './routing';
 import { buildTopology, messageMatchesEdge } from './topology';
 
 function makeMember(overrides: Partial<Member>): Member {
@@ -587,5 +602,395 @@ describe('wake receipt projection and room exit timeline interleaving', () => {
       messageMatchesEdge(m, { from: 'alice', to: 'bob' }),
     );
     expect(items.map((it) => it.key)).toEqual(['msg-1', 'msg-3']);
+  });
+});
+
+describe('ISO/IEC 18004 QR encoder round-trip decoder verification', () => {
+  function gfEvalPoly(codewords: readonly number[], alphaPower: number): number {
+    // Evaluate polynomial c_0*x^(n-1) + ... + c_(n-1) at alpha^alphaPower in GF(256) (poly 0x11D).
+    let alphaPow = 1;
+    for (let i = 0; i < alphaPower; i++) {
+      alphaPow <<= 1;
+      if ((alphaPow & 0x100) !== 0) alphaPow ^= 0x11d;
+    }
+    const mul = (a: number, b: number): number => {
+      let res = 0;
+      let aa = a;
+      let bb = b;
+      while (bb > 0) {
+        if ((bb & 1) !== 0) res ^= aa;
+        aa <<= 1;
+        if ((aa & 0x100) !== 0) aa ^= 0x11d;
+        bb >>>= 1;
+      }
+      return res;
+    };
+    let acc = 0;
+    for (const cw of codewords) {
+      acc = mul(acc, alphaPow) ^ cw;
+    }
+    return acc;
+  }
+
+  function decodeBytePayloadFromQr(matrix: readonly (readonly boolean[])[]): {
+    readonly version: number;
+    readonly ecLevel: number;
+    readonly mask: number;
+    readonly text: string;
+  } {
+    const size = matrix.length;
+    const version = (size - 17) / 4;
+    expect(Number.isInteger(version) && version >= 1 && version <= 12).toBe(true);
+
+    // 1. Verify fixed dark module and alternating timing lines.
+    expect(matrix[size - 8]?.[8]).toBe(true);
+    for (let i = 8; i < size - 8; i++) {
+      expect(matrix[6]?.[i]).toBe(i % 2 === 0);
+      expect(matrix[i]?.[6]).toBe(i % 2 === 0);
+    }
+
+    // 2. Read both format copies and verify identical 15-bit BCH(15,5) codeword.
+    const c1Pos: readonly (readonly [number, number])[] = [
+      [0, 8], [1, 8], [2, 8], [3, 8], [4, 8], [5, 8], [7, 8], [8, 8],
+      [8, 7], [8, 5], [8, 4], [8, 3], [8, 2], [8, 1], [8, 0],
+    ];
+    let fmt1 = 0;
+    let fmt2 = 0;
+    for (let i = 0; i < 15; i++) {
+      const p = c1Pos[i];
+      if (p && matrix[p[0]]?.[p[1]]) fmt1 |= 1 << i;
+      const bit2 = i < 8 ? matrix[8]?.[size - 1 - i] : matrix[size - 15 + i]?.[8];
+      if (bit2) fmt2 |= 1 << i;
+    }
+    expect(fmt1).toBe(fmt2);
+    const unmaskedFmt = fmt1 ^ 0x5412;
+    let bch = unmaskedFmt;
+    for (let i = 4; i >= 0; i--) {
+      if (((bch >>> (i + 10)) & 1) !== 0) bch ^= 0x537 << i;
+    }
+    expect(bch).toBe(0);
+    const ecLevel = (unmaskedFmt >>> 13) & 0x3;
+    const mask = (unmaskedFmt >>> 10) & 0x7;
+
+    // 3. For V7+, verify both 18-bit version info copies satisfy BCH(18,6) and match version.
+    if (version >= 7) {
+      let v1 = 0;
+      let v2 = 0;
+      for (let i = 0; i < 18; i++) {
+        const a = Math.floor(i / 3);
+        const b = size - 11 + (i % 3);
+        if (matrix[a]?.[b]) v1 |= 1 << i;
+        if (matrix[b]?.[a]) v2 |= 1 << i;
+      }
+      expect(v1).toBe(v2);
+      expect(v1 >>> 12).toBe(version);
+      let vbch = v1;
+      for (let i = 5; i >= 0; i--) {
+        if (((vbch >>> (i + 12)) & 1) !== 0) vbch ^= 0x1f25 << i;
+      }
+      expect(vbch).toBe(0);
+    }
+
+    // 4. Mark function modules to extract raw data+EC codewords in zigzag order.
+    const isFunc = Array.from({ length: size }, () => new Array<boolean>(size).fill(false));
+    const markRect = (r0: number, c0: number, r1: number, c1: number) => {
+      for (let r = Math.max(0, r0); r <= Math.min(size - 1, r1); r++) {
+        for (let c = Math.max(0, c0); c <= Math.min(size - 1, c1); c++) {
+          const row = isFunc[r];
+          if (row) row[c] = true;
+        }
+      }
+    };
+    markRect(0, 0, 8, 8);
+    markRect(0, size - 8, 8, size - 1);
+    markRect(size - 8, 0, size - 1, 8);
+    for (let i = 0; i < size; i++) {
+      const r6 = isFunc[6];
+      if (r6) r6[i] = true;
+      const ri = isFunc[i];
+      if (ri) ri[6] = true;
+    }
+    const alignCenters: Record<number, readonly number[]> = {
+      1: [],
+      2: [6, 18],
+      3: [6, 22],
+      4: [6, 26],
+      5: [6, 30],
+      6: [6, 34],
+      7: [6, 22, 38],
+      8: [6, 24, 42],
+      9: [6, 26, 46],
+      10: [6, 28, 50],
+      11: [6, 30, 54],
+      12: [6, 32, 58],
+    };
+    const centers = alignCenters[version] ?? [];
+    for (let i = 0; i < centers.length; i++) {
+      for (let j = 0; j < centers.length; j++) {
+        if ((i === 0 && j === 0) || (i === 0 && j === centers.length - 1) || (i === centers.length - 1 && j === 0)) {
+          continue;
+        }
+        const cr = centers[i];
+        const cc = centers[j];
+        if (cr !== undefined && cc !== undefined) markRect(cr - 2, cc - 2, cr + 2, cc + 2);
+      }
+    }
+    if (version >= 7) {
+      markRect(0, size - 11, 5, size - 9);
+      markRect(size - 11, 0, size - 9, 5);
+    }
+
+    const maskBit = (r: number, c: number): boolean => {
+      switch (mask) {
+        case 0: return (r + c) % 2 === 0;
+        case 1: return r % 2 === 0;
+        case 2: return c % 3 === 0;
+        case 3: return (r + c) % 3 === 0;
+        case 4: return (Math.floor(r / 2) + Math.floor(c / 3)) % 2 === 0;
+        case 5: return ((r * c) % 2) + ((r * c) % 3) === 0;
+        case 6: return (((r * c) % 2) + ((r * c) % 3)) % 2 === 0;
+        case 7: return (((r + c) % 2) + ((r * c) % 3)) % 2 === 0;
+        default: return false;
+      }
+    };
+
+    const bits: number[] = [];
+    let upward = true;
+    for (let right = size - 1; right >= 1; right -= 2) {
+      if (right === 6) right = 5;
+      for (let step = 0; step < size; step++) {
+        const r = upward ? size - 1 - step : step;
+        for (let dx = 0; dx < 2; dx++) {
+          const c = right - dx;
+          if (isFunc[r]?.[c]) continue;
+          const raw = matrix[r]?.[c] ?? false;
+          bits.push(raw !== maskBit(r, c) ? 1 : 0);
+        }
+      }
+      upward = !upward;
+    }
+
+    const codewords: number[] = [];
+    for (let i = 0; i + 8 <= bits.length; i += 8) {
+      let cw = 0;
+      for (let j = 0; j < 8; j++) cw = (cw << 1) | (bits[i + j] ?? 0);
+      codewords.push(cw);
+    }
+
+    // 5. De-interleave blocks per ISO Table 9 (EC-M) and verify RS syndromes are all zero.
+    const blockSpecs: Record<number, readonly [number, number, number, number, number]> = {
+      1: [10, 1, 16, 0, 0],
+      2: [16, 1, 28, 0, 0],
+      3: [26, 1, 44, 0, 0],
+      4: [18, 2, 32, 0, 0],
+      5: [24, 2, 43, 0, 0],
+      6: [16, 4, 27, 0, 0],
+      7: [18, 4, 31, 0, 0],
+      8: [22, 2, 38, 2, 39],
+      9: [22, 3, 36, 2, 37],
+      10: [26, 4, 43, 1, 44],
+      11: [30, 1, 50, 4, 51],
+      12: [22, 6, 36, 2, 37],
+    };
+    const [ecLen, g1b, g1d, g2b, g2d] = blockSpecs[version] ?? [0, 0, 0, 0, 0];
+    const blocks: number[][] = [];
+    const blockDataLens: number[] = [];
+    for (let i = 0; i < g1b; i++) {
+      blocks.push([]);
+      blockDataLens.push(g1d);
+    }
+    for (let i = 0; i < g2b; i++) {
+      blocks.push([]);
+      blockDataLens.push(g2d);
+    }
+    let idx = 0;
+    const maxD = Math.max(g1d, g2d);
+    for (let pos = 0; pos < maxD; pos++) {
+      for (let b = 0; b < blocks.length; b++) {
+        if (pos < (blockDataLens[b] ?? 0)) {
+          blocks[b]?.push(codewords[idx++] ?? 0);
+        }
+      }
+    }
+    for (let pos = 0; pos < ecLen; pos++) {
+      for (let b = 0; b < blocks.length; b++) {
+        blocks[b]?.push(codewords[idx++] ?? 0);
+      }
+    }
+    for (const blk of blocks) {
+      for (let power = 0; power < ecLen; power++) {
+        expect(gfEvalPoly(blk, power)).toBe(0);
+      }
+    }
+
+    // 6. Concatenate recovered data bytes and decode Byte-mode (0100) UTF-8 string.
+    const dataBits: number[] = [];
+    for (let b = 0; b < blocks.length; b++) {
+      const blk = blocks[b] ?? [];
+      const dLen = blockDataLens[b] ?? 0;
+      for (let i = 0; i < dLen; i++) {
+        const byte = blk[i] ?? 0;
+        for (let bit = 7; bit >= 0; bit--) dataBits.push((byte >>> bit) & 1);
+      }
+    }
+    const readBits = (offset: number, count: number): number => {
+      let val = 0;
+      for (let i = 0; i < count; i++) val = (val << 1) | (dataBits[offset + i] ?? 0);
+      return val;
+    };
+    expect(readBits(0, 4)).toBe(0b0100);
+    const countBits = version <= 9 ? 8 : 16;
+    const byteLen = readBits(4, countBits);
+    const out = new Uint8Array(byteLen);
+    let cursor = 4 + countBits;
+    for (let i = 0; i < byteLen; i++) {
+      out[i] = readBits(cursor, 8);
+      cursor += 8;
+    }
+    return { version, ecLevel, mask, text: new TextDecoder().decode(out) };
+  }
+
+  it('produces valid decodable ISO/IEC 18004 matrices with zero RS syndrome across V1, V4, and V7+ payloads', () => {
+    const cases = [
+      'ABCDE-FGHIJ',
+      'https://desktop-c2s3b5v.tail480760.ts.net/?pair=K7M9P-2X4QN',
+      'otpauth://totp/AgentAgora%3Amy-pc?algorithm=SHA1&digits=6&issuer=AgentAgora&period=30&secret=JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP',
+      'https://example.ts.net/?pair=' + 'A'.repeat(110),
+    ];
+
+    for (const payload of cases) {
+      const matrix = encodeQrMatrix(payload);
+      expect(matrix).not.toBeNull();
+      if (!matrix) continue;
+      const decoded = decodeBytePayloadFromQr(matrix);
+      expect(decoded.ecLevel).toBe(0);
+      expect(decoded.text).toBe(payload);
+
+      const svg = encodeQrSvgPath(payload);
+      expect(svg).not.toBeNull();
+      expect(svg?.viewBoxSize).toBe(matrix.length + 8);
+    }
+
+    expect(encodeQrMatrix('')).toBeNull();
+    expect(encodeQrMatrix('x'.repeat(300))).toBeNull();
+  });
+
+  it('extracts one-time pair query param while preserving other route params cleanly', () => {
+    expect(extractPairCodeFromSearch('?pair=K7M9P-2X4QN&room=dev')).toEqual({
+      pairCode: 'K7M9P-2X4QN',
+      cleanedSearch: '?room=dev',
+    });
+    expect(extractPairCodeFromSearch('?pair=K7M9P-2X4QN')).toEqual({
+      pairCode: 'K7M9P-2X4QN',
+      cleanedSearch: '',
+    });
+    expect(extractPairCodeFromSearch('?room=dev')).toEqual({
+      pairCode: '',
+      cleanedSearch: '?room=dev',
+    });
+  });
+
+  it('formats blackboard byte sizes and line/size metrics accurately', () => {
+    expect(formatByteSize(0)).toBe('0 B');
+    expect(formatByteSize(512)).toBe('512 B');
+    expect(formatByteSize(1536)).toBe('1.5 KB');
+    expect(formatByteSize(15 * 1024)).toBe('15 KB');
+    expect(formatByteSize(2.5 * 1024 * 1024)).toBe('2.5 MB');
+    expect(formatStateMetrics({ size_bytes: 0, lines: 0 })).toBe('空内容');
+    expect(formatStateMetrics({ size_bytes: 2048, lines: 42 })).toBe('42 行 · 2.0 KB');
+  });
+
+  it('clears aborted loading states on collapse and invalidates cached entries on delete+recreate with same version', () => {
+    const metaV1Old: StateMeta = {
+      room: 'demo',
+      key: 'plan',
+      summary: 'v1 old',
+      size_bytes: 10,
+      lines: 1,
+      version: 1,
+      updated_at: '2026-12-11T10:00:00.000Z',
+    };
+    const revOld = stateRevisionKey(metaV1Old);
+
+    // 1. Expand while empty -> schedules fetch.
+    const step1 = reconcileBlackboardCache(
+      [metaV1Old],
+      new Set(['plan']),
+      new Map(),
+      new Set(),
+    );
+    expect(step1.entriesToFetch.map((m) => m.key)).toEqual(['plan']);
+
+    // 2. Collapse while in-flight -> aborts fetch AND clears loading state so re-expand never stalls.
+    const loadingMap = new Map<string, LoadedEntryState>([
+      ['plan', { kind: 'loading', revision: revOld }],
+    ]);
+    const step2 = reconcileBlackboardCache(
+      [metaV1Old],
+      new Set(),
+      loadingMap,
+      new Set(['plan']),
+    );
+    expect(step2.keysToAbort).toEqual(['plan']);
+    expect(step2.loadedChanged).toBe(true);
+    expect(step2.nextLoaded.has('plan')).toBe(false);
+
+    // 3. Re-expand at the exact same version -> must fetch cleanly instead of stalling.
+    const step3 = reconcileBlackboardCache(
+      [metaV1Old],
+      new Set(['plan']),
+      step2.nextLoaded,
+      new Set(),
+    );
+    expect(step3.entriesToFetch.map((m) => m.key)).toEqual(['plan']);
+
+    // 4. Delete + recreate within SSE debounce window keeps version=1 but changes updated_at -> must refetch.
+    const readyMap = new Map<string, LoadedEntryState>([
+      [
+        'plan',
+        {
+          kind: 'ready',
+          revision: revOld,
+          entry: { ...metaV1Old, value: 'old body' },
+        },
+      ],
+    ]);
+    const metaV1Recreated: StateMeta = {
+      ...metaV1Old,
+      summary: 'v1 recreated',
+      updated_at: '2026-12-11T10:00:00.050Z',
+    };
+    const step4 = reconcileBlackboardCache(
+      [metaV1Recreated],
+      new Set(['plan']),
+      readyMap,
+      new Set(),
+    );
+    expect(step4.entriesToFetch.map((m) => m.key)).toEqual(['plan']);
+
+    // 5. Same revision failed state must NOT auto-retry in a loop, while a newer revision DOES trigger fetch.
+    const failedMap = new Map<string, LoadedEntryState>([
+      ['plan', { kind: 'failed', revision: revOld, error: 'network' }],
+    ]);
+    const step5Same = reconcileBlackboardCache(
+      [metaV1Old],
+      new Set(['plan']),
+      failedMap,
+      new Set(),
+    );
+    expect(step5Same.entriesToFetch).toEqual([]);
+    const step5Newer = reconcileBlackboardCache(
+      [metaV1Recreated],
+      new Set(['plan']),
+      failedMap,
+      new Set(),
+    );
+    expect(step5Newer.entriesToFetch.map((m) => m.key)).toEqual(['plan']);
+
+    // 6. Deleted key is aborted and purged from cache.
+    const step6 = reconcileBlackboardCache([], new Set(['plan']), readyMap, new Set(['plan']));
+    expect(step6.keysToAbort).toEqual(['plan']);
+    expect(step6.loadedChanged).toBe(true);
+    expect(step6.nextLoaded.size).toBe(0);
   });
 });

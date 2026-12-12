@@ -9,8 +9,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"maps"
 	"net/http"
+	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -19,7 +21,6 @@ import (
 
 	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"github.com/phantom5099/AgentAgora/app/domain/harness"
 	"github.com/phantom5099/AgentAgora/app/domain/room"
 	"github.com/phantom5099/AgentAgora/app/platform/paths"
 )
@@ -44,14 +45,10 @@ type RoomBackend interface {
 	Wait(ctx context.Context, req room.WaitRequest) (room.WaitResponse, error)
 	// State 读取、写入或删除房间共享黑板上的键值条目。
 	State(ctx context.Context, req room.StateRequest) (room.StateResponse, error)
+	// Summon 经三阶段预检与回滚保障将另一个宿主的新会话召入协作房间。
+	Summon(ctx context.Context, req room.SummonRequest) (room.SummonResponse, error)
 	// DisconnectSession 在 MCP 会话断开时将该会话关联的全部成员标记为离线。
 	DisconnectSession(ctx context.Context, sessionID string) error
-}
-
-// SummonBackend 定义按需模块化注册至 MCP 服务端的跨宿主会话召入后端接口。
-type SummonBackend interface {
-	// Summon 经三阶段预检与回滚保障召入另一个宿主的新会话进入房间。
-	Summon(ctx context.Context, req harness.SummonRequest) (harness.SummonResponse, error)
 }
 
 // sessionMem 记录单个 MCP 会话的默认房间与已加入句柄集合，用于安全省略重复参数。
@@ -68,10 +65,8 @@ type sessionMem struct {
 type Instance struct {
 	// Server 为底层官方 Go MCP SDK 服务端实例。
 	Server *sdkmcp.Server
-	// rooms 为房间核心能力后端。
+	// rooms 为房间核心能力后端（涵盖全部 room_* 工具与会话断线注销）。
 	rooms RoomBackend
-	// summons 为可选跨宿主召入能力后端（为 nil 时不注册 room_summon）。
-	summons SummonBackend
 	// fallbackSessionID 为 stdio 模式等无原生会话 ID 传输使用的进程级兜底会话标识。
 	fallbackSessionID string
 
@@ -86,17 +81,16 @@ const serverInstructions = `AgentAgora is a local cross-harness collaboration ro
 Recommended workflow:
 1. Call room_list first to see active rooms and workspaces before creating a new one.
 2. Call room_join to enter/create a room; pass room and handle explicitly when sharing an IDE MCP process.
-3. Share structured plans/contracts in room_state and attach compact file/symbol refs on room_post instead of pasting large code blocks.
+3. Share structured plans/contracts in room_state with a concise summary; room_join and room_state(action='list') return lightweight indexes only — call room_state(action='get', key=...) (with optional start_line/max_lines) to read specific entries, and attach compact file/symbol refs on room_post instead of pasting large code blocks.
 4. Mention specific peers with @handle in room_post to wake them; set wake=false for FYI updates or final sign-offs that need no reply.
 5. Wait for replies with room_wait (0 tokens while waiting) or run 'agora listen --room <room> --as <handle> --once' in background.
-6. Use room_summon to spawn a new session in another harness (e.g. codex, claude, codingcode, opencode, gemini/antigravity-app, or manual) and bind its external_session_id for L3 auto-wake.
+6. Use room_summon to spawn a new session in another harness (e.g. codex, claude, opencode, gemini/antigravity-app, or manual) and bind its external_session_id for L3 auto-wake.
 7. Call room_close when a task room is finished to archive it cleanly.`
 
-// New 创建具体的 MCP 服务端实例，注册核心房间工具并按需注册召入扩展工具。
-func New(rooms RoomBackend, summons SummonBackend) *Instance {
+// New 创建具体的 MCP 服务端实例并注册全部房间协作与跨宿主召入工具。
+func New(rooms RoomBackend) *Instance {
 	inst := &Instance{
 		rooms:             rooms,
-		summons:           summons,
 		fallbackSessionID: newSessionID(),
 		sessions:          make(map[string]*sessionMem),
 	}
@@ -108,15 +102,7 @@ func New(rooms RoomBackend, summons SummonBackend) *Instance {
 	})
 	inst.Server = srv
 	inst.registerRoomTools()
-	if summons != nil {
-		inst.registerSummonTools()
-	}
 	return inst
-}
-
-// Close 在 stdio 进程退出时注销兜底 MCP 会话对应的在线成员状态。
-func (i *Instance) Close(ctx context.Context) error {
-	return i.rooms.DisconnectSession(ctx, i.fallbackSessionID)
 }
 
 // HTTPHandler 返回可挂载到本地守护进程的有状态 Streamable HTTP MCP 处理器。
@@ -128,9 +114,24 @@ func (i *Instance) HTTPHandler() http.Handler {
 	})
 }
 
-// RunStdio 通过标准输入输出运行 JSON-RPC MCP 服务，直至收到 EOF 或上下文取消。
+// RunStdio 通过标准输入输出运行 JSON-RPC MCP 服务，保障 stdout 零日志污染并在退出时优雅注销兜底会话。
 func (i *Instance) RunStdio(ctx context.Context) error {
-	err := i.Server.Run(ctx, &sdkmcp.StdioTransport{})
+	// stdio JSON-RPC 帧协议要求 stdout 严禁输出任何无关日志。
+	log.SetOutput(os.Stderr)
+	return i.runTransport(ctx, &sdkmcp.StdioTransport{})
+}
+
+// runTransport 在指定传输通道上运行 MCP 主循环，并在退出时以短超时上下文注销兜底会话的在线成员状态。
+func (i *Instance) runTransport(ctx context.Context, transport sdkmcp.Transport) error {
+	cleanCtx := context.WithoutCancel(ctx)
+	defer func() {
+		dctx, cancel := context.WithTimeout(cleanCtx, 2*time.Second)
+		defer cancel()
+		if err := i.rooms.DisconnectSession(dctx, i.fallbackSessionID); err != nil {
+			log.Printf("[mcp] disconnect fallback session on exit: %v", err)
+		}
+	}()
+	err := i.Server.Run(ctx, transport)
 	if errors.Is(err, context.Canceled) || errors.Is(err, io.EOF) {
 		return nil
 	}

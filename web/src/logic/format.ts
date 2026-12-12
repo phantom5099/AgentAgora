@@ -10,6 +10,7 @@ import {
   type Room,
   type RoomDetailResponse,
   type RoomSummary,
+  type StateMeta,
 } from '../api/types';
 
 export function isLoopGuardPaused(room: Pick<Room, 'max_hops' | 'consecutive_wakes'>): boolean {
@@ -130,7 +131,6 @@ const HARNESS_LABELS: Readonly<Record<string, string>> = {
   'openai-codex': 'Codex',
   'claude': 'Claude',
   'claude-code': 'Claude',
-  'codingcode': 'Coding Code',
   'opencode': 'OpenCode',
   'cli': 'CLI',
   'web': '网页',
@@ -436,6 +436,20 @@ export function formatMemberEventText(ev: MemberEvent): string {
     default:
       return assertNever(ev.kind);
   }
+}
+
+export function formatByteSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  if (bytes < 1024) return `${Math.round(bytes)} B`;
+  const kb = bytes / 1024;
+  if (kb < 1024) return `${kb >= 10 ? Math.round(kb) : kb.toFixed(1)} KB`;
+  const mb = kb / 1024;
+  return `${mb >= 10 ? Math.round(mb) : mb.toFixed(1)} MB`;
+}
+
+export function formatStateMetrics(meta: Pick<StateMeta, 'size_bytes' | 'lines'>): string {
+  if (meta.size_bytes <= 0 && meta.lines <= 0) return '空内容';
+  return `${meta.lines} 行 · ${formatByteSize(meta.size_bytes)}`;
 }
 
 export function formatRelativeTime(iso?: string, nowMs = Date.now()): string {

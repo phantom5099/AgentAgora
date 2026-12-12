@@ -3,31 +3,46 @@ package cli_test
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/phantom5099/AgentAgora/app/domain/harness"
+	"github.com/phantom5099/AgentAgora/app/domain/mobile"
 	"github.com/phantom5099/AgentAgora/app/domain/room"
 	"github.com/phantom5099/AgentAgora/app/edge/cli"
+	"github.com/phantom5099/AgentAgora/app/edge/httpapi"
 )
 
 type stubDaemon struct {
 	stopCalled          bool
 	listCalled          bool
+	syncEnvErr          error
 	closeInactiveCalled bool
 	closeInactiveResp   room.CloseInactiveResponse
 	detailResp          room.DetailResponse
 	waitResp            room.WaitResponse
+	mobileStatusCalled  bool
+	pairReq             mobile.CreatePairRequest
+	mobileListCalled    bool
+	revokedID           mobile.SessionID
+	revokedAllCalled    bool
+	totpStatusCalled    bool
+	totpSetupReq        mobile.TOTPSetupRequest
+	totpConfirmReq      mobile.TOTPConfirmRequest
+	totpDisableCalled   bool
 }
 
 func (s *stubDaemon) BaseURL() string { return "http://127.0.0.1:4318" }
-func (s *stubDaemon) Status(context.Context) (cli.DaemonStatus, error) {
-	return cli.DaemonStatus{Version: "0.3.0"}, nil
+func (s *stubDaemon) Status(context.Context) (httpapi.StatusResponse, error) {
+	return httpapi.StatusResponse{Version: "0.3.0"}, nil
 }
 func (s *stubDaemon) Stop(context.Context) error { s.stopCalled = true; return nil }
 func (s *stubDaemon) ListDrivers(context.Context) (harness.ListDriversResponse, error) {
 	return harness.ListDriversResponse{}, nil
 }
-func (s *stubDaemon) SyncEnv(context.Context, map[string]string) error { return nil }
+func (s *stubDaemon) SyncEnv(context.Context, map[string]string) error { return s.syncEnvErr }
+func (s *stubDaemon) SyncAmbientEnv(context.Context) error             { return nil }
 func (s *stubDaemon) List(context.Context, room.ListRequest) (room.ListResponse, error) {
 	s.listCalled = true
 	return room.ListResponse{}, nil
@@ -57,10 +72,57 @@ func (s *stubDaemon) Wait(context.Context, room.WaitRequest) (room.WaitResponse,
 func (s *stubDaemon) Resume(context.Context, room.ResumeRequest) (room.ResumeResponse, error) {
 	return room.ResumeResponse{}, nil
 }
-func (s *stubDaemon) Summon(context.Context, harness.SummonRequest) (harness.SummonResponse, error) {
-	return harness.SummonResponse{}, nil
+func (s *stubDaemon) Summon(context.Context, room.SummonRequest) (room.SummonResponse, error) {
+	return room.SummonResponse{}, nil
 }
 func (s *stubDaemon) Tail(context.Context, string, func(room.Message)) error { return nil }
+func (s *stubDaemon) MobileStatus(context.Context) (mobile.Status, error) {
+	s.mobileStatusCalled = true
+	return mobile.Status{Enabled: true, ListenAddr: "127.0.0.1:4319", TOTPEnabled: true, TOTPAllowSummon: true, TOTPAccount: "owner"}, nil
+}
+func (s *stubDaemon) MobileCreatePair(_ context.Context, req mobile.CreatePairRequest) (mobile.CreatePairResponse, error) {
+	s.pairReq = req
+	allow := true
+	if req.AllowSummon != nil {
+		allow = *req.AllowSummon
+	}
+	return mobile.CreatePairResponse{Code: "ABCDE-FGHIJ", Label: req.Label, AllowSummon: allow, PairURL: req.BaseURL}, nil
+}
+func (s *stubDaemon) MobileListSessions(context.Context) (mobile.SessionsResponse, error) {
+	s.mobileListCalled = true
+	sid, _ := mobile.ParseSessionID("dev1")
+	return mobile.SessionsResponse{
+		Sessions: []mobile.SessionView{{ID: sid, Label: "我的手机", AllowSummon: true, AuthMethod: mobile.AuthMethodTOTP}},
+	}, nil
+}
+func (s *stubDaemon) MobileRevokeSession(_ context.Context, id mobile.SessionID) error {
+	s.revokedID = id
+	return nil
+}
+func (s *stubDaemon) MobileRevokeAllSessions(context.Context) (int, error) {
+	s.revokedAllCalled = true
+	return 1, nil
+}
+func (s *stubDaemon) MobileTOTPStatus(context.Context) (mobile.TOTPStatus, error) {
+	s.totpStatusCalled = true
+	return mobile.TOTPStatus{Enabled: true, AllowSummon: true, Account: "owner"}, nil
+}
+func (s *stubDaemon) MobileTOTPSetup(_ context.Context, req mobile.TOTPSetupRequest) (mobile.TOTPSetupResponse, error) {
+	s.totpSetupReq = req
+	return mobile.TOTPSetupResponse{Secret: "JBSWY3DPEHPK3PXP", OTPAuthURI: "otpauth://totp/AgentAgora:" + req.Account, Issuer: "AgentAgora", Account: req.Account}, nil
+}
+func (s *stubDaemon) MobileTOTPConfirm(_ context.Context, req mobile.TOTPConfirmRequest) (mobile.TOTPStatus, error) {
+	s.totpConfirmReq = req
+	allow := true
+	if req.AllowSummon != nil {
+		allow = *req.AllowSummon
+	}
+	return mobile.TOTPStatus{Enabled: true, AllowSummon: allow, Account: "owner"}, nil
+}
+func (s *stubDaemon) MobileTOTPDisable(context.Context) (mobile.TOTPStatus, error) {
+	s.totpDisableCalled = true
+	return mobile.TOTPStatus{Enabled: false}, nil
+}
 
 func TestStatusAndStopRespectCancellationAndExplicitURL(t *testing.T) {
 	dir := t.TempDir()
@@ -145,5 +207,98 @@ func TestDriversFallbackAndDetailModes(t *testing.T) {
 	}
 	if !stub.closeInactiveCalled || stub.listCalled {
 		t.Fatalf("expected close --all-inactive to invoke CloseInactive directly without List, got closeInactive=%v list=%v", stub.closeInactiveCalled, stub.listCalled)
+	}
+
+	// Explicit env-sync must fail hard when daemon SyncEnv returns an error (not downgraded to best-effort warning).
+	t.Setenv("ANTIGRAVITY_LS_ADDRESS", "127.0.0.1:45678")
+	syncFailErr := errors.New("sync endpoint failed")
+	failStub := &stubDaemon{syncEnvErr: syncFailErr}
+	failHooks := cli.Hooks{
+		Discover: func(context.Context, string, string) (cli.Daemon, error) {
+			return failStub, nil
+		},
+	}
+	if err := cli.RunContext(t.Context(), []string{"env-sync", "--data-dir", dir}, failHooks); !errors.Is(err, syncFailErr) {
+		t.Fatalf("expected explicit env-sync to propagate SyncEnv error, got %v", err)
+	}
+
+	// Sidecar mode syncs once and exits cleanly when its context cancels (e.g. signal or parent exit).
+	sidecarCtx, cancelSidecar := context.WithCancel(t.Context())
+	sidecarStub := &stubDaemon{}
+	synced := make(chan struct{})
+	var syncedOnce sync.Once
+	sidecarHooks := cli.Hooks{
+		Discover: func(context.Context, string, string) (cli.Daemon, error) {
+			syncedOnce.Do(func() { close(synced) })
+			return sidecarStub, nil
+		},
+	}
+	sidecarDone := make(chan error, 1)
+	go func() {
+		sidecarDone <- cli.RunContext(sidecarCtx, []string{"env-sync", "--sidecar", "--interval", "5", "--data-dir", dir}, sidecarHooks)
+	}()
+	select {
+	case <-synced:
+	case <-time.After(2 * time.Second):
+		cancelSidecar()
+		t.Fatalf("timed out waiting for env-sync --sidecar initial sync")
+	}
+	cancelSidecar()
+	select {
+	case err := <-sidecarDone:
+		if err != nil {
+			t.Fatalf("expected env-sync --sidecar to exit cleanly on cancel, got %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for env-sync --sidecar to exit on cancel")
+	}
+}
+
+func TestMobileCLISubcommands(t *testing.T) {
+	dir := t.TempDir()
+	stub := &stubDaemon{}
+	hooks := cli.Hooks{
+		Discover: func(context.Context, string, string) (cli.Daemon, error) {
+			return stub, nil
+		},
+	}
+
+	cases := [][]string{
+		{"mobile", "status", "--data-dir", dir, "--json"},
+		{"mobile", "pair", "--data-dir", dir, "--label", "Phone", "--allow-summon=false", "--base-url", "https://pc.ts.net", "--json"},
+		{"mobile", "list", "--data-dir", dir, "--json"},
+		{"mobile", "revoke", "--data-dir", dir, "--json", "dev1"},
+		{"mobile", "revoke", "--data-dir", dir, "--all", "--json"},
+		{"mobile", "totp", "status", "--data-dir", dir, "--json"},
+		{"mobile", "totp", "setup", "--data-dir", dir, "--account", "pc", "--json"},
+		{"mobile", "totp", "confirm", "--data-dir", dir, "--code", "123456", "--allow-summon=false", "--json"},
+		{"mobile", "totp", "disable", "--data-dir", dir, "--json"},
+	}
+	for _, args := range cases {
+		if err := cli.RunContext(t.Context(), args, hooks); err != nil {
+			t.Fatalf("cli %v failed: %v", args, err)
+		}
+	}
+	if !stub.mobileStatusCalled || !stub.mobileListCalled || !stub.revokedAllCalled || !stub.totpStatusCalled || !stub.totpDisableCalled {
+		t.Fatalf("expected all mobile CLI hooks to be invoked: %+v", stub)
+	}
+	if stub.pairReq.Label != "Phone" || stub.pairReq.AllowSummon == nil || *stub.pairReq.AllowSummon || stub.pairReq.BaseURL != "https://pc.ts.net" {
+		t.Fatalf("unexpected pair req: %+v", stub.pairReq)
+	}
+	if stub.revokedID.String() != "dev1" || stub.totpSetupReq.Account != "pc" || stub.totpConfirmReq.Code != "123456" || stub.totpConfirmReq.AllowSummon == nil || *stub.totpConfirmReq.AllowSummon {
+		t.Fatalf("unexpected revoke/totp args: id=%q setup=%+v confirm=%+v",
+			stub.revokedID, stub.totpSetupReq, stub.totpConfirmReq)
+	}
+
+	if err := cli.RunContext(t.Context(), []string{"mobile", "totp", "confirm", "--data-dir", dir}, hooks); err == nil {
+		t.Fatalf("expected error when totp confirm misses --code")
+	}
+	if err := cli.RunContext(t.Context(), []string{"mobile", "revoke", "--data-dir", dir}, hooks); err == nil {
+		t.Fatalf("expected error when mobile revoke misses session-id and --all")
+	}
+	for _, badID := range []string{".", "..", "a/b"} {
+		if err := cli.RunContext(t.Context(), []string{"mobile", "revoke", "--data-dir", dir, badID}, hooks); !errors.Is(err, mobile.ErrInvalidInput) {
+			t.Fatalf("expected CLI to reject invalid session id %q with mobile.ErrInvalidInput, got %v", badID, err)
+		}
 	}
 }

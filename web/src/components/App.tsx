@@ -1,33 +1,65 @@
-import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import {
+  ApiError,
   closeRoom,
+  fetchAuthMe,
   fetchDrivers,
   fetchRecentMessages,
   fetchRoomDetail,
   fetchRooms,
+  fetchRoomStateEntry,
   isAbortError,
+  logoutMobile,
   postRoomMessage,
   resumeRoom,
   subscribeGlobalEvents,
+  summonAgent,
+  type GlobalEventStream,
 } from '../api/client';
-import type { RoomDetailResponse, SyncEvent } from '../api/types';
+import type {
+  AuthMeResponse,
+  RoomDetailResponse,
+  StateEntry,
+  SummonRequest,
+  SummonResponse,
+  SyncEvent,
+} from '../api/types';
 import {
   mergeFirehoseDesc,
   mergeMessagesAsc,
   mergeOlderRoomPage,
   mergeRoomDetailSnapshot,
 } from '../logic/format';
-import { parseRoute, syncRouteToURL, type RouteState } from '../logic/routing';
+import {
+  consumePairCodeFromURL,
+  parseRoute,
+  syncRouteToURL,
+  type RouteState,
+} from '../logic/routing';
 import { DetailDrawer, type DetailTab } from './DetailDrawer';
 import { DriversDrawer, type DriversLoadState } from './DriversDrawer';
 import { FirehoseView, type FirehoseLoadState } from './FirehoseView';
+import { MenuIcon } from './Icons';
 import { MessageStream } from './MessageStream';
+import { MobileDrawer } from './MobileDrawer';
+import { PairGate } from './PairGate';
 import { Sidebar, type RoomsLoadState } from './Sidebar';
+import { SummonDrawer } from './SummonDrawer';
 
 const THEME_KEY = 'agentagora.theme';
 const MAX_FIREHOSE_ITEMS = 200;
 const DETAIL_PAGE_SIZE = 50;
 const SYNC_DEBOUNCE_MS = 120;
+
+type AuthState =
+  | { readonly kind: 'checking' }
+  | { readonly kind: 'ready'; readonly auth: AuthMeResponse }
+  | {
+      readonly kind: 'pair_required';
+      readonly totpEnabled: boolean;
+      readonly initialPairCode: string;
+    }
+  | { readonly kind: 'failed'; readonly error: string };
 
 type RoomDetailLoadState =
   | { readonly kind: 'idle' }
@@ -38,7 +70,9 @@ type RoomDetailLoadState =
 type RightDrawerState =
   | { readonly kind: 'closed' }
   | { readonly kind: 'detail'; readonly tab: DetailTab }
-  | { readonly kind: 'drivers' };
+  | { readonly kind: 'drivers' }
+  | { readonly kind: 'mobile' }
+  | { readonly kind: 'summon'; readonly initialRoom: string };
 
 function loadInitialTheme(): 'light' | 'dark' {
   try {
@@ -56,7 +90,15 @@ function errorMessage(err: unknown, fallback: string): string {
 
 export function App() {
   const [theme, setTheme] = useState<'light' | 'dark'>(loadInitialTheme);
+  // Capture and immediately strip ?pair= before route syncing inspects window.location.search.
+  const initialPairCodeRef = useRef<string | null>(null);
+  if (initialPairCodeRef.current === null) {
+    initialPairCodeRef.current = consumePairCodeFromURL();
+  }
+
+  const [authState, setAuthState] = useState<AuthState>({ kind: 'checking' });
   const [route, setRoute] = useState<RouteState>(() => parseRoute(window.location.search));
+  const [mobileNavOpen, setMobileNavOpen] = useState(false);
 
   const [daemonVersion, setDaemonVersion] = useState('');
   const [roomsState, setRoomsState] = useState<RoomsLoadState>({ kind: 'loading' });
@@ -81,24 +123,31 @@ export function App() {
   });
   const [disconnected, setDisconnected] = useState(false);
 
-  // Refs for stable SSE callbacks without reconnecting EventSource on room changes.
   const routeRef = useRef(route);
   const detailStateRef = useRef(detailState);
   const wasDisconnectedRef = useRef(false);
+  const authAbortRef = useRef<AbortController | null>(null);
   const detailAbortRef = useRef<AbortController | null>(null);
   const loadMoreAbortRef = useRef<AbortController | null>(null);
   const roomsAbortRef = useRef<AbortController | null>(null);
   const driversAbortRef = useRef<AbortController | null>(null);
   const firehoseAbortRef = useRef<AbortController | null>(null);
+  const logoutAbortRef = useRef<AbortController | null>(null);
   const mutationAbortsRef = useRef<Set<AbortController>>(new Set());
   const syncRoomsTimerRef = useRef<number | null>(null);
   const syncDetailTimerRef = useRef<number | null>(null);
+  const sseStreamRef = useRef<GlobalEventStream | null>(null);
+  const authCheckInFlightRef = useRef(false);
 
   routeRef.current = route;
   detailStateRef.current = detailState;
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
+    const metaTheme = document.querySelector('meta[name="theme-color"]');
+    if (metaTheme) {
+      metaTheme.setAttribute('content', theme === 'dark' ? '#16171A' : '#FFFFFF');
+    }
     try {
       localStorage.setItem(THEME_KEY, theme);
     } catch {
@@ -107,9 +156,97 @@ export function App() {
     }
   }, [theme]);
 
+  // Keep mobile root & overlay height/top synchronized with iOS Safari / Android Visual Viewport.
   useEffect(() => {
-    syncRouteToURL(route);
-  }, [route]);
+    const vv = window.visualViewport;
+    if (!vv) return;
+    const syncViewport = () => {
+      document.documentElement.style.setProperty('--app-height', `${Math.round(vv.height)}px`);
+      document.documentElement.style.setProperty('--app-offset-top', `${Math.round(vv.offsetTop)}px`);
+    };
+    syncViewport();
+    vv.addEventListener('resize', syncViewport);
+    vv.addEventListener('scroll', syncViewport);
+    return () => {
+      vv.removeEventListener('resize', syncViewport);
+      vv.removeEventListener('scroll', syncViewport);
+      document.documentElement.style.removeProperty('--app-height');
+      document.documentElement.style.removeProperty('--app-offset-top');
+    };
+  }, []);
+
+  const checkAuth = useCallback(async (opts: { silentOnNetworkError?: boolean } = {}) => {
+    if (opts.silentOnNetworkError && authCheckInFlightRef.current) return;
+    authAbortRef.current?.abort();
+    const ac = new AbortController();
+    authAbortRef.current = ac;
+    authCheckInFlightRef.current = true;
+    if (!opts.silentOnNetworkError) {
+      setAuthState({ kind: 'checking' });
+    }
+    try {
+      const resp = await fetchAuthMe(ac.signal);
+      if (ac.signal.aborted) return;
+      if (resp.authenticated || !resp.mobile_mode) {
+        initialPairCodeRef.current = '';
+        wasDisconnectedRef.current = false;
+        setDisconnected(false);
+        setAuthState({ kind: 'ready', auth: resp });
+      } else {
+        const pendingCode = initialPairCodeRef.current ?? '';
+        initialPairCodeRef.current = '';
+        wasDisconnectedRef.current = false;
+        setDisconnected(false);
+        setRightDrawer({ kind: 'closed' });
+        setMobileNavOpen(false);
+        setAuthState({
+          kind: 'pair_required',
+          totpEnabled: resp.totp_enabled,
+          initialPairCode: pendingCode,
+        });
+      }
+    } catch (err) {
+      if (ac.signal.aborted || isAbortError(err)) return;
+      if (!opts.silentOnNetworkError) {
+        setAuthState({
+          kind: 'failed',
+          error: errorMessage(err, '无法连接 AgentAgora 服务端'),
+        });
+      }
+    } finally {
+      if (authAbortRef.current === ac) {
+        authCheckInFlightRef.current = false;
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    void checkAuth();
+    return () => {
+      authAbortRef.current?.abort();
+      logoutAbortRef.current?.abort();
+    };
+  }, [checkAuth]);
+
+  const isAuthReady = authState.kind === 'ready';
+  const authInfo = authState.kind === 'ready' ? authState.auth : null;
+
+  useEffect(() => {
+    if (isAuthReady) {
+      syncRouteToURL(route);
+    }
+  }, [isAuthReady, route]);
+
+  const handlePossibleAuthError = useCallback(
+    (err: unknown): boolean => {
+      if (err instanceof ApiError && err.status === 401) {
+        void checkAuth();
+        return true;
+      }
+      return false;
+    },
+    [checkAuth],
+  );
 
   const loadRooms = useCallback(async () => {
     roomsAbortRef.current?.abort();
@@ -129,6 +266,7 @@ export function App() {
       }
     } catch (err) {
       if (ac.signal.aborted || isAbortError(err)) return;
+      if (handlePossibleAuthError(err)) return;
       const msg = errorMessage(err, '加载房间列表失败');
       setRoomsState((prev) => ({
         kind: 'failed',
@@ -136,58 +274,61 @@ export function App() {
         rooms: prev.kind === 'loading' ? [] : prev.rooms,
       }));
     }
-  }, []);
+  }, [handlePossibleAuthError]);
 
-  const loadRoomDetail = useCallback(async (roomName: string, opts: { silent?: boolean } = {}) => {
-    if (!roomName) {
+  const loadRoomDetail = useCallback(
+    async (roomName: string, opts: { silent?: boolean } = {}) => {
+      if (!roomName) {
+        detailAbortRef.current?.abort();
+        setDetailState({ kind: 'idle' });
+        return;
+      }
+      if (opts.silent) {
+        if (routeRef.current.view !== 'room' || routeRef.current.room !== roomName) {
+          return;
+        }
+        const cur = detailStateRef.current;
+        if (cur.kind !== 'ready' || cur.room !== roomName) {
+          return;
+        }
+      }
+
       detailAbortRef.current?.abort();
-      setDetailState({ kind: 'idle' });
-      return;
-    }
-    if (opts.silent) {
-      if (routeRef.current.view !== 'room' || routeRef.current.room !== roomName) {
-        return;
-      }
-      // Never let a background SSE silent refresh abort an in-flight cold room load.
-      const cur = detailStateRef.current;
-      if (cur.kind !== 'ready' || cur.room !== roomName) {
-        return;
-      }
-    }
-
-    detailAbortRef.current?.abort();
-    const ac = new AbortController();
-    detailAbortRef.current = ac;
-    if (!opts.silent) {
-      setDetailState((prev) =>
-        prev.kind === 'ready' && prev.room === roomName
-          ? prev
-          : { kind: 'loading', room: roomName },
-      );
-    }
-    try {
-      const resp = await fetchRoomDetail(roomName, { limit: DETAIL_PAGE_SIZE }, ac.signal);
-      if (ac.signal.aborted || routeRef.current.room !== roomName) return;
-      if (resp.daemon_version) setDaemonVersion(resp.daemon_version);
-      setDetailState((prev) => {
-        const prevDetail = prev.kind === 'ready' && prev.room === roomName ? prev.detail : null;
-        return {
-          kind: 'ready',
-          room: roomName,
-          detail: mergeRoomDetailSnapshot(prevDetail, resp, Boolean(opts.silent)),
-        };
-      });
-    } catch (err) {
-      if (ac.signal.aborted || isAbortError(err) || routeRef.current.room !== roomName) return;
+      const ac = new AbortController();
+      detailAbortRef.current = ac;
       if (!opts.silent) {
-        setDetailState({
-          kind: 'failed',
-          room: roomName,
-          error: errorMessage(err, '加载房间详情失败'),
-        });
+        setDetailState((prev) =>
+          prev.kind === 'ready' && prev.room === roomName
+            ? prev
+            : { kind: 'loading', room: roomName },
+        );
       }
-    }
-  }, []);
+      try {
+        const resp = await fetchRoomDetail(roomName, { limit: DETAIL_PAGE_SIZE }, ac.signal);
+        if (ac.signal.aborted || routeRef.current.room !== roomName) return;
+        if (resp.daemon_version) setDaemonVersion(resp.daemon_version);
+        setDetailState((prev) => {
+          const prevDetail = prev.kind === 'ready' && prev.room === roomName ? prev.detail : null;
+          return {
+            kind: 'ready',
+            room: roomName,
+            detail: mergeRoomDetailSnapshot(prevDetail, resp, Boolean(opts.silent)),
+          };
+        });
+      } catch (err) {
+        if (ac.signal.aborted || isAbortError(err) || routeRef.current.room !== roomName) return;
+        if (handlePossibleAuthError(err)) return;
+        if (!opts.silent) {
+          setDetailState({
+            kind: 'failed',
+            room: roomName,
+            error: errorMessage(err, '加载房间详情失败'),
+          });
+        }
+      }
+    },
+    [handlePossibleAuthError],
+  );
 
   const loadDrivers = useCallback(async () => {
     driversAbortRef.current?.abort();
@@ -203,6 +344,7 @@ export function App() {
       setDriversState({ kind: 'ready', drivers: resp.drivers });
     } catch (err) {
       if (ac.signal.aborted || isAbortError(err)) return;
+      if (handlePossibleAuthError(err)) return;
       const msg = errorMessage(err, '驱动探测失败');
       setDriversState((prev) => ({
         kind: 'failed',
@@ -210,7 +352,7 @@ export function App() {
         drivers: prev.kind === 'idle' ? [] : prev.drivers,
       }));
     }
-  }, []);
+  }, [handlePossibleAuthError]);
 
   const loadFirehose = useCallback(async () => {
     firehoseAbortRef.current?.abort();
@@ -227,6 +369,7 @@ export function App() {
       }));
     } catch (err) {
       if (ac.signal.aborted || isAbortError(err)) return;
+      if (handlePossibleAuthError(err)) return;
       const msg = errorMessage(err, '加载动态失败');
       setFirehoseState((prev) => ({
         kind: 'failed',
@@ -234,7 +377,7 @@ export function App() {
         messages: prev.messages,
       }));
     }
-  }, []);
+  }, [handlePossibleAuthError]);
 
   const scheduleRoomsRefresh = useCallback(() => {
     if (syncRoomsTimerRef.current !== null) return;
@@ -260,29 +403,40 @@ export function App() {
     [loadRoomDetail],
   );
 
-  // Initial rooms fetch + single global SSE lifecycle
+  // Initial rooms fetch, single global SSE lifecycle, and mobile visibility/online self-healing.
   useEffect(() => {
+    if (!isAuthReady) return;
+    const isMobileSession = authInfo?.mobile_mode ?? false;
+
     void loadRooms();
 
-    const closeSSE = subscribeGlobalEvents({
+    const refreshCurrentView = () => {
+      void loadRooms();
+      const curRoute = routeRef.current;
+      if (curRoute.view === 'firehose') {
+        void loadFirehose();
+      } else if (curRoute.room) {
+        const curDetail = detailStateRef.current;
+        const silent = curDetail.kind === 'ready' && curDetail.room === curRoute.room;
+        void loadRoomDetail(curRoute.room, { silent });
+      }
+    };
+
+    const stream = subscribeGlobalEvents({
       onOpen: () => {
         setDisconnected(false);
         if (wasDisconnectedRef.current) {
           wasDisconnectedRef.current = false;
-          void loadRooms();
-          const curRoute = routeRef.current;
-          if (curRoute.view === 'firehose') {
-            void loadFirehose();
-          } else if (curRoute.room) {
-            const curDetail = detailStateRef.current;
-            const silent = curDetail.kind === 'ready' && curDetail.room === curRoute.room;
-            void loadRoomDetail(curRoute.room, { silent });
-          }
+          refreshCurrentView();
         }
       },
       onError: () => {
         wasDisconnectedRef.current = true;
         setDisconnected(true);
+        if (isMobileSession) {
+          // Immediately detect session revocation on mobile without getting stuck in reconnect loops.
+          void checkAuth({ silentOnNetworkError: true });
+        }
       },
       onMessage: (msg) => {
         setFirehoseState((prev) => ({
@@ -328,9 +482,23 @@ export function App() {
         }
       },
     });
+    sseStreamRef.current = stream;
+
+    const handleResumeSync = () => {
+      if (document.visibilityState === 'hidden') return;
+      stream.ensureConnected();
+      refreshCurrentView();
+    };
+    document.addEventListener('visibilitychange', handleResumeSync);
+    window.addEventListener('online', handleResumeSync);
 
     return () => {
-      closeSSE();
+      document.removeEventListener('visibilitychange', handleResumeSync);
+      window.removeEventListener('online', handleResumeSync);
+      stream.close();
+      sseStreamRef.current = null;
+      wasDisconnectedRef.current = false;
+      setDisconnected(false);
       roomsAbortRef.current?.abort();
       detailAbortRef.current?.abort();
       loadMoreAbortRef.current?.abort();
@@ -343,10 +511,20 @@ export function App() {
       if (syncRoomsTimerRef.current !== null) window.clearTimeout(syncRoomsTimerRef.current);
       if (syncDetailTimerRef.current !== null) window.clearTimeout(syncDetailTimerRef.current);
     };
-  }, [loadRooms, loadRoomDetail, loadFirehose, scheduleRoomsRefresh, scheduleDetailRefresh]);
+  }, [
+    isAuthReady,
+    authInfo?.mobile_mode,
+    checkAuth,
+    loadRooms,
+    loadRoomDetail,
+    loadFirehose,
+    scheduleRoomsRefresh,
+    scheduleDetailRefresh,
+  ]);
 
   // Load room detail whenever selected room changes; abort stale detail/pagination immediately on leave.
   useEffect(() => {
+    if (!isAuthReady) return;
     setEdgeFilter(null);
     setLoadMoreError('');
     loadMoreAbortRef.current?.abort();
@@ -368,11 +546,11 @@ export function App() {
       detailAbortRef.current?.abort();
       loadMoreAbortRef.current?.abort();
     };
-  }, [route.view, route.room, loadRoomDetail]);
+  }, [isAuthReady, route.view, route.room, loadRoomDetail]);
 
   // Fetch cross-room feed directly via GET /api/v1/messages when entering Firehose view; abort on exit.
   useEffect(() => {
-    if (route.view !== 'firehose') {
+    if (!isAuthReady || route.view !== 'firehose') {
       firehoseAbortRef.current?.abort();
       return;
     }
@@ -380,11 +558,16 @@ export function App() {
     return () => {
       firehoseAbortRef.current?.abort();
     };
-  }, [route.view, loadFirehose]);
+  }, [isAuthReady, route.view, loadFirehose]);
 
-  // Probe local drivers when opening the Drivers drawer; abort cleanly when closing or switching drawers.
+  // Probe local drivers when opening the Drivers drawer or an authorized Summon drawer.
+  const shouldProbeDrivers =
+    isAuthReady &&
+    (rightDrawer.kind === 'drivers' ||
+      (rightDrawer.kind === 'summon' && (authInfo?.allow_summon ?? false)));
+
   useEffect(() => {
-    if (rightDrawer.kind !== 'drivers') {
+    if (!shouldProbeDrivers) {
       driversAbortRef.current?.abort();
       return;
     }
@@ -392,13 +575,30 @@ export function App() {
     return () => {
       driversAbortRef.current?.abort();
     };
-  }, [rightDrawer.kind, loadDrivers]);
+  }, [shouldProbeDrivers, loadDrivers]);
+
+  const knownWorkspaces = useMemo(() => {
+    const seen = new Set<string>();
+    const rooms = roomsState.kind === 'loading' ? [] : roomsState.rooms;
+    for (const r of rooms) {
+      for (const ws of r.workspaces) {
+        if (ws.trim()) seen.add(ws.trim());
+      }
+    }
+    if (detailState.kind === 'ready') {
+      for (const m of detailState.detail.members) {
+        if (m.cwd && m.cwd.trim()) seen.add(m.cwd.trim());
+      }
+    }
+    return Array.from(seen);
+  }, [roomsState, detailState]);
 
   const closeRightDrawer = () => {
     setRightDrawer({ kind: 'closed' });
   };
 
   const handleSelectRoom = (roomName: string) => {
+    setMobileNavOpen(false);
     setRoute({ view: 'room', room: roomName });
     setUnreadRooms((prev) => {
       if (!prev.has(roomName)) return prev;
@@ -409,18 +609,86 @@ export function App() {
   };
 
   const handleSelectFirehose = () => {
+    setMobileNavOpen(false);
     setRoute((prev) => ({ view: 'firehose', room: prev.room }));
     setRightDrawer((prev) => (prev.kind === 'detail' ? { kind: 'closed' } : prev));
   };
 
   const handleToggleDetail = () => {
+    setMobileNavOpen(false);
     setRightDrawer((prev) =>
       prev.kind === 'detail' ? { kind: 'closed' } : { kind: 'detail', tab: lastDetailTab },
     );
   };
 
   const handleToggleDrivers = () => {
+    setMobileNavOpen(false);
     setRightDrawer((prev) => (prev.kind === 'drivers' ? { kind: 'closed' } : { kind: 'drivers' }));
+  };
+
+  const handleToggleMobileDrawer = () => {
+    setMobileNavOpen(false);
+    setRightDrawer((prev) => (prev.kind === 'mobile' ? { kind: 'closed' } : { kind: 'mobile' }));
+  };
+
+  const handleOpenSummon = (initialRoom: string) => {
+    setMobileNavOpen(false);
+    setRightDrawer({ kind: 'summon', initialRoom });
+  };
+
+  const handleSummonRequest = useCallback(
+    async (req: SummonRequest, signal: AbortSignal): Promise<SummonResponse> => {
+      try {
+        return await summonAgent(req, signal);
+      } catch (err) {
+        handlePossibleAuthError(err);
+        throw err;
+      }
+    },
+    [handlePossibleAuthError],
+  );
+
+  const handleFetchStateEntry = useCallback(
+    async (roomName: string, key: string, signal: AbortSignal): Promise<StateEntry> => {
+      try {
+        return await fetchRoomStateEntry(roomName, key, signal);
+      } catch (err) {
+        handlePossibleAuthError(err);
+        throw err;
+      }
+    },
+    [handlePossibleAuthError],
+  );
+
+  const handleSummoned = (targetRoom: string) => {
+    setRightDrawer({ kind: 'closed' });
+    const alreadyViewing = routeRef.current.view === 'room' && routeRef.current.room === targetRoom;
+    setRoute({ view: 'room', room: targetRoom });
+    void loadRooms();
+    if (alreadyViewing) {
+      void loadRoomDetail(targetRoom, { silent: true });
+    }
+  };
+
+  const handleLogout = async () => {
+    setMobileNavOpen(false);
+    // Close SSE before revoking cookie so our own logout does not race with SSE onError -> checkAuth.
+    sseStreamRef.current?.close();
+    sseStreamRef.current = null;
+    wasDisconnectedRef.current = false;
+    setDisconnected(false);
+
+    logoutAbortRef.current?.abort();
+    const ac = new AbortController();
+    logoutAbortRef.current = ac;
+    try {
+      await logoutMobile(ac.signal);
+    } catch (err) {
+      if (ac.signal.aborted || isAbortError(err)) return;
+    }
+    if (!ac.signal.aborted) {
+      void checkAuth();
+    }
   };
 
   const handleLoadMore = async (targetRoom: string): Promise<boolean> => {
@@ -459,6 +727,7 @@ export function App() {
       return true;
     } catch (err) {
       if (ac.signal.aborted || isAbortError(err) || routeRef.current.room !== targetRoom) return false;
+      if (handlePossibleAuthError(err)) return false;
       setLoadMoreError(errorMessage(err, '加载更早消息失败'));
       return false;
     } finally {
@@ -484,6 +753,9 @@ export function App() {
     mutationAbortsRef.current.add(ac);
     try {
       await op(ac.signal);
+    } catch (err) {
+      handlePossibleAuthError(err);
+      throw err;
     } finally {
       mutationAbortsRef.current.delete(ac);
     }
@@ -523,14 +795,78 @@ export function App() {
     await runMutation(targetRoom, (signal) => closeRoom(targetRoom, signal));
   };
 
+  if (authState.kind === 'checking') {
+    return (
+      <div class="shell">
+        <div class="center-state">
+          <div class="center-state-title">正在连接 AgentAgora…</div>
+        </div>
+      </div>
+    );
+  }
+
+  if (authState.kind === 'failed') {
+    return (
+      <div class="shell">
+        <div class="center-state">
+          <div class="center-state-title">无法连接 AgentAgora</div>
+          <div>{authState.error}</div>
+          <button
+            type="button"
+            class="archive-btn"
+            style="margin-top:8px"
+            onClick={() => void checkAuth()}
+          >
+            重试
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  if (authState.kind === 'pair_required') {
+    return (
+      <PairGate
+        totpEnabled={authState.totpEnabled}
+        initialPairCode={authState.initialPairCode}
+        onAuthenticated={(auth) => {
+          wasDisconnectedRef.current = false;
+          setDisconnected(false);
+          setAuthState({ kind: 'ready', auth });
+        }}
+      />
+    );
+  }
+
+  const auth = authState.auth;
   const detailMatchesRoom =
     detailState.kind === 'ready' && detailState.room === route.room ? detailState.detail : null;
+
+  const renderFallbackHeader = (title: string) => (
+    <header class="header mobile-fallback-header">
+      <div class="header-left">
+        <button
+          type="button"
+          class="icon-btn mobile-menu-btn"
+          aria-label="打开房间列表"
+          onClick={() => setMobileNavOpen(true)}
+        >
+          <MenuIcon />
+        </button>
+        <h1 class="header-room">{title}</h1>
+      </div>
+    </header>
+  );
 
   return (
     <div class="shell">
       {disconnected ? (
         <div class="disconnect-bar" role="status">
-          <span>与本地守护进程断开连接，正在自动重连…</span>
+          <span>
+            {auth.mobile_mode
+              ? '与电脑端连接已中断，正在自动重连…'
+              : '与本地守护进程断开连接，正在自动重连…'}
+          </span>
         </div>
       ) : null}
 
@@ -541,35 +877,45 @@ export function App() {
           selectedRoom={route.room}
           unreadRooms={unreadRooms}
           driversOpen={rightDrawer.kind === 'drivers'}
+          mobileDrawerOpen={rightDrawer.kind === 'mobile'}
+          mobileMode={auth.mobile_mode}
+          allowSummon={auth.allow_summon}
+          mobileNavOpen={mobileNavOpen}
           daemonVersion={daemonVersion}
           theme={theme}
           onSelectFirehose={handleSelectFirehose}
           onSelectRoom={handleSelectRoom}
           onRetryRooms={() => void loadRooms()}
+          onOpenNewSummon={() => handleOpenSummon('')}
           onToggleDrivers={handleToggleDrivers}
+          onToggleMobileDrawer={handleToggleMobileDrawer}
+          onLogout={() => void handleLogout()}
           onToggleTheme={() => setTheme((t) => (t === 'light' ? 'dark' : 'light'))}
+          onCloseMobileNav={() => setMobileNavOpen(false)}
         />
 
         {route.view === 'firehose' ? (
           <FirehoseView
             state={firehoseState}
+            onOpenMobileNav={() => setMobileNavOpen(true)}
             onRetry={() => void loadFirehose()}
             onOpenRoom={handleSelectRoom}
           />
         ) : !route.room ? (
           <main class="main">
+            {renderFallbackHeader('AgentAgora')}
             <div class="center-state">
               <div class="center-state-title">
                 {roomsState.kind === 'loading'
-                  ? '正在连接本地房间…'
+                  ? '正在连接房间…'
                   : roomsState.kind === 'failed'
-                    ? '无法连接本地房间'
+                    ? '无法连接房间'
                     : '暂无开放中的协作房间'}
               </div>
               <div>
                 {roomsState.kind === 'failed'
                   ? roomsState.error
-                  : '当智能体通过 MCP 或 CLI 加入房间后，会立即出现在左侧列表中'}
+                  : '当智能体加入房间，或你点击左侧「+」召入电脑端 Agent 后，会立即出现在这里'}
               </div>
               {roomsState.kind === 'failed' ? (
                 <button
@@ -580,11 +926,21 @@ export function App() {
                 >
                   重试
                 </button>
+              ) : auth.allow_summon ? (
+                <button
+                  type="button"
+                  class="btn-send"
+                  style="margin-top:10px"
+                  onClick={() => handleOpenSummon('')}
+                >
+                  新建房间并召入 Agent
+                </button>
               ) : null}
             </div>
           </main>
         ) : detailState.kind === 'failed' && detailState.room === route.room ? (
           <main class="main">
+            {renderFallbackHeader(`#${route.room}`)}
             <div class="center-state">
               <div class="center-state-title">无法加载房间 #{route.room}</div>
               <div>{detailState.error}</div>
@@ -600,6 +956,7 @@ export function App() {
           </main>
         ) : !detailMatchesRoom ? (
           <main class="main">
+            {renderFallbackHeader(`#${route.room}`)}
             <div class="center-state">
               <div class="center-state-title">正在加载 #{route.room}…</div>
             </div>
@@ -617,6 +974,7 @@ export function App() {
               loadMoreError={loadMoreError}
               detailOpen={rightDrawer.kind === 'detail'}
               edgeFilter={edgeFilter}
+              onOpenMobileNav={() => setMobileNavOpen(true)}
               onToggleDetail={handleToggleDetail}
               onClearEdgeFilter={() => setEdgeFilter(null)}
               onLoadMore={() => handleLoadMore(detailMatchesRoom.room.name)}
@@ -633,12 +991,15 @@ export function App() {
                 messages={detailMatchesRoom.recent_messages}
                 activeWakes={detailMatchesRoom.active_wakes}
                 activeTab={rightDrawer.tab}
+                allowSummon={auth.allow_summon}
                 edgeFilter={edgeFilter}
                 onChangeTab={(tab) => {
                   setLastDetailTab(tab);
                   setRightDrawer({ kind: 'detail', tab });
                 }}
                 onSelectEdge={setEdgeFilter}
+                onOpenSummon={() => handleOpenSummon(detailMatchesRoom.room.name)}
+                onFetchStateEntry={handleFetchStateEntry}
                 onArchiveRoom={() => handleArchiveRoom(detailMatchesRoom.room.name)}
                 onClose={closeRightDrawer}
               />
@@ -650,6 +1011,24 @@ export function App() {
           <DriversDrawer
             state={driversState}
             onRefresh={() => void loadDrivers()}
+            onClose={closeRightDrawer}
+          />
+        ) : null}
+
+        {rightDrawer.kind === 'mobile' && !auth.mobile_mode ? (
+          <MobileDrawer onClose={closeRightDrawer} />
+        ) : null}
+
+        {rightDrawer.kind === 'summon' ? (
+          <SummonDrawer
+            key={rightDrawer.initialRoom || '__new__'}
+            initialRoom={rightDrawer.initialRoom}
+            allowSummon={auth.allow_summon}
+            driversState={driversState}
+            knownWorkspaces={knownWorkspaces}
+            onRefreshDrivers={() => void loadDrivers()}
+            onSummon={handleSummonRequest}
+            onSummoned={handleSummoned}
             onClose={closeRightDrawer}
           />
         ) : null}

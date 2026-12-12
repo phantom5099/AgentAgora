@@ -82,8 +82,8 @@ func EnsureDir(dir string) error {
 // DBFile 返回数据目录下的 SQLite 数据库文件路径（agora.db）。
 func DBFile(dir string) string { return filepath.Join(dir, "agora.db") }
 
-// DaemonFile 返回数据目录下的守护进程元数据文件路径（daemon.json）。
-func DaemonFile(dir string) string { return filepath.Join(dir, "daemon.json") }
+// daemonFile 返回数据目录下的守护进程元数据文件路径（daemon.json）。
+func daemonFile(dir string) string { return filepath.Join(dir, "daemon.json") }
 
 // DaemonLogFile 返回数据目录下的后台守护日志文件路径（daemon.log）。
 func DaemonLogFile(dir string) string { return filepath.Join(dir, "daemon.log") }
@@ -91,8 +91,11 @@ func DaemonLogFile(dir string) string { return filepath.Join(dir, "daemon.log") 
 // DriversFile 返回数据目录下的用户自定义驱动声明文件路径（drivers.json）。
 func DriversFile(dir string) string { return filepath.Join(dir, "drivers.json") }
 
-// AmbientEnvFile 返回数据目录下的宿主环境变量缓存文件路径（ambient_env.json）。
-func AmbientEnvFile(dir string) string { return filepath.Join(dir, "ambient_env.json") }
+// ambientEnvFile 返回数据目录下的宿主环境变量缓存文件路径（ambient_env.json）。
+func ambientEnvFile(dir string) string { return filepath.Join(dir, "ambient_env.json") }
+
+// MobileAuthFile 返回数据目录下的移动端会话与 2FA 配置持久化文件路径（mobile_auth.json）。
+func MobileAuthFile(dir string) string { return filepath.Join(dir, "mobile_auth.json") }
 
 // WriteJSONAtomic 将对象序列化为格式化 JSON，经同目录随机临时文件写入校验后原子替换目标文件。
 func WriteJSONAtomic(targetPath string, v any, perm os.FileMode) error {
@@ -155,7 +158,7 @@ func renameRobust(src, dst string) error {
 
 // ReadDaemonInfo 从指定数据目录读取并解析 daemon.json。
 func ReadDaemonInfo(dir string) (DaemonInfo, error) {
-	raw, err := os.ReadFile(DaemonFile(dir))
+	raw, err := os.ReadFile(daemonFile(dir))
 	if err != nil {
 		return DaemonInfo{}, err
 	}
@@ -168,14 +171,14 @@ func ReadDaemonInfo(dir string) (DaemonInfo, error) {
 
 // WriteDaemonInfo 将守护进程连接信息原子持久化至 daemon.json。
 func WriteDaemonInfo(dir string, info DaemonInfo) error {
-	return WriteJSONAtomic(DaemonFile(dir), info, 0o644)
+	return WriteJSONAtomic(daemonFile(dir), info, 0o644)
 }
 
 // RemoveDaemonInfo 仅当 daemon.json 记录的 PID 与当前守护进程一致时将其删除，避免误删新实例元数据。
 func RemoveDaemonInfo(dir string, pid int) {
 	info, err := ReadDaemonInfo(dir)
 	if err == nil && info.PID == pid {
-		_ = os.Remove(DaemonFile(dir))
+		_ = os.Remove(daemonFile(dir))
 	}
 }
 
@@ -184,7 +187,7 @@ func ReadAmbientEnv(dir string) map[string]string {
 	if dir == "" {
 		return map[string]string{}
 	}
-	raw, err := os.ReadFile(AmbientEnvFile(dir))
+	raw, err := os.ReadFile(ambientEnvFile(dir))
 	if err != nil {
 		return map[string]string{}
 	}
@@ -200,5 +203,5 @@ func WriteAmbientEnv(dir string, env map[string]string) error {
 	if dir == "" {
 		return nil
 	}
-	return WriteJSONAtomic(AmbientEnvFile(dir), env, 0o600)
+	return WriteJSONAtomic(ambientEnvFile(dir), env, 0o600)
 }

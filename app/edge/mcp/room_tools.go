@@ -1,4 +1,4 @@
-// Package mcp 的核心房间协作工具（room_*）入参模式定义与注册实现。
+// Package mcp 的全部 10 个房间协作与跨宿主召入工具（room_*）入参模式定义与注册实现。
 package mcp
 
 import (
@@ -30,7 +30,7 @@ type roomJoinInput struct {
 	// Harness 为宿主标识，缺省时从 MCP 客户端握手信息自动识别。
 	Harness string `json:"harness,omitempty" jsonschema:"Optional harness identifier; auto-detected from MCP client if omitted"`
 	// Driver 为可选的 L3 唤醒驱动名称。
-	Driver string `json:"driver,omitempty" jsonschema:"Optional L3 wake driver name (e.g. 'codex', 'claude', 'codingcode', 'gemini', 'antigravity-app')"`
+	Driver string `json:"driver,omitempty" jsonschema:"Optional L3 wake driver name (e.g. 'codex', 'claude', 'gemini', 'antigravity-app')"`
 	// ExternalSessionID 为宿主侧会话或对话 ID，用于 L3 自动唤醒。
 	ExternalSessionID string `json:"external_session_id,omitempty" jsonschema:"Optional session/conversation ID in your host harness for L3 auto-wake"`
 	// WakePolicy 为唤醒策略（manual 或 auto）。
@@ -115,23 +115,51 @@ type roomWaitInput struct {
 	TimeoutSec int `json:"timeout_sec,omitempty" jsonschema:"Seconds to wait before returning status='timeout' gracefully (default 45, max 300)"`
 }
 
-// roomStateInput 定义 room_state 工具的共享黑板读写删入参。
+// roomStateInput 定义 room_state 工具的共享黑板列举、按行分页读取、写入与删除入参。
 type roomStateInput struct {
 	// Room 为目标房间名，缺省使用当前会话默认房间。
 	Room string `json:"room,omitempty" jsonschema:"Room name (defaults to your last joined room)"`
 	// Handle 为操作者句柄，在写入时记为 updated_by。
 	Handle string `json:"handle,omitempty" jsonschema:"Your handle (recorded as updated_by on set)"`
-	// Action 为操作类型（get、set 或 delete）。
-	Action string `json:"action,omitempty" jsonschema:"'get' (default), 'set', or 'delete'"`
-	// Key 为黑板条目键名，get 模式下留空则返回全量键值。
-	Key string `json:"key,omitempty" jsonschema:"State key (e.g. 'goal', 'plan', 'contracts'). Omit on action='get' to list all keys."`
+	// Action 为操作类型（list 默认、get、set 或 delete）。
+	Action string `json:"action,omitempty" jsonschema:"'list' (default, returns lightweight index without values), 'get' (read one key's value with optional line slicing), 'set', or 'delete'"`
+	// Key 为黑板条目键名；get/set/delete 必填，list 禁止传入。
+	Key string `json:"key,omitempty" jsonschema:"State key (e.g. 'goal', 'plan', 'contracts'). Required for 'get', 'set', and 'delete'; omit for 'list'."`
+	// Summary 为 set 模式可选填写的简短摘要（允许为空，上限 512 字节）。
+	Summary string `json:"summary,omitempty" jsonschema:"Optional concise summary for action='set' (max 512 bytes, shown first in indexes and Web UI; replaces stored summary, omit to leave empty)"`
 	// Value 为 set 模式下写入的条目内容。
 	Value string `json:"value,omitempty" jsonschema:"Value to store when action='set'"`
 	// ExpectedVersion 为 set 模式可选的乐观锁期望版本号。
 	ExpectedVersion *int64 `json:"expected_version,omitempty" jsonschema:"Optional optimistic-lock version check for action='set'"`
+	// StartLine 为 get 模式可选的 1-based 起始行号（默认 1）。
+	StartLine int `json:"start_line,omitempty" jsonschema:"Optional 1-based starting line for action='get' (default 1)"`
+	// MaxLines 为 get 模式可选的单次最大返回行数（0 或省略表示返回至文末）。
+	MaxLines int `json:"max_lines,omitempty" jsonschema:"Optional max lines to return for action='get' (omit or 0 for full content to end)"`
 }
 
-// registerRoomTools 向底层 MCP 服务端注册全部 9 个核心房间协作工具。
+// roomSummonInput 定义 room_summon 工具的跨宿主召入入参。
+type roomSummonInput struct {
+	// Room 为目标房间名，缺省使用当前会话默认房间。
+	Room string `json:"room,omitempty" jsonschema:"Room name (defaults to your last joined room)"`
+	// Handle 为分配给新召入会话的房间内句柄。
+	Handle string `json:"handle" jsonschema:"Target @handle to assign to the newly summoned peer (e.g. 'gemini', 'claude', 'codex-rev')"`
+	// CallerHandle 为发起召入的调用方句柄，缺省使用当前会话唯一句柄。
+	CallerHandle string `json:"caller_handle,omitempty" jsonschema:"Your handle as the summoner (defaults to your joined handle)"`
+	// Driver 为目标宿主驱动名或其声明式别名。
+	Driver string `json:"driver" jsonschema:"Harness driver or alias: 'codex', 'claude', 'gemini' / 'antigravity' / 'antigravity-app', 'opencode', 'agy', or 'manual'"`
+	// Prompt 为下发给新召入会话的初始任务提示。
+	Prompt string `json:"prompt" jsonschema:"Initial task instructions for the summoned session"`
+	// CWD 为新召入会话运行时的工作目录。
+	CWD string `json:"cwd,omitempty" jsonschema:"Working directory for the summoned session"`
+	// Model 为可选模型覆盖参数。
+	Model string `json:"model,omitempty" jsonschema:"Optional model override (e.g. 'flash', 'pro')"`
+	// BaseURL 为可选本地 HTTP 驱动端点覆盖值。
+	BaseURL string `json:"base_url,omitempty" jsonschema:"Optional HTTP base URL override for HTTP-mode drivers"`
+	// WakePolicy 为召入后成员的 L3 唤醒策略（auto 或 manual）。
+	WakePolicy string `json:"wake_policy,omitempty" jsonschema:"'auto' (default when driver supports wake) or 'manual'"`
+}
+
+// registerRoomTools 向底层 MCP 服务端注册全部 10 个房间协作与跨宿主召入工具。
 func (i *Instance) registerRoomTools() {
 	sdkmcp.AddTool(i.Server, &sdkmcp.Tool{
 		Name:        "room_list",
@@ -149,7 +177,7 @@ func (i *Instance) registerRoomTools() {
 
 	sdkmcp.AddTool(i.Server, &sdkmcp.Tool{
 		Name:        "room_join",
-		Description: "Join, create, or reopen a collaboration room with your handle and workspace metadata. Returns daemon_version, blackboard state, peers, and recent messages.",
+		Description: "Join, create, or reopen a collaboration room with your handle and workspace metadata. Returns daemon_version, lightweight blackboard index (keys, summaries, sizes), peers, and recent messages.",
 		Annotations: localWriteAnn("Join or create room", true),
 	}, func(ctx context.Context, req *sdkmcp.CallToolRequest, in roomJoinInput) (*sdkmcp.CallToolResult, room.JoinResponse, error) {
 		sessID := i.sessionIDFor(req)
@@ -296,7 +324,7 @@ func (i *Instance) registerRoomTools() {
 
 	sdkmcp.AddTool(i.Server, &sdkmcp.Tool{
 		Name:        "room_state",
-		Description: "Read, write (with optional optimistic version lock), or delete structured key-value entries on the room's shared blackboard.",
+		Description: "List lightweight blackboard indexes (action='list'), read a single key (action='get', full content by default with optional start_line/max_lines slicing), write with optional summary and optimistic version lock (action='set', returns lightweight meta), or delete a key (action='delete').",
 		Annotations: localWriteAnn("Read or update room shared blackboard", false),
 	}, func(ctx context.Context, req *sdkmcp.CallToolRequest, in roomStateInput) (*sdkmcp.CallToolResult, room.StateResponse, error) {
 		sessID := i.sessionIDFor(req)
@@ -309,8 +337,35 @@ func (i *Instance) registerRoomTools() {
 			Handle:          handle,
 			Action:          in.Action,
 			Key:             in.Key,
+			Summary:         in.Summary,
 			Value:           in.Value,
 			ExpectedVersion: in.ExpectedVersion,
+			StartLine:       in.StartLine,
+			MaxLines:        in.MaxLines,
+		})
+		return nil, resp, err
+	})
+
+	sdkmcp.AddTool(i.Server, &sdkmcp.Tool{
+		Name:        "room_summon",
+		Description: "Summon a new session from another harness (e.g. 'codex', 'claude', 'gemini'/'antigravity-app', 'opencode', or 'manual') into a room with preflight validation (zero ghost state on failure) and automatic external_session_id binding for L3 wakeups.",
+		Annotations: localWriteAnn("Summon a new peer session into room", false),
+	}, func(ctx context.Context, req *sdkmcp.CallToolRequest, in roomSummonInput) (*sdkmcp.CallToolResult, room.SummonResponse, error) {
+		sessID := i.sessionIDFor(req)
+		rn, callerHandle, err := i.resolveRoomAndHandle(sessID, in.Room, in.CallerHandle, false)
+		if err != nil {
+			return nil, room.SummonResponse{}, err
+		}
+		resp, err := i.rooms.Summon(ctx, room.SummonRequest{
+			Room:         rn,
+			Handle:       in.Handle,
+			CallerHandle: callerHandle,
+			Driver:       in.Driver,
+			Prompt:       in.Prompt,
+			CWD:          in.CWD,
+			Model:        in.Model,
+			BaseURL:      in.BaseURL,
+			WakePolicy:   in.WakePolicy,
 		})
 		return nil, resp, err
 	})

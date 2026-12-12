@@ -1,4 +1,5 @@
-import { useState } from 'preact/hooks';
+import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
+import { ApiError, isAbortError } from '../api/client';
 import {
   assertNever,
   type ActiveWake,
@@ -6,11 +7,18 @@ import {
   type Message,
   type Room,
   type StateEntry,
+  type StateMeta,
 } from '../api/types';
+import {
+  reconcileBlackboardCache,
+  stateRevisionKey,
+  type LoadedEntryState,
+} from '../logic/blackboard';
 import {
   formatFullDateTime,
   formatHarnessLabel,
   formatRelativeTime,
+  formatStateMetrics,
   isPendingSummon,
   leaveReasonLabel,
   memberStatusView,
@@ -18,7 +26,7 @@ import {
 } from '../logic/format';
 import { renderMarkdown, tryPrettyJSON } from '../logic/markdown';
 import { buildTopology, type TopologyEdge, type TopologyNode } from '../logic/topology';
-import { CloseIcon } from './Icons';
+import { CloseIcon, PlusIcon } from './Icons';
 import { useTransientCopiedKey } from './MessageParts';
 
 export type DetailTab = 'members' | 'blackboard';
@@ -32,13 +40,16 @@ type ArchiveActionState =
 interface DetailDrawerProps {
   readonly room: Room;
   readonly members: readonly Member[];
-  readonly stateEntries: readonly StateEntry[];
+  readonly stateEntries: readonly StateMeta[];
   readonly messages: readonly Message[];
   readonly activeWakes: readonly ActiveWake[];
   readonly activeTab: DetailTab;
+  readonly allowSummon: boolean;
   readonly edgeFilter: { readonly from: string; readonly to: string } | null;
   readonly onChangeTab: (tab: DetailTab) => void;
   readonly onSelectEdge: (edge: { readonly from: string; readonly to: string } | null) => void;
+  readonly onOpenSummon: () => void;
+  readonly onFetchStateEntry: (roomName: string, key: string, signal: AbortSignal) => Promise<StateEntry>;
   readonly onArchiveRoom: () => Promise<void>;
   readonly onClose: () => void;
 }
@@ -66,20 +77,142 @@ export function DetailDrawer({
   messages,
   activeWakes,
   activeTab,
+  allowSummon,
   edgeFilter,
   onChangeTab,
   onSelectEdge,
+  onOpenSummon,
+  onFetchStateEntry,
   onArchiveRoom,
   onClose,
 }: DetailDrawerProps) {
   const [expandedMembers, setExpandedMembers] = useState<Set<string>>(new Set());
-  const [expandedKeys, setExpandedKeys] = useState<Set<string>>(() => {
-    const first = stateEntries[0]?.key;
-    return first ? new Set([first]) : new Set();
-  });
+  const [expandedKeys, setExpandedKeys] = useState<Set<string>>(new Set());
   const [rawKeys, setRawKeys] = useState<Set<string>>(new Set());
+  const [loadedEntries, setLoadedEntries] = useState<ReadonlyMap<string, LoadedEntryState>>(
+    () => new Map(),
+  );
   const { copiedKey, copyText } = useTransientCopiedKey();
   const [archiveState, setArchiveState] = useState<ArchiveActionState>({ kind: 'idle' });
+
+  const fetchAbortsRef = useRef<Map<string, AbortController>>(new Map());
+  const loadedEntriesRef = useRef(loadedEntries);
+  loadedEntriesRef.current = loadedEntries;
+
+  const loadEntry = useCallback(
+    (meta: StateMeta) => {
+      const entryKey = meta.key;
+      const revision = stateRevisionKey(meta);
+      fetchAbortsRef.current.get(entryKey)?.abort();
+      const ac = new AbortController();
+      fetchAbortsRef.current.set(entryKey, ac);
+      setLoadedEntries((prev) => {
+        const next = new Map(prev);
+        next.set(entryKey, { kind: 'loading', revision });
+        return next;
+      });
+
+      void onFetchStateEntry(room.name, entryKey, ac.signal)
+        .then((entry) => {
+          if (ac.signal.aborted) return;
+          setLoadedEntries((prev) => {
+            const next = new Map(prev);
+            next.set(entryKey, { kind: 'ready', revision: stateRevisionKey(entry), entry });
+            return next;
+          });
+        })
+        .catch((err: unknown) => {
+          if (ac.signal.aborted || isAbortError(err)) return;
+          if (err instanceof ApiError && err.status === 404) {
+            setLoadedEntries((prev) => {
+              const next = new Map(prev);
+              next.set(entryKey, { kind: 'missing', revision });
+              return next;
+            });
+            return;
+          }
+          const message = err instanceof Error && err.message ? err.message : '加载正文失败';
+          setLoadedEntries((prev) => {
+            const next = new Map(prev);
+            next.set(entryKey, { kind: 'failed', revision, error: message });
+            return next;
+          });
+        })
+        .finally(() => {
+          if (fetchAbortsRef.current.get(entryKey) === ac) {
+            fetchAbortsRef.current.delete(entryKey);
+          }
+        });
+    },
+    [room.name, onFetchStateEntry],
+  );
+
+  useEffect(() => {
+    const aborts = fetchAbortsRef.current;
+    return () => {
+      for (const ac of aborts.values()) {
+        ac.abort();
+      }
+      aborts.clear();
+    };
+  }, []);
+
+  useEffect(() => {
+    const metaByKey = new Map(stateEntries.map((m) => [m.key, m]));
+    const activeKeys = new Set(fetchAbortsRef.current.keys());
+    const plan = reconcileBlackboardCache(
+      stateEntries,
+      expandedKeys,
+      loadedEntriesRef.current,
+      activeKeys,
+    );
+
+    for (const k of plan.keysToAbort) {
+      fetchAbortsRef.current.get(k)?.abort();
+      fetchAbortsRef.current.delete(k);
+    }
+
+    setExpandedKeys((prev) => {
+      let changed = false;
+      for (const k of prev) {
+        if (!metaByKey.has(k)) {
+          changed = true;
+          break;
+        }
+      }
+      if (!changed) return prev;
+      const next = new Set<string>();
+      for (const k of prev) {
+        if (metaByKey.has(k)) next.add(k);
+      }
+      return next;
+    });
+
+    setRawKeys((prev) => {
+      let changed = false;
+      for (const k of prev) {
+        if (!metaByKey.has(k)) {
+          changed = true;
+          break;
+        }
+      }
+      if (!changed) return prev;
+      const next = new Set<string>();
+      for (const k of prev) {
+        if (metaByKey.has(k)) next.add(k);
+      }
+      return next;
+    });
+
+    if (plan.loadedChanged) {
+      loadedEntriesRef.current = plan.nextLoaded;
+      setLoadedEntries(plan.nextLoaded);
+    }
+
+    for (const meta of plan.entriesToFetch) {
+      loadEntry(meta);
+    }
+  }, [stateEntries, expandedKeys, loadEntry]);
 
   const wakeByHandle = new Map(activeWakes.map((w) => [w.handle, w]));
   const topo = buildTopology(members, messages, activeWakes);
@@ -205,6 +338,17 @@ export function DetailDrawer({
       {activeTab === 'members' ? (
         <>
           <div class="drawer-body">
+            {!room.closed && allowSummon ? (
+              <button
+                type="button"
+                class="summon-trigger-btn"
+                onClick={onOpenSummon}
+              >
+                <PlusIcon />
+                <span>召入电脑端 Agent 到此房间</span>
+              </button>
+            ) : null}
+
             {topo.nodes.length >= 2 && topo.edges.length > 0 ? (
               <div class="topo-card">
                 <div class="topo-head">
@@ -416,73 +560,131 @@ export function DetailDrawer({
           {stateEntries.length === 0 ? (
             <div class="empty-rooms">共享黑板暂无条目</div>
           ) : (
-            stateEntries.map((entry) => {
-              const isOpen = expandedKeys.has(entry.key);
-              const prettyJson = tryPrettyJSON(entry.value);
-              const showRaw = rawKeys.has(entry.key);
-              const firstLine = entry.value.split(/\r?\n/).find((l) => l.trim()) ?? '';
+            stateEntries.map((meta) => {
+              const isOpen = expandedKeys.has(meta.key);
+              const loaded = loadedEntries.get(meta.key);
+              const showRaw = rawKeys.has(meta.key);
+              const metricsText = formatStateMetrics(meta);
+              const readyEntry = isOpen && loaded?.kind === 'ready' ? loaded.entry : null;
+              const prettyJson = readyEntry ? tryPrettyJSON(readyEntry.value) : null;
+
+              const renderExpandedBody = () => {
+                if (loaded === undefined || loaded.kind === 'loading') {
+                  return <div class="acc-status">正在加载正文…</div>;
+                }
+                switch (loaded.kind) {
+                  case 'missing':
+                    return <div class="acc-status">该条目已被删除</div>;
+                  case 'failed':
+                    return (
+                      <div class="acc-status error">
+                        <span>{loaded.error}</span>
+                        <button
+                          type="button"
+                          class="link-btn"
+                          onClick={() => loadEntry(meta)}
+                        >
+                          重试
+                        </button>
+                      </div>
+                    );
+                  case 'ready': {
+                    const value = loaded.entry.value;
+                    if (value === '') {
+                      return <div class="acc-status">正文为空</div>;
+                    }
+                    if (showRaw) {
+                      return <pre class="json-block">{value}</pre>;
+                    }
+                    if (prettyJson) {
+                      return <pre class="json-block">{prettyJson}</pre>;
+                    }
+                    return (
+                      <div class="msg-body" style="font-size:13px">
+                        {renderMarkdown(value)}
+                      </div>
+                    );
+                  }
+                  default:
+                    return assertNever(loaded);
+                }
+              };
 
               return (
-                <div class="acc-item" key={entry.key}>
+                <div class="acc-item" key={meta.key}>
                   <button
                     type="button"
-                    class="acc-head"
-                    onClick={() => toggleStateKey(entry.key)}
+                    class="acc-trigger"
+                    aria-expanded={isOpen}
+                    onClick={() => toggleStateKey(meta.key)}
                   >
-                    <div class="acc-head-left">
-                      <span class="acc-key">{entry.key}</span>
-                      <span class="acc-ver">v{entry.version}</span>
+                    <div class="acc-head">
+                      <div class="acc-head-left">
+                        <span class="acc-key">{meta.key}</span>
+                        <span class="acc-ver">v{meta.version}</span>
+                      </div>
+                      <span class="acc-meta">
+                        {!isOpen && meta.updated_by ? `@${meta.updated_by} · ` : ''}
+                        {isOpen ? '▾' : '▸'}
+                      </span>
                     </div>
-                    <span class="acc-meta">
-                      {!isOpen && entry.updated_by ? `@${entry.updated_by} · ` : ''}
-                      {isOpen ? '▾' : '▸'}
-                    </span>
-                  </button>
 
-                  {!isOpen && firstLine ? <div class="acc-preview">{firstLine}</div> : null}
+                    {!isOpen ? (
+                      <div class="acc-overview">
+                        <div class={`acc-summary${meta.summary ? '' : ' muted'}`}>
+                          {meta.summary ?? '暂无摘要'}
+                        </div>
+                        <div class="acc-stats">
+                          <span>{metricsText}</span>
+                          {meta.updated_at ? (
+                            <span> · {formatRelativeTime(meta.updated_at)}</span>
+                          ) : null}
+                        </div>
+                      </div>
+                    ) : null}
+                  </button>
 
                   {isOpen ? (
                     <div class="acc-content">
+                      {meta.summary ? (
+                        <div class="acc-summary expanded">{meta.summary}</div>
+                      ) : null}
                       <div class="acc-toolbar">
                         <span>
-                          {entry.updated_by ? `由 @${entry.updated_by} 更新` : '已更新'}
-                          {entry.updated_at ? ` · ${formatRelativeTime(entry.updated_at)}` : ''}
+                          {meta.updated_by ? `由 @${meta.updated_by} 更新` : '已更新'}
+                          {meta.updated_at ? ` · ${formatRelativeTime(meta.updated_at)}` : ''}
+                          {' · '}
+                          {metricsText}
                         </span>
-                        <div class="acc-actions">
-                          <button
-                            type="button"
-                            class="link-btn"
-                            onClick={() =>
-                              setRawKeys((prev) => {
-                                const next = new Set(prev);
-                                if (next.has(entry.key)) next.delete(entry.key);
-                                else next.add(entry.key);
-                                return next;
-                              })
-                            }
-                          >
-                            {showRaw ? (prettyJson ? 'JSON' : 'Markdown') : '原文'}
-                          </button>
-                          <span>·</span>
-                          <button
-                            type="button"
-                            class="link-btn"
-                            onClick={() => copyText(entry.key, entry.value)}
-                          >
-                            {copiedKey === entry.key ? '已复制' : '复制'}
-                          </button>
-                        </div>
+                        {readyEntry ? (
+                          <div class="acc-actions">
+                            <button
+                              type="button"
+                              class="link-btn"
+                              onClick={() =>
+                                setRawKeys((prev) => {
+                                  const next = new Set(prev);
+                                  if (next.has(meta.key)) next.delete(meta.key);
+                                  else next.add(meta.key);
+                                  return next;
+                                })
+                              }
+                            >
+                              {showRaw ? (prettyJson ? 'JSON' : 'Markdown') : '原文'}
+                            </button>
+                            <span>·</span>
+                            <button
+                              type="button"
+                              class="link-btn"
+                              onClick={() => copyText(meta.key, readyEntry.value)}
+                            >
+                              {copiedKey === meta.key ? '已复制' : '复制'}
+                            </button>
+                          </div>
+                        ) : null}
                       </div>
 
-                      {showRaw ? (
-                        <pre class="json-block">{entry.value}</pre>
-                      ) : prettyJson ? (
-                        <pre class="json-block">{prettyJson}</pre>
-                      ) : (
-                        <div class="msg-body" style="font-size:13px">
-                          {renderMarkdown(entry.value)}
-                        </div>
-                      )}
+                      {renderExpandedBody()}
                     </div>
                   ) : null}
                 </div>

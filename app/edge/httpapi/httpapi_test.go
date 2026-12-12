@@ -7,7 +7,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
-	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"testing"
@@ -20,18 +20,62 @@ import (
 	"github.com/phantom5099/AgentAgora/app/platform/paths"
 )
 
-func newTestHTTPServer(t *testing.T) (*httptest.Server, *room.Service) {
+type liveTestServer struct {
+	URL   string
+	Close func()
+}
+
+func newTestHTTPServer(t *testing.T) (*liveTestServer, *room.Service) {
 	t.Helper()
+	dir := t.TempDir()
 	st, err := sqlite.Open(t.Context(), ":memory:")
 	if err != nil {
 		t.Fatalf("sqlite.Open: %v", err)
 	}
 	t.Cleanup(func() { _ = st.Close() })
-	roomSvc := room.NewService(st)
-	srv := httpapi.NewServer(roomSvc, nil, httpapi.Options{})
-	ts := httptest.NewServer(srv.Handler())
-	t.Cleanup(ts.Close)
-	return ts, roomSvc
+	roomSvc := room.NewService(t.Context(), st, nil)
+	srv := httpapi.NewServer(roomSvc, nil, nil, httpapi.Options{
+		DataDir: dir,
+		Host:    "127.0.0.1",
+		Port:    0,
+	})
+	srvCtx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() {
+		done <- srv.ListenAndServe(srvCtx)
+	}()
+	var closeOnce sync.Once
+	closeFn := func() {
+		closeOnce.Do(func() {
+			cancel()
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Errorf("ListenAndServe shutdown error: %v", err)
+				}
+			case <-time.After(4 * time.Second):
+				t.Errorf("test HTTP server did not shut down within 4s")
+			}
+		})
+	}
+	t.Cleanup(closeFn)
+
+	var baseURL string
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if info, rerr := paths.ReadDaemonInfo(dir); rerr == nil && info.Port > 0 {
+			cli := httpapi.NewClient(info.BaseURL())
+			if herr := cli.Health(t.Context()); herr == nil {
+				baseURL = info.BaseURL()
+				break
+			}
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if baseURL == "" {
+		t.Fatalf("test HTTP server did not become ready")
+	}
+	return &liveTestServer{URL: baseURL, Close: closeFn}, roomSvc
 }
 
 func TestLoopbackClientAutoHealAndWebDetailEndpoint(t *testing.T) {
@@ -85,21 +129,6 @@ func TestLoopbackClientAutoHealAndWebDetailEndpoint(t *testing.T) {
 	}
 }
 
-type noopHarnessPort struct{}
-
-func (noopHarnessPort) CheckSummonTarget(_ context.Context, r, h string) (string, string, error) {
-	return r, h, nil
-}
-func (noopHarnessPort) StageSummon(_ context.Context, _ harness.StageInput) (harness.RollbackFunc, int64, error) {
-	return func(context.Context) error { return nil }, 1, nil
-}
-func (noopHarnessPort) BindMemberDriver(_ context.Context, _, _, _, _, _ string, _ map[string]string) error {
-	return nil
-}
-func (noopHarnessPort) InspectWakeTarget(_ context.Context, _, _ string) (harness.TargetCheckSnapshot, error) {
-	return harness.TargetCheckSnapshot{}, nil
-}
-
 func TestHTTPErrorStatusTaxonomyAndGracefulShutdownCancelsWait(t *testing.T) {
 	t.Setenv("ANTIGRAVITY_LS_ADDRESS", "")
 	t.Setenv("ANTIGRAVITY_CSRF_TOKEN", "")
@@ -111,11 +140,12 @@ func TestHTTPErrorStatusTaxonomyAndGracefulShutdownCancelsWait(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = st.Close() })
 
-	roomSvc := room.NewService(st)
-	harnessSvc := harness.NewService(t.Context(), dir, noopHarnessPort{})
+	harnessSvc := harness.NewService(t.Context(), dir)
 	t.Cleanup(harnessSvc.Close)
+	roomSvc := room.NewService(t.Context(), st, harnessSvc)
+	t.Cleanup(roomSvc.Shutdown)
 
-	srv := httpapi.NewServer(roomSvc, harnessSvc, httpapi.Options{
+	srv := httpapi.NewServer(roomSvc, harnessSvc, nil, httpapi.Options{
 		DataDir: dir,
 		Host:    "127.0.0.1",
 		Port:    0,
@@ -146,13 +176,13 @@ func TestHTTPErrorStatusTaxonomyAndGracefulShutdownCancelsWait(t *testing.T) {
 	}
 
 	// 1. Unknown driver maps to 400 Bad Request, whereas missing runtime env maps to 503 Service Unavailable.
-	_, err = cli.Summon(t.Context(), harness.SummonRequest{Room: "r", Handle: "x", Driver: "no-such-drv", Prompt: "hi"})
+	_, err = cli.Summon(t.Context(), room.SummonRequest{Room: "r", Handle: "x", Driver: "no-such-drv", Prompt: "hi"})
 	var remErr *httpapi.RemoteError
 	if !errors.As(err, &remErr) || remErr.StatusCode != http.StatusBadRequest {
 		t.Fatalf("expected HTTP 400 RemoteError for unknown driver, got %T %v", err, err)
 	}
 
-	_, err = cli.Summon(t.Context(), harness.SummonRequest{Room: "r", Handle: "g", Driver: "gemini", Prompt: "hi"})
+	_, err = cli.Summon(t.Context(), room.SummonRequest{Room: "r", Handle: "g", Driver: "gemini", Prompt: "hi"})
 	if !errors.As(err, &remErr) || remErr.StatusCode != http.StatusServiceUnavailable {
 		t.Fatalf("expected HTTP 503 RemoteError for unavailable runtime env, got %T %v", err, err)
 	}
@@ -169,9 +199,16 @@ func TestHTTPErrorStatusTaxonomyAndGracefulShutdownCancelsWait(t *testing.T) {
 	waitDeadline := time.Now().Add(2 * time.Second)
 	waiterReady := false
 	for time.Now().Before(waitDeadline) {
-		if snap, ierr := roomSvc.InspectWakeMember(t.Context(), "r", "waiter"); ierr == nil && snap.Waiting {
-			waiterReady = true
-			break
+		if who, werr := roomSvc.Who(t.Context(), room.WhoRequest{Room: "r"}); werr == nil {
+			for _, m := range who.Members {
+				if m.Handle == "waiter" && m.Presence == room.PresenceWaiting {
+					waiterReady = true
+					break
+				}
+			}
+			if waiterReady {
+				break
+			}
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
@@ -298,8 +335,11 @@ func TestWebUIEndpointsPaginationSSESyncAndCSRF(t *testing.T) {
 	if _, err := cli.Join(ctx, room.JoinRequest{Room: "pag-room", Handle: "a", MaxHops: 2}); err != nil {
 		t.Fatalf("Join: %v", err)
 	}
-	if _, err := cli.State(ctx, room.StateRequest{Room: "pag-room", Handle: "a", Action: "set", Key: "plan", Value: "v1"}); err != nil {
+	if _, err := cli.State(ctx, room.StateRequest{Room: "pag-room", Handle: "a", Action: "set", Key: "plan", Summary: "接口计划", Value: "v1\nv2"}); err != nil {
 		t.Fatalf("State set: %v", err)
+	}
+	if _, err := cli.State(ctx, room.StateRequest{Room: "pag-room", Handle: "a", Action: "set", Key: "docs/api spec", Summary: "带斜杠与空格", Value: "hello world"}); err != nil {
+		t.Fatalf("State set special key: %v", err)
 	}
 	for _, body := range []string{"m1", "m2", "m3", "m4"} {
 		if _, err := cli.Post(ctx, room.PostRequest{Room: "pag-room", Handle: "a", Body: "@b " + body}); err != nil {
@@ -362,7 +402,7 @@ func TestWebUIEndpointsPaginationSSESyncAndCSRF(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GET detail page 1: %v", err)
 	}
-	var view1 httpapi.RoomDetailView
+	var view1 room.DetailResponse
 	_ = json.NewDecoder(page1Resp.Body).Decode(&view1)
 	_ = page1Resp.Body.Close()
 	if !view1.HasMoreHistory || len(view1.RecentMessages) != 2 || view1.RecentMessages[0].Seq != 3 || view1.RecentMessages[1].Seq != 4 || view1.ActiveWakes == nil {
@@ -371,12 +411,43 @@ func TestWebUIEndpointsPaginationSSESyncAndCSRF(t *testing.T) {
 	if len(view1.Events) != 1 || view1.Events[0].Handle != "a" || view1.Events[0].Kind != "left" || view1.Events[0].AfterSeq != 4 {
 		t.Fatalf("expected leave event in page 1 detail view, got %+v", view1.Events)
 	}
+	if len(view1.State) != 2 || view1.State[1].Key != "plan" || view1.State[1].Summary != "接口计划" || view1.State[1].Lines != 2 || view1.State[1].SizeBytes != len("v1\nv2") {
+		t.Fatalf("expected lightweight StateMeta in GET detail view, got %+v", view1.State)
+	}
+
+	// Verify GET /api/v1/rooms/{room}/state?key=... returns full single entry (including slash/space keys), 404 on missing, 400 on empty key.
+	entryResp, err := http.Get(ts.URL + "/api/v1/rooms/pag-room/state?key=" + url.QueryEscape("docs/api spec"))
+	if err != nil {
+		t.Fatalf("GET state entry: %v", err)
+	}
+	var gotEntry room.StateEntry
+	_ = json.NewDecoder(entryResp.Body).Decode(&gotEntry)
+	_ = entryResp.Body.Close()
+	if entryResp.StatusCode != http.StatusOK || gotEntry.Key != "docs/api spec" || gotEntry.Value != "hello world" || gotEntry.Summary != "带斜杠与空格" {
+		t.Fatalf("unexpected GET state entry: status=%d body=%+v", entryResp.StatusCode, gotEntry)
+	}
+	missResp, err := http.Get(ts.URL + "/api/v1/rooms/pag-room/state?key=nonexistent")
+	if err != nil {
+		t.Fatalf("GET missing state entry: %v", err)
+	}
+	_ = missResp.Body.Close()
+	if missResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 for missing state entry, got %d", missResp.StatusCode)
+	}
+	emptyKeyResp, err := http.Get(ts.URL + "/api/v1/rooms/pag-room/state")
+	if err != nil {
+		t.Fatalf("GET empty key state entry: %v", err)
+	}
+	_ = emptyKeyResp.Body.Close()
+	if emptyKeyResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for empty state key, got %d", emptyKeyResp.StatusCode)
+	}
 
 	page2Resp, err := http.Get(ts.URL + "/api/v1/rooms/pag-room?limit=2&before_seq=3")
 	if err != nil {
 		t.Fatalf("GET detail page 2: %v", err)
 	}
-	var view2 httpapi.RoomDetailView
+	var view2 room.DetailResponse
 	_ = json.NewDecoder(page2Resp.Body).Decode(&view2)
 	_ = page2Resp.Body.Close()
 	if view2.HasMoreHistory || len(view2.RecentMessages) != 2 || view2.RecentMessages[0].Seq != 1 || view2.RecentMessages[1].Seq != 2 {

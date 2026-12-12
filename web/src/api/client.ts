@@ -1,23 +1,42 @@
 import {
   parseApiErrorMessage,
+  parseAuthMeResponse,
   parseListDriversResponse,
   parseListRoomsResponse,
   parseMessageFrame,
+  parseMobilePairResponse,
+  parseMobileSessionsResponse,
+  parseMobileStatusResponse,
+  parseMobileTOTPSetupResponse,
+  parseMobileTOTPStatusResponse,
+  parseOkEnvelope,
   parsePostMessageResponse,
   parseRecentMessagesResponse,
   parseRoomDetailResponse,
   parseRoomEnvelope,
+  parseStateEntry,
+  parseSummonResponse,
   parseSyncEventFrame,
 } from './parse';
 import type {
+  AuthMeResponse,
   ListDriversResponse,
   ListRoomsResponse,
   Message,
+  MobilePairRequest,
+  MobilePairResponse,
+  MobileSessionsResponse,
+  MobileStatusResponse,
+  MobileTOTPSetupResponse,
+  MobileTOTPStatusResponse,
   PostMessageRequest,
   PostMessageResponse,
   RecentMessagesResponse,
   Room,
   RoomDetailResponse,
+  StateEntry,
+  SummonRequest,
+  SummonResponse,
   SyncEvent,
 } from './types';
 
@@ -110,6 +129,19 @@ export function fetchRoomDetail(
   );
 }
 
+export function fetchRoomStateEntry(
+  roomName: string,
+  key: string,
+  signal?: AbortSignal,
+): Promise<StateEntry> {
+  const q = new URLSearchParams({ key });
+  return requestJSON(
+    `/api/v1/rooms/${encodeURIComponent(roomName)}/state?${q.toString()}`,
+    parseStateEntry,
+    withOptionalSignal(signal),
+  );
+}
+
 export function fetchDrivers(signal?: AbortSignal): Promise<ListDriversResponse> {
   return requestJSON('/api/v1/drivers', parseListDriversResponse, withOptionalSignal(signal));
 }
@@ -140,6 +172,99 @@ export function closeRoom(room: string, signal?: AbortSignal): Promise<{ readonl
   return postJSON('/api/v1/rooms/close', { room }, parseRoomEnvelope, signal);
 }
 
+export function summonAgent(req: SummonRequest, signal?: AbortSignal): Promise<SummonResponse> {
+  return postJSON('/api/v1/rooms/summon', req, parseSummonResponse, signal);
+}
+
+export function fetchAuthMe(signal?: AbortSignal): Promise<AuthMeResponse> {
+  return requestJSON('/api/v1/auth/me', parseAuthMeResponse, withOptionalSignal(signal));
+}
+
+export function redeemMobilePair(
+  req: { readonly code: string; readonly label?: string },
+  signal?: AbortSignal,
+): Promise<AuthMeResponse> {
+  return postJSON('/api/v1/auth/pair', req, parseAuthMeResponse, signal);
+}
+
+export function verifyMobileTOTP(
+  req: { readonly code: string; readonly label?: string },
+  signal?: AbortSignal,
+): Promise<AuthMeResponse> {
+  return postJSON('/api/v1/auth/totp', req, parseAuthMeResponse, signal);
+}
+
+export function logoutMobile(signal?: AbortSignal): Promise<void> {
+  return postJSON('/api/v1/auth/logout', {}, parseOkEnvelope, signal);
+}
+
+export function fetchMobileStatus(signal?: AbortSignal): Promise<MobileStatusResponse> {
+  return requestJSON('/api/v1/mobile/status', parseMobileStatusResponse, withOptionalSignal(signal));
+}
+
+export function createMobilePair(
+  req: MobilePairRequest,
+  signal?: AbortSignal,
+): Promise<MobilePairResponse> {
+  return postJSON('/api/v1/mobile/pair', req, parseMobilePairResponse, signal);
+}
+
+export function fetchMobileSessions(signal?: AbortSignal): Promise<MobileSessionsResponse> {
+  return requestJSON(
+    '/api/v1/mobile/sessions',
+    parseMobileSessionsResponse,
+    withOptionalSignal(signal),
+  );
+}
+
+const MOBILE_SESSION_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
+
+export function revokeMobileSession(id: string, signal?: AbortSignal): Promise<void> {
+  const trimmed = id.trim();
+  if (!MOBILE_SESSION_ID_RE.test(trimmed)) {
+    return Promise.reject(new ApiError(400, 'invalid mobile session id'));
+  }
+  const init: RequestInit = {
+    method: 'DELETE',
+    ...(signal !== undefined ? { signal } : {}),
+  };
+  return requestJSON(
+    `/api/v1/mobile/sessions/${encodeURIComponent(trimmed)}`,
+    parseOkEnvelope,
+    init,
+  );
+}
+
+export function revokeAllMobileSessions(signal?: AbortSignal): Promise<void> {
+  const init: RequestInit = {
+    method: 'DELETE',
+    ...(signal !== undefined ? { signal } : {}),
+  };
+  return requestJSON('/api/v1/mobile/sessions', parseOkEnvelope, init);
+}
+
+export function setupMobileTOTP(
+  req: { readonly account?: string },
+  signal?: AbortSignal,
+): Promise<MobileTOTPSetupResponse> {
+  return postJSON('/api/v1/mobile/totp/setup', req, parseMobileTOTPSetupResponse, signal);
+}
+
+export function confirmMobileTOTP(
+  req: { readonly code: string; readonly allow_summon?: boolean },
+  signal?: AbortSignal,
+): Promise<MobileTOTPStatusResponse> {
+  return postJSON('/api/v1/mobile/totp/confirm', req, parseMobileTOTPStatusResponse, signal);
+}
+
+export function disableMobileTOTP(signal?: AbortSignal): Promise<MobileTOTPStatusResponse> {
+  const init: RequestInit = {
+    method: 'DELETE',
+    ...(signal !== undefined ? { signal } : {}),
+  };
+  return requestJSON('/api/v1/mobile/totp', parseMobileTOTPStatusResponse, init);
+}
+
 export interface GlobalStreamHandlers {
   readonly onMessage: (msg: Message) => void;
   readonly onSync: (ev: SyncEvent) => void;
@@ -147,11 +272,17 @@ export interface GlobalStreamHandlers {
   readonly onError: () => void;
 }
 
+export interface GlobalEventStream {
+  readonly close: () => void;
+  readonly ensureConnected: () => void;
+}
+
 /**
  * Maintains one global SSE connection across all rooms (no reconnect on room switch).
- * Automatically recreates EventSource with bounded backoff if a proxy/non-200 error moves it to CLOSED.
+ * Automatically recreates EventSource with bounded backoff if a proxy/non-200 error moves it to CLOSED,
+ * and exposes ensureConnected() for mobile visibilitychange / online resume.
  */
-export function subscribeGlobalEvents(handlers: GlobalStreamHandlers): () => void {
+export function subscribeGlobalEvents(handlers: GlobalStreamHandlers): GlobalEventStream {
   let closedByCaller = false;
   let es: EventSource | null = null;
   let retryTimer: number | null = null;
@@ -227,12 +358,24 @@ export function subscribeGlobalEvents(handlers: GlobalStreamHandlers): () => voi
 
   connect();
 
-  return () => {
-    closedByCaller = true;
-    if (retryTimer !== null) {
-      window.clearTimeout(retryTimer);
-      retryTimer = null;
-    }
-    cleanupCurrent();
+  return {
+    close: () => {
+      closedByCaller = true;
+      if (retryTimer !== null) {
+        window.clearTimeout(retryTimer);
+        retryTimer = null;
+      }
+      cleanupCurrent();
+    },
+    ensureConnected: () => {
+      if (closedByCaller) return;
+      if (es && es.readyState === EventSource.OPEN) return;
+      if (retryTimer !== null) {
+        window.clearTimeout(retryTimer);
+        retryTimer = null;
+      }
+      retryDelayMs = 1000;
+      connect();
+    },
   };
 }

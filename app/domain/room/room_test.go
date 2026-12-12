@@ -4,15 +4,70 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"math"
 	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	_ "github.com/ncruces/go-sqlite3/driver"
 
+	"github.com/phantom5099/AgentAgora/app/domain/driver"
 	"github.com/phantom5099/AgentAgora/app/domain/room"
 	"github.com/phantom5099/AgentAgora/app/domain/room/sqlite"
 )
+
+type fakeDriverRuntime struct {
+	inspectFn func(name string) (driver.Capabilities, error)
+	prepareFn func(ctx context.Context, in driver.SpawnInput) (driver.SpawnPlan, error)
+	wakeFn    func(ctx context.Context, in driver.WakeInput) error
+}
+
+func (f *fakeDriverRuntime) Inspect(name string) (driver.Capabilities, error) {
+	if f.inspectFn != nil {
+		return f.inspectFn(name)
+	}
+	switch name {
+	case "manual":
+		return driver.Capabilities{Canonical: "manual", SupportsSpawn: false, SupportsWake: false}, nil
+	case "nowake":
+		return driver.Capabilities{Canonical: "nowake", SupportsSpawn: true, SupportsWake: false}, nil
+	case "gemini":
+		return driver.Capabilities{Canonical: "antigravity-app", SupportsSpawn: true, SupportsWake: true}, nil
+	default:
+		return driver.Capabilities{Canonical: name, SupportsSpawn: true, SupportsWake: true}, nil
+	}
+}
+
+func (f *fakeDriverRuntime) PrepareSpawn(ctx context.Context, in driver.SpawnInput) (driver.SpawnPlan, error) {
+	if f.prepareFn != nil {
+		return f.prepareFn(ctx, in)
+	}
+	caps, err := f.Inspect(in.Driver)
+	if err != nil {
+		return driver.SpawnPlan{}, err
+	}
+	if !caps.SupportsSpawn {
+		return driver.SpawnPlan{Canonical: caps.Canonical, SupportsWake: caps.SupportsWake}, nil
+	}
+	return driver.SpawnPlan{
+		Canonical:       caps.Canonical,
+		SupportsWake:    caps.SupportsWake,
+		ResolvedBaseURL: in.BaseURL,
+		Start: func(_ context.Context, _ func(context.Context, string)) (string, error) {
+			return "ext_sess_1", nil
+		},
+	}, nil
+}
+
+func (f *fakeDriverRuntime) Wake(ctx context.Context, in driver.WakeInput) error {
+	if f.wakeFn != nil {
+		return f.wakeFn(ctx, in)
+	}
+	return nil
+}
 
 func newTestService(t *testing.T) *room.Service {
 	t.Helper()
@@ -21,7 +76,19 @@ func newTestService(t *testing.T) *room.Service {
 		t.Fatalf("sqlite.Open: %v", err)
 	}
 	t.Cleanup(func() { _ = st.Close() })
-	return room.NewService(st)
+	return room.NewService(t.Context(), st, nil)
+}
+
+func newTestServiceWithDrivers(t *testing.T, rt driver.Runtime) *room.Service {
+	t.Helper()
+	st, err := sqlite.Open(t.Context(), ":memory:")
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	svc := room.NewService(t.Context(), st, rt)
+	t.Cleanup(svc.Shutdown)
+	return svc
 }
 
 func TestWaitWakesOnMentionAndRoomClose(t *testing.T) {
@@ -118,49 +185,117 @@ func TestWaitWakesOnMentionAndRoomClose(t *testing.T) {
 	}
 }
 
-func TestSummonStageDoesNotFakeActiveAndRollsBackCleanly(t *testing.T) {
-	svc := newTestService(t)
-	ctx := context.Background()
+func TestSummonPreflightRollbackLateBindAndWakePolicies(t *testing.T) {
+	ctx := t.Context()
+	preflightErr := errors.New("preflight failed")
+	launchErr := errors.New("phase C launch failed")
+
+	var (
+		mu             sync.Mutex
+		mode           = "preflight_fail"
+		stagedPresence room.Presence
+		asyncBindFn    func(context.Context, string)
+		wakeBlock      = make(chan struct{})
+		wakeCalls      atomic.Int32
+		wakeStarted    = make(chan struct{}, 4)
+	)
+	var svc *room.Service
+	rt := &fakeDriverRuntime{
+		prepareFn: func(_ context.Context, in driver.SpawnInput) (driver.SpawnPlan, error) {
+			if in.Driver == "manual" {
+				return driver.SpawnPlan{Canonical: "manual", SupportsWake: false}, nil
+			}
+			mu.Lock()
+			cur := mode
+			mu.Unlock()
+			switch cur {
+			case "preflight_fail":
+				return driver.SpawnPlan{}, preflightErr
+			case "phase_c_fail":
+				return driver.SpawnPlan{
+					Canonical:    in.Driver,
+					SupportsWake: true,
+					Start: func(sctx context.Context, _ func(context.Context, string)) (string, error) {
+						who, err := svc.Who(sctx, room.WhoRequest{Room: in.Room, IncludeOffline: true})
+						if err == nil {
+							for _, m := range who.Members {
+								if m.Handle == in.Handle {
+									mu.Lock()
+									stagedPresence = m.Presence
+									mu.Unlock()
+								}
+							}
+						}
+						return "", launchErr
+					},
+				}, nil
+			case "async_spawning":
+				return driver.SpawnPlan{
+					Canonical:       in.Driver,
+					SupportsWake:    true,
+					ResolvedBaseURL: "http://127.0.0.1:23817",
+					Start: func(_ context.Context, onLate func(context.Context, string)) (string, error) {
+						mu.Lock()
+						asyncBindFn = onLate
+						mu.Unlock()
+						return "", nil
+					},
+				}, nil
+			default:
+				return driver.SpawnPlan{
+					Canonical:       in.Driver,
+					SupportsWake:    true,
+					PreAssignedID:   "pre_1",
+					ResolvedBaseURL: in.BaseURL,
+					Start: func(_ context.Context, _ func(context.Context, string)) (string, error) {
+						return "pre_1", nil
+					},
+				}, nil
+			}
+		},
+		wakeFn: func(_ context.Context, _ driver.WakeInput) error {
+			wakeCalls.Add(1)
+			select {
+			case wakeStarted <- struct{}{}:
+			default:
+			}
+			<-wakeBlock
+			return nil
+		},
+	}
+	svc = newTestServiceWithDrivers(t, rt)
 
 	if _, err := svc.Join(ctx, room.JoinRequest{Room: "test-summon", Handle: "tester", SessionID: "s_tester"}); err != nil {
 		t.Fatalf("Join tester: %v", err)
 	}
 
-	staging, msg, err := svc.StageSummon(ctx, room.StageSummonParams{
-		Room:         "test-summon",
-		Handle:       "gemini",
-		CallerHandle: "tester",
-		Driver:       "antigravity-app",
-		WakePolicy:   "auto",
-		HandoffBody:  "@gemini round 1 task",
-	})
-	if err != nil {
-		t.Fatalf("StageSummon: %v", err)
+	// 1. Phase A preflight failure leaves 0 DB writes.
+	if _, err := svc.Summon(ctx, room.SummonRequest{
+		Room: "test-summon", Handle: "gemini", CallerHandle: "tester", Driver: "gemini", Prompt: "round 1",
+	}); !errors.Is(err, preflightErr) {
+		t.Fatalf("expected preflightErr, got %v", err)
 	}
-	if msg.Seq != 1 {
-		t.Fatalf("expected handoff seq=1, got %d", msg.Seq)
+	det0, err := svc.Detail(ctx, room.DetailRequest{Room: "test-summon"})
+	if err != nil || det0.Room.Seq != 0 || len(det0.RecentMessages) != 0 || len(det0.Members) != 1 {
+		t.Fatalf("expected 0 DB writes on Phase A failure, got err=%v seq=%d msgs=%d members=%d",
+			err, det0.Room.Seq, len(det0.RecentMessages), len(det0.Members))
 	}
 
-	who, err := svc.Who(ctx, room.WhoRequest{Room: "test-summon", IncludeOffline: true})
-	if err != nil {
-		t.Fatalf("Who: %v", err)
+	// 2. Phase C failure stages member as offline (no fake active lease) then rolls back member, message, and caller cursors.
+	mu.Lock()
+	mode = "phase_c_fail"
+	mu.Unlock()
+	if _, err := svc.Summon(ctx, room.SummonRequest{
+		Room: "test-summon", Handle: "gemini", CallerHandle: "tester", Driver: "gemini", Prompt: "round 1 task",
+	}); !errors.Is(err, launchErr) {
+		t.Fatalf("expected launchErr, got %v", err)
 	}
-	for _, m := range who.Members {
-		if m.Handle == "gemini" && m.Presence != room.PresenceOffline {
-			t.Fatalf("staged un-connected member must be offline, got %s", m.Presence)
-		}
+	if stagedPresence != room.PresenceOffline {
+		t.Fatalf("staged un-connected member must be offline, got %s", stagedPresence)
 	}
-
-	if err := svc.RollbackSummon(ctx, staging); err != nil {
-		t.Fatalf("RollbackSummon: %v", err)
-	}
-
 	detail, err := svc.Detail(ctx, room.DetailRequest{Room: "test-summon"})
-	if err != nil {
-		t.Fatalf("Detail: %v", err)
-	}
-	if detail.Room.Seq != 0 || len(detail.RecentMessages) != 0 {
-		t.Fatalf("expected orphan handoff rolled back, got seq=%d msgs=%d", detail.Room.Seq, len(detail.RecentMessages))
+	if err != nil || detail.Room.Seq != 0 || len(detail.RecentMessages) != 0 {
+		t.Fatalf("expected orphan handoff rolled back, got err=%v seq=%d msgs=%d", err, detail.Room.Seq, len(detail.RecentMessages))
 	}
 	for _, m := range detail.Members {
 		if m.Handle == "gemini" {
@@ -171,7 +306,7 @@ func TestSummonStageDoesNotFakeActiveAndRollsBackCleanly(t *testing.T) {
 		}
 	}
 
-	// Verify tester still receives the next seq=1 message after rollback, and re-summon rollback on prior offline member works.
+	// Verify tester still receives seq=1 message after rollback, and re-summon rollback on prior offline member works.
 	if _, err := svc.Join(ctx, room.JoinRequest{Room: "test-summon", Handle: "peer", SessionID: "s_peer"}); err != nil {
 		t.Fatalf("Join peer: %v", err)
 	}
@@ -182,24 +317,92 @@ func TestSummonStageDoesNotFakeActiveAndRollsBackCleanly(t *testing.T) {
 	if err != nil || len(readAfter.Messages) != 1 || readAfter.Messages[0].Seq != 1 {
 		t.Fatalf("expected tester to read seq=1 message after rollback, got err=%v %+v", err, readAfter)
 	}
-
 	if _, err := svc.Leave(ctx, room.LeaveRequest{Room: "test-summon", Handle: "peer"}); err != nil {
 		t.Fatalf("Leave peer: %v", err)
 	}
-	resummonStage, _, err := svc.StageSummon(ctx, room.StageSummonParams{
-		Room: "test-summon", Handle: "peer", CallerHandle: "@Tester",
-		Driver: "codex", WakePolicy: "auto", HandoffBody: "@peer retry",
-	})
-	if err != nil {
-		t.Fatalf("StageSummon prior member: %v", err)
-	}
-	if err := svc.RollbackSummon(ctx, resummonStage); err != nil {
-		t.Fatalf("RollbackSummon prior member: %v", err)
+	if _, err := svc.Summon(ctx, room.SummonRequest{
+		Room: "test-summon", Handle: "peer", CallerHandle: "@Tester", Driver: "codex", Prompt: "retry",
+	}); !errors.Is(err, launchErr) {
+		t.Fatalf("expected launchErr on prior offline member re-summon, got %v", err)
 	}
 	detail2, _ := svc.Detail(ctx, room.DetailRequest{Room: "test-summon"})
 	if detail2.Room.Seq != 1 || len(detail2.RecentMessages) != 1 {
 		t.Fatalf("expected failed re-summon on offline prior member to roll back handoff cleanly, got seq=%d msgs=%d",
 			detail2.Room.Seq, len(detail2.RecentMessages))
+	}
+
+	// 3. Async spawning returns status="spawning", uninitialized_session before late bind, then waking_l3 + ActiveWakes after late bind.
+	mu.Lock()
+	mode = "async_spawning"
+	mu.Unlock()
+	sumResp, err := svc.Summon(ctx, room.SummonRequest{
+		Room: "test-summon", Handle: "cc", CallerHandle: "tester", Driver: "localhttp", Prompt: "review",
+	})
+	if err != nil || sumResp.Status != "spawning" || sumResp.ExternalSessionID != "" || sumResp.MessageSeq != 2 {
+		t.Fatalf("unexpected async summon response: err=%v %+v", err, sumResp)
+	}
+	uninitPost, err := svc.Post(ctx, room.PostRequest{Room: "test-summon", Handle: "tester", Body: "@cc ping before bind"})
+	if err != nil || len(uninitPost.Receipts) != 1 || uninitPost.Receipts[0].Status != "uninitialized_session" {
+		t.Fatalf("expected uninitialized_session before late bind, got err=%v %+v", err, uninitPost.Receipts)
+	}
+
+	// Simulate late session ID emission -> persists external_session_id -> Post triggers waking_l3 & Detail.ActiveWakes.
+	mu.Lock()
+	cb := asyncBindFn
+	mu.Unlock()
+	cb(ctx, "sess_late_99")
+
+	wakingPost, err := svc.Post(ctx, room.PostRequest{Room: "test-summon", Handle: "tester", Body: "@cc ping after bind"})
+	if err != nil || len(wakingPost.Receipts) != 1 || wakingPost.Receipts[0].Status != "waking_l3" {
+		t.Fatalf("expected waking_l3 after late bind, got err=%v %+v", err, wakingPost.Receipts)
+	}
+	select {
+	case <-wakeStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("expected L3 wake worker to invoke runtime.Wake")
+	}
+	coalescedPost, err := svc.Post(ctx, room.PostRequest{Room: "test-summon", Handle: "tester", Body: "@cc second ping"})
+	if err != nil || len(coalescedPost.Receipts) != 1 || coalescedPost.Receipts[0].Status != "coalesced_l3" {
+		t.Fatalf("expected coalesced_l3 while wake in flight, got err=%v %+v", err, coalescedPost.Receipts)
+	}
+	detActive, err := svc.Detail(ctx, room.DetailRequest{Room: "test-summon"})
+	if err != nil || len(detActive.ActiveWakes) != 1 || detActive.ActiveWakes[0].Handle != "cc" || !detActive.ActiveWakes[0].Coalesced {
+		t.Fatalf("expected ActiveWakes in DetailResponse, got err=%v %+v", err, detActive.ActiveWakes)
+	}
+	// Mark @cc as having read up to latest seq before releasing first wake -> coalesced re-check skips second wake.
+	if _, err := svc.Read(ctx, room.ReadRequest{Room: "test-summon", Handle: "cc"}); err != nil {
+		t.Fatalf("Read cc: %v", err)
+	}
+	close(wakeBlock)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		d, _ := svc.Detail(ctx, room.DetailRequest{Room: "test-summon"})
+		if len(d.ActiveWakes) == 0 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if wakeCalls.Load() != 1 {
+		t.Fatalf("expected coalesced wake skipped after Read, got %d wake calls", wakeCalls.Load())
+	}
+
+	// 4. Manual driver returns manual_invite_required before Join, then falls back to normal Presence once joined.
+	manResp, err := svc.Summon(ctx, room.SummonRequest{
+		Room: "test-summon", Handle: "mpeer", CallerHandle: "tester", Driver: "manual", Prompt: "inspect",
+	})
+	if err != nil || manResp.Status != "manual_invite_required" || manResp.InvitePrompt == "" {
+		t.Fatalf("unexpected manual summon: err=%v %+v", err, manResp)
+	}
+	manOffline, err := svc.Post(ctx, room.PostRequest{Room: "test-summon", Handle: "tester", Body: "@mpeer round 2"})
+	if err != nil || len(manOffline.Receipts) != 1 || manOffline.Receipts[0].Status != "manual_invite_required" {
+		t.Fatalf("expected manual_invite_required before join, got err=%v %+v", err, manOffline.Receipts)
+	}
+	if _, err := svc.Join(ctx, room.JoinRequest{Room: "test-summon", Handle: "mpeer", SessionID: "s_manual"}); err != nil {
+		t.Fatalf("Join mpeer: %v", err)
+	}
+	manOnline, err := svc.Post(ctx, room.PostRequest{Room: "test-summon", Handle: "tester", Body: "@mpeer round 3"})
+	if err != nil || len(manOnline.Receipts) != 1 || manOnline.Receipts[0].Status != "queued_active" {
+		t.Fatalf("expected live manual peer to fall through to queued_active, got err=%v %+v", err, manOnline.Receipts)
 	}
 }
 
@@ -209,9 +412,9 @@ func TestBlackboardOptimisticLock(t *testing.T) {
 
 	v0 := int64(0)
 	st1, err := svc.State(ctx, room.StateRequest{
-		Room: "ops", Handle: "a", Action: "set", Key: "plan", Value: "v1", ExpectedVersion: &v0,
+		Room: "ops", Handle: "a", Action: "set", Key: "plan", Summary: "第一版计划", Value: "v1\nline2", ExpectedVersion: &v0,
 	})
-	if err != nil || st1.Entry == nil || st1.Entry.Version != 1 {
+	if err != nil || st1.Meta == nil || st1.Meta.Version != 1 || st1.Meta.Summary != "第一版计划" || st1.Meta.SizeBytes != len("v1\nline2") || st1.Meta.Lines != 2 {
 		t.Fatalf("set v1 failed: %v %+v", err, st1)
 	}
 	if _, err := svc.State(ctx, room.StateRequest{
@@ -222,7 +425,7 @@ func TestBlackboardOptimisticLock(t *testing.T) {
 }
 
 func TestLoopGuardDerivedPauseAndResume(t *testing.T) {
-	svc := newTestService(t)
+	svc := newTestServiceWithDrivers(t, &fakeDriverRuntime{})
 	ctx := context.Background()
 
 	if _, err := svc.Join(ctx, room.JoinRequest{Room: "guard", Handle: "a", SessionID: "s1", MaxHops: 2}); err != nil {
@@ -250,8 +453,8 @@ func TestLoopGuardDerivedPauseAndResume(t *testing.T) {
 	if len(tripped.Receipts) != 1 || tripped.Receipts[0].Status != "suppressed_loop_guard" {
 		t.Fatalf("expected suppressed_loop_guard on 3rd hop, got %+v", tripped.Receipts)
 	}
-	if _, _, err := svc.CheckSummonTarget(ctx, "guard", "c"); err == nil {
-		t.Fatalf("expected CheckSummonTarget rejected while loop guard is paused")
+	if _, err := svc.Summon(ctx, room.SummonRequest{Room: "guard", Handle: "c", Driver: "manual", Prompt: "blocked"}); !errors.Is(err, room.ErrRoomPaused) {
+		t.Fatalf("expected Summon rejected with ErrRoomPaused while loop guard is paused, got %v", err)
 	}
 
 	// Resume clears ConsecutiveWakes so subsequent waking messages deliver normally again.
@@ -323,8 +526,8 @@ func TestPersistedWakeReceiptsAndMemberExitEvents(t *testing.T) {
 	for sseMsg == nil {
 		select {
 		case ev := <-sub.Ch:
-			if me, ok := ev.(room.MessageEvent); ok && me.Message.Seq == 1 {
-				cp := me.Message
+			if ev.Message != nil && ev.Message.Seq == 1 {
+				cp := *ev.Message
 				sseMsg = &cp
 			}
 		case <-deadline:
@@ -503,6 +706,12 @@ CREATE TABLE room_state (
 		_ = rawDB.Close()
 		t.Fatalf("seed message: %v", err)
 	}
+	legacyVal := "旧黑板第一行\n第二行\n"
+	if _, err := rawDB.Exec(`INSERT INTO room_state VALUES ('old-room', 'legacy-plan', ?, 2, 'codex', ?)`,
+		legacyVal, seenAt.Format(time.RFC3339Nano)); err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("seed room_state: %v", err)
+	}
 	if err := rawDB.Close(); err != nil {
 		t.Fatalf("close legacy db: %v", err)
 	}
@@ -513,7 +722,7 @@ CREATE TABLE room_state (
 	}
 	defer func() { _ = st.Close() }()
 
-	svc := room.NewService(st)
+	svc := room.NewService(t.Context(), st, nil)
 	det, err := svc.Detail(t.Context(), room.DetailRequest{Room: "old-room"})
 	if err != nil {
 		t.Fatalf("Detail migrated room: %v", err)
@@ -523,6 +732,13 @@ CREATE TABLE room_state (
 	}
 	if len(det.Members) != 1 || det.Members[0].LeaveReason != "expired" || det.Members[0].LeftAt == nil || !det.Members[0].LeftAt.Equal(expiredAt) {
 		t.Fatalf("expected expired lease enrichment on migrated member, got %+v", det.Members)
+	}
+	if len(det.State) != 1 || det.State[0].Key != "legacy-plan" || det.State[0].Summary != "" || det.State[0].SizeBytes != len(legacyVal) || det.State[0].Lines != 2 || det.State[0].Version != 2 {
+		t.Fatalf("unexpected migrated legacy state meta: %+v", det.State)
+	}
+	fullLegacy, err := svc.GetStateEntry(t.Context(), "old-room", "legacy-plan")
+	if err != nil || fullLegacy.Value != legacyVal || fullLegacy.Summary != "" || fullLegacy.SizeBytes != len(legacyVal) || fullLegacy.Lines != 2 {
+		t.Fatalf("unexpected migrated legacy state entry: err=%v entry=%+v", err, fullLegacy)
 	}
 }
 
@@ -606,7 +822,7 @@ func TestWaitExitDoesNotReviveLeftOrDisconnectedMemberAndSuppressedFilterAll(t *
 }
 
 func TestStrictWakePolicyAndMissingBlackboardKey(t *testing.T) {
-	svc := newTestService(t)
+	svc := newTestServiceWithDrivers(t, &fakeDriverRuntime{})
 	ctx := t.Context()
 
 	if _, err := svc.Join(ctx, room.JoinRequest{Room: "strict", Handle: "alice", WakePolicy: "autoo"}); !errors.Is(err, room.ErrInvalidArgument) {
@@ -622,15 +838,20 @@ func TestStrictWakePolicyAndMissingBlackboardKey(t *testing.T) {
 		t.Fatalf("expected missing key Entry=nil err=nil, got err=%v resp=%+v", err, missing)
 	}
 
-	// Invalid caller handle on StageSummon must return ErrInvalidArgument instead of silently falling back to "summon".
-	if _, _, err := svc.StageSummon(ctx, room.StageSummonParams{
-		Room: "strict", Handle: "peer", CallerHandle: "bad caller!", Driver: "codex", HandoffBody: "@peer hi",
+	// Invalid caller handle and invalid wake_policy on Summon must return ErrInvalidArgument with zero DB writes.
+	if _, err := svc.Summon(ctx, room.SummonRequest{
+		Room: "strict", Handle: "peer", CallerHandle: "bad caller!", Driver: "codex", Prompt: "hi",
 	}); !errors.Is(err, room.ErrInvalidArgument) {
 		t.Fatalf("expected ErrInvalidArgument for invalid CallerHandle, got %v", err)
 	}
+	if _, err := svc.Summon(ctx, room.SummonRequest{
+		Room: "strict", Handle: "peer", Driver: "codex", Prompt: "hi", WakePolicy: "autoo",
+	}); !errors.Is(err, room.ErrInvalidArgument) {
+		t.Fatalf("expected ErrInvalidArgument for invalid WakePolicy, got %v", err)
+	}
 }
 
-func TestCloseInactiveAndInspectWakeMember(t *testing.T) {
+func TestCloseInactiveAndWaitPresence(t *testing.T) {
 	svc := newTestService(t)
 	ctx := t.Context()
 
@@ -653,11 +874,7 @@ func TestCloseInactiveAndInspectWakeMember(t *testing.T) {
 		t.Fatalf("Close already-closed: %v", err)
 	}
 
-	// InspectWakeMember returns consistent room + member + waiter snapshot in both idle and active-wait states.
-	snap, err := svc.InspectWakeMember(ctx, "active", "alice")
-	if err != nil || snap.Room.Name != "active" || snap.Member.Handle != "alice" || snap.Waiting || snap.Room.Closed {
-		t.Fatalf("unexpected InspectWakeMember snapshot (not waiting): err=%v snap=%+v", err, snap)
-	}
+	// Who reports PresenceWaiting while Wait is blocked and returns to PresenceActive after cancel.
 	waitCtx, cancelWait := context.WithCancel(ctx)
 	waitDone := make(chan struct{})
 	go func() {
@@ -667,8 +884,8 @@ func TestCloseInactiveAndInspectWakeMember(t *testing.T) {
 	deadline := time.Now().Add(1 * time.Second)
 	sawWaiting := false
 	for time.Now().Before(deadline) {
-		ws, werr := svc.InspectWakeMember(ctx, "active", "alice")
-		if werr == nil && ws.Waiting {
+		who, werr := svc.Who(ctx, room.WhoRequest{Room: "active"})
+		if werr == nil && len(who.Members) == 1 && who.Members[0].Presence == room.PresenceWaiting {
 			sawWaiting = true
 			break
 		}
@@ -677,10 +894,10 @@ func TestCloseInactiveAndInspectWakeMember(t *testing.T) {
 	cancelWait()
 	<-waitDone
 	if !sawWaiting {
-		t.Fatalf("expected InspectWakeMember to report Waiting=true while Wait is blocked")
+		t.Fatalf("expected Who to report PresenceWaiting while Wait is blocked")
 	}
 
-	res, err := svc.CloseInactive(ctx, room.CloseInactiveRequest{})
+	res, err := svc.CloseInactive(ctx)
 	if err != nil {
 		t.Fatalf("CloseInactive: %v", err)
 	}
@@ -694,5 +911,192 @@ func TestCloseInactiveAndInspectWakeMember(t *testing.T) {
 	idleDet, err := svc.Detail(ctx, room.DetailRequest{Room: "idle"})
 	if err != nil || !idleDet.Room.Closed {
 		t.Fatalf("expected idle room to be closed, err=%v closed=%v", err, idleDet.Room.Closed)
+	}
+}
+
+func TestBlackboardProgressiveDisclosureAndLinePagination(t *testing.T) {
+	svc := newTestService(t)
+	ctx := t.Context()
+
+	cases := []struct {
+		key       string
+		summary   string
+		value     string
+		wantLines int
+	}{
+		{key: "empty", summary: "", value: "", wantLines: 0},
+		{key: "single", summary: "单行摘要", value: "你好世界", wantLines: 1},
+		{key: "lf", summary: "Unix 换行", value: "L1\nL2\nL3", wantLines: 3},
+		{key: "lf-tail", summary: "尾换行", value: "第一行\n第二行\n第三行\n", wantLines: 3},
+		{key: "crlf", summary: "Windows CRLF", value: "A\r\nB\r\nC\r\n", wantLines: 3},
+		{key: "newlines", summary: "", value: "\n\n", wantLines: 2},
+	}
+	for _, tc := range cases {
+		setResp, err := svc.State(ctx, room.StateRequest{
+			Room: "bb", Handle: "alice", Action: "set", Key: tc.key, Summary: tc.summary, Value: tc.value,
+		})
+		if err != nil {
+			t.Fatalf("set %s: %v", tc.key, err)
+		}
+		if setResp.Meta == nil || setResp.Entry != nil {
+			t.Fatalf("set %s expected Meta only, got %+v", tc.key, setResp)
+		}
+		if setResp.Meta.SizeBytes != len(tc.value) || setResp.Meta.Lines != tc.wantLines || setResp.Meta.Summary != tc.summary {
+			t.Fatalf("set %s metrics mismatch: got %+v want bytes=%d lines=%d", tc.key, setResp.Meta, len(tc.value), tc.wantLines)
+		}
+	}
+
+	// Join, Detail, and default action="" ("list") must all return identical lightweight StateMeta metrics matching SetState and GetStateEntry.
+	joinResp, err := svc.Join(ctx, room.JoinRequest{Room: "bb", Handle: "bob", SessionID: "s-bob"})
+	if err != nil {
+		t.Fatalf("Join: %v", err)
+	}
+	listResp, err := svc.State(ctx, room.StateRequest{Room: "bb"})
+	if err != nil {
+		t.Fatalf("State default list: %v", err)
+	}
+	detResp, err := svc.Detail(ctx, room.DetailRequest{Room: "bb"})
+	if err != nil {
+		t.Fatalf("Detail: %v", err)
+	}
+	if len(joinResp.State) != len(cases) || len(listResp.Entries) != len(cases) || len(detResp.State) != len(cases) {
+		t.Fatalf("state index counts mismatch: join=%d list=%d detail=%d", len(joinResp.State), len(listResp.Entries), len(detResp.State))
+	}
+	metaByKey := make(map[string]room.StateMeta, len(listResp.Entries))
+	for i, m := range listResp.Entries {
+		metaByKey[m.Key] = m
+		if joinResp.State[i] != m || detResp.State[i] != m {
+			t.Fatalf("index mismatch across Join/List/Detail at %d: join=%+v list=%+v detail=%+v", i, joinResp.State[i], m, detResp.State[i])
+		}
+	}
+	for _, tc := range cases {
+		m := metaByKey[tc.key]
+		if m.SizeBytes != len(tc.value) || m.Lines != tc.wantLines || m.Summary != tc.summary {
+			t.Fatalf("SQL ListStateMeta mismatch for %s: got %+v want bytes=%d lines=%d", tc.key, m, len(tc.value), tc.wantLines)
+		}
+		full, err := svc.GetStateEntry(ctx, "bb", tc.key)
+		if err != nil {
+			t.Fatalf("GetStateEntry(%s): %v", tc.key, err)
+		}
+		if full.Value != tc.value || full.SizeBytes != len(tc.value) || full.Lines != tc.wantLines || full.Summary != tc.summary {
+			t.Fatalf("GetStateEntry(%s) mismatch: got %+v", tc.key, full)
+		}
+	}
+
+	// Paginated get across every multi-line test case must concatenate byte-for-byte into the exact original value.
+	for _, tc := range cases {
+		if tc.wantLines == 0 {
+			got, err := svc.State(ctx, room.StateRequest{Room: "bb", Action: "get", Key: tc.key})
+			if err != nil || got.Entry == nil || got.Entry.Value != "" || got.StartLine != 0 || got.EndLine != 0 || got.HasMore {
+				t.Fatalf("get empty value unexpected: err=%v resp=%+v", err, got)
+			}
+			continue
+		}
+		var rebuilt strings.Builder
+		start := 1
+		for {
+			page, err := svc.State(ctx, room.StateRequest{Room: "bb", Action: "get", Key: tc.key, StartLine: start, MaxLines: 2})
+			if err != nil || page.Entry == nil {
+				t.Fatalf("get page %s start=%d: err=%v resp=%+v", tc.key, start, err, page)
+			}
+			if page.Entry.SizeBytes != len(tc.value) || page.Entry.Lines != tc.wantLines {
+				t.Fatalf("get page %s must keep total metrics, got %+v", tc.key, page.Entry)
+			}
+			rebuilt.WriteString(page.Entry.Value)
+			if !page.HasMore {
+				break
+			}
+			start = page.EndLine + 1
+		}
+		if rebuilt.String() != tc.value {
+			t.Fatalf("paginated concat mismatch for %s: got %q want %q", tc.key, rebuilt.String(), tc.value)
+		}
+	}
+
+	// Out-of-range start_line returns empty slice with HasMore=false while preserving full entry metrics.
+	oob, err := svc.State(ctx, room.StateRequest{Room: "bb", Action: "get", Key: "lf", StartLine: 99})
+	if err != nil || oob.Entry == nil || oob.Entry.Value != "" || oob.StartLine != 0 || oob.EndLine != 0 || oob.HasMore || oob.Entry.Lines != 3 {
+		t.Fatalf("unexpected out-of-range get: err=%v resp=%+v", err, oob)
+	}
+
+	// Overwriting without summary clears previous summary cleanly (no stale summary drift).
+	v1 := int64(1)
+	cleared, err := svc.State(ctx, room.StateRequest{
+		Room: "bb", Handle: "bob", Action: "set", Key: "single", Value: "updated", ExpectedVersion: &v1,
+	})
+	if err != nil || cleared.Meta == nil || cleared.Meta.Summary != "" || cleared.Meta.Version != 2 {
+		t.Fatalf("expected summary cleared on overwrite without summary: err=%v resp=%+v", err, cleared)
+	}
+
+	// Handle normalization & validation on State(set): "@Alice" -> "alice"; reserved/invalid handles rejected.
+	normSet, err := svc.State(ctx, room.StateRequest{
+		Room: "bb", Handle: " @Alice ", Action: "set", Key: "norm-handle", Value: "ok",
+	})
+	if err != nil || normSet.Meta == nil || normSet.Meta.UpdatedBy != "alice" {
+		t.Fatalf("expected normalized updated_by='alice', got err=%v resp=%+v", err, normSet)
+	}
+
+	// Unbounded default get on large entries (1100 lines returns full content without truncation), plus explicit start_line / max_lines slicing.
+	const bigTotalLines = 1100
+	var bigBuf strings.Builder
+	for i := 1; i <= bigTotalLines; i++ {
+		bigBuf.WriteString("line\n")
+	}
+	bigVal := bigBuf.String()
+	bigSet, err := svc.State(ctx, room.StateRequest{
+		Room: "bb", Handle: "alice", Action: "set", Key: "huge", Summary: "超大黑板读取测试", Value: bigVal,
+	})
+	if err != nil || bigSet.Meta == nil || bigSet.Meta.Lines != bigTotalLines || bigSet.Meta.SizeBytes != len(bigVal) {
+		t.Fatalf("set huge failed: err=%v resp=%+v", err, bigSet)
+	}
+	fullPage, err := svc.State(ctx, room.StateRequest{Room: "bb", Action: "get", Key: "huge"})
+	if err != nil || fullPage.Entry == nil || fullPage.StartLine != 1 || fullPage.EndLine != bigTotalLines || fullPage.HasMore || fullPage.Entry.Value != bigVal {
+		t.Fatalf("expected full unbounded content when max_lines omitted, got err=%v start=%d end=%d hasMore=%v", err, fullPage.StartLine, fullPage.EndLine, fullPage.HasMore)
+	}
+	headPage, err := svc.State(ctx, room.StateRequest{Room: "bb", Action: "get", Key: "huge", StartLine: 1, MaxLines: 1050})
+	if err != nil || headPage.Entry == nil || headPage.StartLine != 1 || headPage.EndLine != 1050 || !headPage.HasMore {
+		t.Fatalf("expected explicit 1050-line slice without 1000-line cap, got err=%v start=%d end=%d hasMore=%v", err, headPage.StartLine, headPage.EndLine, headPage.HasMore)
+	}
+	tailPage, err := svc.State(ctx, room.StateRequest{Room: "bb", Action: "get", Key: "huge", StartLine: 1051})
+	if err != nil || tailPage.Entry == nil || tailPage.StartLine != 1051 || tailPage.EndLine != bigTotalLines || tailPage.HasMore {
+		t.Fatalf("expected unbounded tail from start_line=1051 to %d, got err=%v start=%d end=%d hasMore=%v", bigTotalLines, err, tailPage.StartLine, tailPage.EndLine, tailPage.HasMore)
+	}
+	if headPage.Entry.Value+tailPage.Entry.Value != bigVal {
+		t.Fatalf("expected head slice + unbounded tail slice to equal original huge value byte-for-byte")
+	}
+	maxIntPage, err := svc.State(ctx, room.StateRequest{Room: "bb", Action: "get", Key: "huge", StartLine: 1, MaxLines: math.MaxInt})
+	if err != nil || maxIntPage.Entry == nil || maxIntPage.StartLine != 1 || maxIntPage.EndLine != bigTotalLines || maxIntPage.HasMore || maxIntPage.Entry.Value != bigVal {
+		t.Fatalf("expected math.MaxInt max_lines to return full content without overflow panic, got err=%v start=%d end=%d hasMore=%v", err, maxIntPage.StartLine, maxIntPage.EndLine, maxIntPage.HasMore)
+	}
+
+	// Strict boundary validation: no legacy fallback and no cross-action parameter pollution.
+	invalidReqs := []room.StateRequest{
+		{Room: "bb", Action: "unknown"},
+		{Room: "bb", Handle: "all", Action: "set", Key: "lf", Value: "x"},
+		{Room: "bb", Handle: "bad handle!", Action: "set", Key: "lf", Value: "x"},
+		{Room: "bb", Action: "list", Key: "lf"},
+		{Room: "bb", Action: "list", MaxLines: 10},
+		{Room: "bb", Action: "get"},
+		{Room: "bb", Action: "get", Key: "lf", StartLine: -1},
+		{Room: "bb", Action: "get", Key: "lf", MaxLines: -5},
+		{Room: "bb", Action: "get", Key: "lf", Summary: "bad"},
+		{Room: "bb", Action: "set", Key: ""},
+		{Room: "bb", Action: "set", Key: "lf", Value: "x", StartLine: 1},
+		{Room: "bb", Action: "set", Key: "lf", Value: "x", Summary: strings.Repeat("a", room.MaxStateSummaryBytes+1)},
+		{Room: "bb", Action: "delete"},
+		{Room: "bb", Action: "delete", Key: "lf", Value: "x"},
+	}
+	for _, req := range invalidReqs {
+		if _, err := svc.State(ctx, req); !errors.Is(err, room.ErrInvalidArgument) {
+			t.Fatalf("expected ErrInvalidArgument for %+v, got %v", req, err)
+		}
+	}
+
+	// GetStateEntry error mapping: empty key -> ErrInvalidArgument, missing key -> ErrStateNotFound.
+	if _, err := svc.GetStateEntry(ctx, "bb", "  "); !errors.Is(err, room.ErrInvalidArgument) {
+		t.Fatalf("expected ErrInvalidArgument for empty GetStateEntry key, got %v", err)
+	}
+	if _, err := svc.GetStateEntry(ctx, "bb", "missing"); !errors.Is(err, room.ErrStateNotFound) {
+		t.Fatalf("expected ErrStateNotFound for missing GetStateEntry key, got %v", err)
 	}
 }

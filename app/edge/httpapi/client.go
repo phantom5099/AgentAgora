@@ -1,4 +1,4 @@
-// Package httpapi 的本地回环守护进程发现、按需后台自启、断线自愈 HTTP 客户端与 SSE 实时尾随实现。
+// Package httpapi 的守护进程发现、按需后台自启、断线自愈 HTTP 客户端与 SSE 实时尾随实现。
 package httpapi
 
 import (
@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/phantom5099/AgentAgora/app/domain/harness"
+	"github.com/phantom5099/AgentAgora/app/domain/mobile"
 	"github.com/phantom5099/AgentAgora/app/domain/room"
 	"github.com/phantom5099/AgentAgora/app/platform/paths"
 	"github.com/phantom5099/AgentAgora/app/platform/proc"
@@ -27,7 +28,7 @@ import (
 // maxClientResponseBytes 限制非流式守护响应体的最大读取字节数（16 MiB），防止异常大响应耗尽客户端内存。
 const maxClientResponseBytes = 16 << 20
 
-// RemoteError 保留本地守护进程返回的 HTTP 状态码与结构化错误文案。
+// RemoteError 保留守护进程返回的 HTTP 状态码与结构化错误文案。
 type RemoteError struct {
 	// StatusCode 为守护进程返回的 HTTP 状态码。
 	StatusCode int
@@ -38,11 +39,11 @@ type RemoteError struct {
 // Error 实现 error 接口，返回守护进程的结构化错误描述。
 func (e *RemoteError) Error() string { return e.Message }
 
-// Client 负责与本地回环 AgentAgora 守护进程通信，并支持在守护重启后按需自动重连自愈。
+// Client 负责与 AgentAgora 守护进程通信，并支持在本地守护重启后按需自动重连自愈。
 type Client struct {
 	// mu 保护 baseURL 与 autoHeal 回调的并发读写。
 	mu sync.RWMutex
-	// baseURL 为当前连接的守护进程回环基础地址（无末尾斜杠）。
+	// baseURL 为当前连接的守护进程基础 HTTP 地址（无末尾斜杠）。
 	baseURL string
 	// autoHeal 为拨号失败时触发的守护进程重发现/自启恢复钩子。
 	autoHeal func(ctx context.Context) (string, error)
@@ -54,17 +55,22 @@ type Client struct {
 	waitClient *http.Client
 }
 
-// NewClient 构造指向指定 baseURL 的本地回环 HTTP 客户端。
+// noRedirect 禁止 RPC 客户端自动跟随 3xx 重定向，防止 DELETE/POST 被静默降级为 GET 掩盖路径错误。
+func noRedirect(*http.Request, []*http.Request) error {
+	return http.ErrUseLastResponse
+}
+
+// NewClient 构造指向指定 baseURL 的守护进程 HTTP 客户端。
 func NewClient(baseURL string) *Client {
 	return &Client{
 		baseURL:      strings.TrimRight(baseURL, "/"),
-		httpClient:   &http.Client{Timeout: 15 * time.Second},
-		summonClient: &http.Client{Timeout: 60 * time.Second},
-		waitClient:   &http.Client{Timeout: 0},
+		httpClient:   &http.Client{Timeout: 15 * time.Second, CheckRedirect: noRedirect},
+		summonClient: &http.Client{Timeout: 60 * time.Second, CheckRedirect: noRedirect},
+		waitClient:   &http.Client{Timeout: 0, CheckRedirect: noRedirect},
 	}
 }
 
-// BaseURL 线程安全地返回当前生效的守护进程回环基础地址。
+// BaseURL 线程安全地返回当前生效的守护进程基础 HTTP 地址。
 func (c *Client) BaseURL() string {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
@@ -78,7 +84,7 @@ func (c *Client) SetAutoHeal(fn func(ctx context.Context) (string, error)) {
 	c.mu.Unlock()
 }
 
-// DiscoverClient 按显式 URL、daemon.json 与默认回环端口顺序探测已运行的本地守护进程，不触发后台拉起。
+// DiscoverClient 按显式 URL、daemon.json 与默认回环端口顺序探测已运行的守护进程，不触发后台拉起。
 func DiscoverClient(ctx context.Context, dataDir, explicitURL string) (*Client, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -121,7 +127,8 @@ func probeHealth(ctx context.Context, cli *Client, timeout time.Duration) error 
 	return cli.Health(hctx)
 }
 
-// EnsureDaemon 发现已运行的本地守护进程，或在未指定显式 URL 时透明后台自启并装配断线自愈钩子。
+// EnsureDaemon 发现已运行的守护进程，或在未指定显式 URL 时透明后台自启本机守护、装配断线自愈钩子，
+// 并尽力同步当前进程的白名单宿主环境变量（非取消错误仅告警不阻断，ctx 取消则立即返回）。
 func EnsureDaemon(ctx context.Context, dataDir, explicitURL string, port int) (*Client, error) {
 	cli, err := ensureDaemonOnce(ctx, dataDir, explicitURL, port)
 	if err != nil {
@@ -135,6 +142,9 @@ func EnsureDaemon(ctx context.Context, dataDir, explicitURL string, port int) (*
 			}
 			return healed.BaseURL(), nil
 		})
+	}
+	if err := cli.SyncAmbientEnv(ctx); err != nil {
+		return nil, err
 	}
 	return cli, nil
 }
@@ -162,7 +172,7 @@ func ensureDaemonOnce(ctx context.Context, dataDir, explicitURL string, port int
 		return nil, fmt.Errorf("resolve executable path: %w", err)
 	}
 	args := []string{"serve", "--port", strconv.Itoa(port), "--data-dir", dataDir}
-	if _, err := proc.StartDetached(exe, args, "", nil, paths.DaemonLogFile(dataDir)); err != nil {
+	if _, err := proc.StartDetached(exe, args, paths.DaemonLogFile(dataDir)); err != nil {
 		return nil, fmt.Errorf("auto-start daemon: %w", err)
 	}
 
@@ -244,7 +254,7 @@ func (c *Client) doJSON(ctx context.Context, httpCli *http.Client, method, path 
 	if int64(len(data)) > maxClientResponseBytes {
 		return fmt.Errorf("daemon response exceeds %d bytes", maxClientResponseBytes)
 	}
-	if resp.StatusCode >= 400 {
+	if resp.StatusCode >= 300 {
 		var ae apiError
 		if json.Unmarshal(data, &ae) == nil && ae.Error != "" {
 			return &RemoteError{StatusCode: resp.StatusCode, Message: ae.Error}
@@ -287,12 +297,12 @@ func (c *Client) Health(ctx context.Context) error {
 	return c.doJSON(ctx, c.httpClient, http.MethodGet, "/api/v1/health", nil, nil)
 }
 
-// Status 查询本地守护进程的详细运行指标与开放房间列表。
+// Status 查询守护进程的详细运行指标与开放房间列表。
 func (c *Client) Status(ctx context.Context) (StatusResponse, error) {
 	return callGet[StatusResponse](ctx, c, "/api/v1/status")
 }
 
-// Stop 请求本地守护进程执行优雅停机。
+// Stop 请求守护进程执行优雅停机。
 func (c *Client) Stop(ctx context.Context) error {
 	return c.doJSON(ctx, c.httpClient, http.MethodPost, "/api/v1/shutdown", nil, nil)
 }
@@ -302,12 +312,31 @@ func (c *Client) ListDrivers(ctx context.Context) (harness.ListDriversResponse, 
 	return callGet[harness.ListDriversResponse](ctx, c, "/api/v1/drivers")
 }
 
-// SyncEnv 将白名单宿主环境变量同步至本地守护进程；映射为空时直接跳过网络调用。
+// SyncEnv 将白名单宿主环境变量同步至守护进程；映射为空时直接跳过网络调用。
 func (c *Client) SyncEnv(ctx context.Context, env map[string]string) error {
 	if len(env) == 0 {
 		return nil
 	}
 	return c.doJSON(ctx, c.httpClient, http.MethodPost, "/api/v1/env/sync", harness.SyncEnvRequest{Env: env}, nil)
+}
+
+// SyncAmbientEnv 采集当前进程的白名单宿主环境变量并尽力推送至守护进程：
+// 上下文取消时原样返回取消错误，非取消类通信失败仅向 stderr 输出告警而不阻断主流程。
+func (c *Client) SyncAmbientEnv(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	env := harness.CollectAmbientEnv()
+	if len(env) == 0 {
+		return nil
+	}
+	if err := c.SyncEnv(ctx, env); err != nil {
+		if cerr := ctx.Err(); cerr != nil {
+			return cerr
+		}
+		fmt.Fprintf(os.Stderr, "warning: ambient env sync skipped: %v\n", err)
+	}
+	return nil
 }
 
 // List 调用房间列表接口按条件检索协作房间。
@@ -332,7 +361,9 @@ func (c *Client) Close(ctx context.Context, req room.CloseRequest) (room.CloseRe
 
 // CloseInactive 调用批量清理接口归档所有已闲置的开放房间。
 func (c *Client) CloseInactive(ctx context.Context) (room.CloseInactiveResponse, error) {
-	return callPost[room.CloseInactiveRequest, room.CloseInactiveResponse](ctx, c, c.httpClient, "/api/v1/rooms/close-inactive", room.CloseInactiveRequest{})
+	var out room.CloseInactiveResponse
+	err := c.doJSON(ctx, c.httpClient, http.MethodPost, "/api/v1/rooms/close-inactive", nil, &out)
+	return out, err
 }
 
 // Who 调用成员查询接口获取指定房间的成员状态列表。
@@ -370,14 +401,73 @@ func (c *Client) Resume(ctx context.Context, req room.ResumeRequest) (room.Resum
 	return callPost[room.ResumeRequest, room.ResumeResponse](ctx, c, c.httpClient, "/api/v1/rooms/resume", req)
 }
 
-// Summon 使用长超时客户端调用跨宿主召入接口，支持等待预检与服务按需自启。
-func (c *Client) Summon(ctx context.Context, req harness.SummonRequest) (harness.SummonResponse, error) {
-	return callPost[harness.SummonRequest, harness.SummonResponse](ctx, c, c.summonClient, "/api/v1/rooms/summon", req)
+// Summon 使用长超时客户端调用跨宿主召入接口，等待外部预检与同步会话启动握手完成。
+func (c *Client) Summon(ctx context.Context, req room.SummonRequest) (room.SummonResponse, error) {
+	return callPost[room.SummonRequest, room.SummonResponse](ctx, c, c.summonClient, "/api/v1/rooms/summon", req)
 }
 
 // DisconnectSession 通知守护进程注销指定 MCP 会话的全部在线成员绑定。
 func (c *Client) DisconnectSession(ctx context.Context, sessionID string) error {
-	return c.doJSON(ctx, c.httpClient, http.MethodPost, "/api/v1/sessions/disconnect", DisconnectSessionRequest{SessionID: sessionID}, nil)
+	return c.doJSON(ctx, c.httpClient, http.MethodPost, "/api/v1/sessions/disconnect", disconnectSessionRequest{SessionID: sessionID}, nil)
+}
+
+// MobileStatus 查询守护进程独立移动端入口的启用状态、监听地址、活跃设备数与 2FA 状态。
+func (c *Client) MobileStatus(ctx context.Context) (mobile.Status, error) {
+	return callGet[mobile.Status](ctx, c, "/api/v1/mobile/status")
+}
+
+// MobileCreatePair 向本机控制面请求签发一次性手机配对码及可选完整扫码链接。
+func (c *Client) MobileCreatePair(ctx context.Context, req mobile.CreatePairRequest) (mobile.CreatePairResponse, error) {
+	return callPost[mobile.CreatePairRequest, mobile.CreatePairResponse](ctx, c, c.httpClient, "/api/v1/mobile/pair", req)
+}
+
+// MobileListSessions 查询当前全部有效已配对移动设备的只读列表。
+func (c *Client) MobileListSessions(ctx context.Context) (mobile.SessionsResponse, error) {
+	return callGet[mobile.SessionsResponse](ctx, c, "/api/v1/mobile/sessions")
+}
+
+// MobileRevokeSession 使用已铅封会话 ID 定向吊销指定移动设备会话，拦截零值避免命中批量吊销路径。
+func (c *Client) MobileRevokeSession(ctx context.Context, id mobile.SessionID) error {
+	if id.IsZero() {
+		return fmt.Errorf("%w: mobile session id is required", mobile.ErrInvalidInput)
+	}
+	return c.doJSON(ctx, c.httpClient, http.MethodDelete, "/api/v1/mobile/sessions/"+url.PathEscape(id.String()), nil, nil)
+}
+
+// MobileRevokeAllSessions 一键吊销全部已配对移动设备会话并返回吊销数量。
+func (c *Client) MobileRevokeAllSessions(ctx context.Context) (int, error) {
+	var resp struct {
+		// RevokedCount 为本次吊销的设备会话数量。
+		RevokedCount int `json:"revoked_count"`
+	}
+	if err := c.doJSON(ctx, c.httpClient, http.MethodDelete, "/api/v1/mobile/sessions", nil, &resp); err != nil {
+		return 0, err
+	}
+	return resp.RevokedCount, nil
+}
+
+// MobileTOTPStatus 查询 2FA 验证器自助登录的启用状态与权限配置。
+func (c *Client) MobileTOTPStatus(ctx context.Context) (mobile.TOTPStatus, error) {
+	return callGet[mobile.TOTPStatus](ctx, c, "/api/v1/mobile/totp")
+}
+
+// MobileTOTPSetup 启动 2FA 验证器绑定流程并返回一次性初始化密钥与 otpauth URI。
+func (c *Client) MobileTOTPSetup(ctx context.Context, req mobile.TOTPSetupRequest) (mobile.TOTPSetupResponse, error) {
+	return callPost[mobile.TOTPSetupRequest, mobile.TOTPSetupResponse](ctx, c, c.httpClient, "/api/v1/mobile/totp/setup", req)
+}
+
+// MobileTOTPConfirm 提交验证器生成的 6 位动态码以确认激活 2FA 登录能力。
+func (c *Client) MobileTOTPConfirm(ctx context.Context, req mobile.TOTPConfirmRequest) (mobile.TOTPStatus, error) {
+	return callPost[mobile.TOTPConfirmRequest, mobile.TOTPStatus](ctx, c, c.httpClient, "/api/v1/mobile/totp/confirm", req)
+}
+
+// MobileTOTPDisable 停用并清除持久化的 2FA 验证器密钥。
+func (c *Client) MobileTOTPDisable(ctx context.Context) (mobile.TOTPStatus, error) {
+	var resp mobile.TOTPStatus
+	if err := c.doJSON(ctx, c.httpClient, http.MethodDelete, "/api/v1/mobile/totp", nil, &resp); err != nil {
+		return mobile.TOTPStatus{}, err
+	}
+	return resp, nil
 }
 
 // Tail 通过 SSE 实时订阅并流式回调房间消息，直至上下文取消或连接断开。

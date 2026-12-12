@@ -37,6 +37,8 @@ var (
 	ErrRoomPaused = errors.New("room loop guard paused")
 	// ErrInvalidArgument 表示调用方传入的标识符、策略或动作参数不合法（对外映射为 400）。
 	ErrInvalidArgument = errors.New("invalid argument")
+	// ErrDriverUnavailable 表示外部驱动运行时未装配或当前不可用（对外映射为 503）。
+	ErrDriverUnavailable = errors.New("driver runtime unavailable")
 )
 
 var (
@@ -97,7 +99,7 @@ func (h Handle) String() string { return h.val }
 // IsZero 报告该成员句柄是否为未初始化的零值。
 func (h Handle) IsZero() bool { return h.val == "" }
 
-// WakePolicy 是真铅封的 L3 自动唤醒策略（仅允许 "auto" 或 "manual"），通过 ParseWakePolicy 构造。
+// WakePolicy 是真铅封的 L3 自动唤醒策略（仅允许 "auto" 或 "manual"），经包内解析构造。
 type WakePolicy struct {
 	// val 保存策略规范值（"auto" 或 "manual"），包外不可直接篡改。
 	val string
@@ -110,8 +112,8 @@ var (
 	WakePolicyAuto = WakePolicy{val: "auto"}
 )
 
-// ParseWakePolicy 严格解析唤醒策略字符串；入参为空时回退至 fallback，非法值返回 ErrInvalidArgument。
-func ParseWakePolicy(raw string, fallback WakePolicy) (WakePolicy, error) {
+// parseWakePolicy 严格解析唤醒策略字符串；入参为空时回退至 fallback，非法值返回 ErrInvalidArgument。
+func parseWakePolicy(raw string, fallback WakePolicy) (WakePolicy, error) {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "":
 		if fallback.val == WakePolicyAuto.val {
@@ -140,8 +142,8 @@ func normalizePath(raw string) string {
 	return s
 }
 
-// ParseMentions 合并并去重显式提及列表与消息正文中的 @handle 提及；正文中自动忽略发送者自我提及。
-func ParseMentions(body string, explicit []string, senderHandle Handle) []string {
+// parseMentions 合并并去重显式提及列表与消息正文中的 @handle 提及；正文中自动忽略发送者自我提及。
+func parseMentions(body string, explicit []string, senderHandle Handle) []string {
 	seen := make(map[string]struct{})
 	var out []string
 	sender := senderHandle.String()

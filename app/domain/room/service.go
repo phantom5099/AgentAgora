@@ -1,188 +1,63 @@
-// 本文件实现协同房间领域核心服务 Service，编排持久化存储、内存等待器、实时在线态推导与事件流广播。
-//
-// 独占设计秘密：
-//   - 实时在线态推导与超时租约离场回填口径（waiting / busy / active / offline）；
-//   - Wait 双检注册（checkQueued -> addWaiter -> checkQueued）与关房全量唤醒联动；
-//   - 闲置房间归档判定、消息投递回执拼装与 L3 外部唤醒派发协调。
+// 本文件集中实现 room.Service 的全部对外业务入口方法（房间与成员管理、发帖/阅读、
+// 双检长轮询等待、共享黑板、熔断恢复、三阶段召入与实时尾流订阅），
+// 底层实时等待器与单飞唤醒调度分别委托给独立内部组件 notifier 与 waker。
 package room
 
 import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
+	"maps"
+	"os"
 	"slices"
 	"strings"
-	"sync"
-	"sync/atomic"
 	"time"
 
+	"github.com/phantom5099/AgentAgora/app/domain/driver"
 	"github.com/phantom5099/AgentAgora/app/platform/paths"
 )
 
-// Waiter 记录一个处于阻塞等待中的 L1（room_wait）或 L2（agora listen）监听器。
-type Waiter struct {
-	// ID 为服务内单调递增的等待器唯一编号，用作 waiters 映射主键。
-	ID uint64
-	// Room 为等待器订阅的规范化房间名。
-	Room RoomName
-	// Handle 为等待器所属成员的规范化句柄。
-	Handle Handle
-	// Filter 为唤醒过滤模式（"mentions" 或 "all"）。
-	Filter string
-	// Ch 为容量为 1 的非阻塞唤醒信号通道，收到信号或关房广播时解除阻塞。
-	Ch chan struct{}
-}
-
-// SyncNotice 表示非消息类的房间状态变更提示，供 UI 订阅者去抖刷新快照。
-type SyncNotice struct {
-	// Room 为发生状态变更的房间名称。
-	Room string `json:"room"`
-	// Reason 为变更类别标识（如 "room"、"member"、"waiter"、"state"）。
-	Reason string `json:"reason"`
-}
-
-// StreamEvent 是经 SubscribeTail 推送的闭合联合事件接口（仅允许 MessageEvent 或 SyncEvent 实现）。
-type StreamEvent interface {
-	// EventRoom 返回该事件所属的房间名称，供订阅过滤使用。
-	EventRoom() string
-	// isStreamEvent 为包内未导出闭合标记方法，防止外部包扩展未知事件变体。
-	isStreamEvent()
-}
-
-// MessageEvent 封装经 SubscribeTail 实时广播的已持久化房间消息。
-type MessageEvent struct {
-	// Message 为刚落库并附带回执的房间消息快照。
-	Message Message
-}
-
-// EventRoom 返回消息所属的房间名称。
-func (e MessageEvent) EventRoom() string { return e.Message.Room }
-
-// isStreamEvent 标记 MessageEvent 为合法的 StreamEvent 闭合变体。
-func (MessageEvent) isStreamEvent() {}
-
-// SyncEvent 封装经 SubscribeTail 广播的轻量级房间状态变更通知。
-type SyncEvent struct {
-	// Notice 为携带房间名与变更类别的同步提示载荷。
-	Notice SyncNotice
-}
-
-// EventRoom 返回状态同步通知所属的房间名称。
-func (e SyncEvent) EventRoom() string { return e.Notice.Room }
-
-// isStreamEvent 标记 SyncEvent 为合法的 StreamEvent 闭合变体。
-func (SyncEvent) isStreamEvent() {}
-
-// TailSub 表示一个面向 CLI tail 或 SSE 流的实时房间事件订阅句柄。
-type TailSub struct {
-	// ID 为订阅句柄唯一编号，用于取消订阅时从 tailSubs 映射摘除。
-	ID uint64
-	// Room 为过滤的目标房间名；零值表示订阅全部房间的事件。
-	Room RoomName
-	// Ch 为带缓冲的事件推送通道，慢消费者溢出时采用非阻塞丢弃以避免阻塞写路径。
-	Ch chan StreamEvent
-}
-
-// Service 协调房间持久化存储、内存等待器、实时在线态推导与 SSE 尾流广播。
+// Service 协调房间持久化存储、实时通知中心、在线态推导、三阶段召入与单飞 L3 唤醒。
 type Service struct {
 	// store 为底层持久化存储接口（生产环境注入 room/sqlite）。
 	store Store
 	// startedAt 记录服务启动的 UTC 时间，供运行态查询与健康诊断使用。
 	startedAt time.Time
-
-	// mu 保护 waker、waiters 与 tailSubs 的并发读写；持锁期间严禁执行任何 I/O 或阻塞操作。
-	mu sync.RWMutex
-	// waker 为可选的 L3 自动唤醒派发器，由组合根在启动时注入（受 mu 保护）。
-	waker WakeDispatcher
-	// waiters 按房间与等待器 ID 索引当前阻塞中的 L1/L2 等待器（受 mu 保护）。
-	waiters map[RoomName]map[uint64]*Waiter
-	// tailSubs 按订阅 ID 索引当前活跃的 CLI/SSE 实时事件订阅者（受 mu 保护）。
-	tailSubs map[uint64]*TailSub
-	// nextID 为等待器与事件订阅分配无锁单调递增编号。
-	nextID atomic.Uint64
+	// drivers 为构造期可选注入的外部驱动运行时契约，未装配时服务以纯房间模式运行。
+	drivers driver.Runtime
+	// waker 为归属房间域的单飞合并 L3 唤醒调度器（仅在注入 drivers 时创建，于 Shutdown 回收）。
+	waker *waker
+	// hub 封装长轮询等待器与实时尾流订阅的并发状态与唤醒广播。
+	hub *notifier
 }
 
-// NewService 使用给定持久化存储构造具体的房间领域服务实例。
-func NewService(st Store) *Service {
-	return &Service{
+// NewService 使用给定服务级上下文、持久化存储及可选外部驱动运行时构造具体的房间领域服务实例；
+// 当 drivers 非空时自动以 bgCtx 绑定并启动内部单飞 L3 唤醒调度器。
+func NewService(bgCtx context.Context, st Store, drivers driver.Runtime) *Service {
+	s := &Service{
 		store:     st,
 		startedAt: time.Now().UTC(),
-		waiters:   make(map[RoomName]map[uint64]*Waiter),
-		tailSubs:  make(map[uint64]*TailSub),
+		drivers:   drivers,
+		hub:       newNotifier(),
 	}
+	if drivers != nil {
+		s.waker = newWaker(bgCtx, drivers.Wake, s.inspectWakeMember, func(rn RoomName) {
+			s.hub.notifySync(rn, "waker")
+		})
+	}
+	return s
 }
 
-// SetWakeDispatcher 在进程装配阶段注入可选的 L3 自动唤醒派发器。
-func (s *Service) SetWakeDispatcher(d WakeDispatcher) {
-	s.mu.Lock()
-	s.waker = d
-	s.mu.Unlock()
-}
-
-// wakeDispatcher 在读锁保护下读取当前已装配的 L3 唤醒派发器。
-func (s *Service) wakeDispatcher() WakeDispatcher {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.waker
+// Shutdown 取消并等待服务内部单飞 L3 唤醒调度器与全部在途唤醒协程安全退出。
+func (s *Service) Shutdown() {
+	if s.waker != nil {
+		s.waker.close()
+	}
 }
 
 // StartedAt 返回房间服务的启动 UTC 时间戳。
 func (s *Service) StartedAt() time.Time { return s.startedAt }
-
-// isWaiting 检查指定房间与成员当前是否至少持有一个活跃的 L1/L2 等待器。
-func (s *Service) isWaiting(rn RoomName, h Handle) bool {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	for _, w := range s.waiters[rn] {
-		if w.Handle == h {
-			return true
-		}
-	}
-	return false
-}
-
-// computePresence 结合内存等待器状态、租约截止时间与投递/发言游标推导成员实时在线态。
-func (s *Service) computePresence(m Member, now time.Time) Presence {
-	if rn, rerr := ParseRoomName(m.Room); rerr == nil {
-		if h, herr := ParseHandle(m.Handle); herr == nil && s.isWaiting(rn, h) {
-			return PresenceWaiting
-		}
-	}
-	if m.LeaseExpiresAt == nil || !m.LeaseExpiresAt.After(now) {
-		return PresenceOffline
-	}
-	if m.LastDeliveredSeq > m.LastPostedSeq && now.Sub(m.LastSeenAt) < 5*time.Minute {
-		return PresenceBusy
-	}
-	return PresenceActive
-}
-
-// enrichMembers 为成员列表填充实时推导的 Presence，并对已过期但未落库离场的成员回填离场时间与原因。
-func (s *Service) enrichMembers(members []Member) []Member {
-	now := time.Now().UTC()
-	out := make([]Member, len(members))
-	for i, m := range members {
-		m.Presence = s.computePresence(m, now)
-		if m.Presence == PresenceOffline && m.LeftAt == nil && m.LeaseExpiresAt != nil && !m.LeaseExpiresAt.After(now) {
-			exp := *m.LeaseExpiresAt
-			m.LeftAt = &exp
-			m.LeaveReason = "expired"
-		}
-		out[i] = m
-	}
-	return out
-}
-
-// toBrief 将完整成员实体裁剪为用于列表与等待提示的精简摘要。
-func toBrief(m Member) MemberBrief {
-	return MemberBrief{
-		Handle:   m.Handle,
-		Harness:  m.Harness,
-		Presence: m.Presence,
-		CWD:      m.CWD,
-		Summary:  m.Summary,
-	}
-}
 
 // List 按关闭状态、在线人数、空房策略与工作区路径过滤条件返回协同房间概要列表。
 func (s *Service) List(ctx context.Context, req ListRequest) (ListResponse, error) {
@@ -270,7 +145,7 @@ func (s *Service) Join(ctx context.Context, req JoinRequest) (JoinResponse, erro
 	}
 	var wpPtr *WakePolicy
 	if strings.TrimSpace(req.WakePolicy) != "" {
-		wp, werr := ParseWakePolicy(req.WakePolicy, WakePolicyManual)
+		wp, werr := parseWakePolicy(req.WakePolicy, WakePolicyManual)
 		if werr != nil {
 			return JoinResponse{}, werr
 		}
@@ -291,7 +166,7 @@ func (s *Service) Join(ctx context.Context, req JoinRequest) (JoinResponse, erro
 		Summary:           req.Summary,
 		MaxHops:           req.MaxHops,
 		Force:             req.Force,
-	}, s.isWaiting)
+	}, s.hub.isWaiting)
 	if err != nil {
 		return JoinResponse{}, err
 	}
@@ -309,12 +184,12 @@ func (s *Service) Join(ctx context.Context, req JoinRequest) (JoinResponse, erro
 		}
 	}
 
-	entries, err := s.store.ListState(ctx, rn)
+	entries, err := s.store.ListStateMeta(ctx, rn)
 	if err != nil {
 		return JoinResponse{}, err
 	}
 	if entries == nil {
-		entries = []StateEntry{}
+		entries = []StateMeta{}
 	}
 
 	histLimit := req.HistoryLimit
@@ -328,7 +203,7 @@ func (s *Service) Join(ctx context.Context, req JoinRequest) (JoinResponse, erro
 	if recent == nil {
 		recent = []Message{}
 	}
-	s.notifySync(rn, "member")
+	s.hub.notifySync(rn, "member")
 
 	return JoinResponse{
 		DaemonVersion:  paths.Version,
@@ -353,7 +228,7 @@ func (s *Service) Leave(ctx context.Context, req LeaveRequest) (LeaveResponse, e
 	if err := s.store.LeaveMember(ctx, rn, h); err != nil {
 		return LeaveResponse{}, err
 	}
-	s.notifySync(rn, "member")
+	s.hub.notifySync(rn, "member")
 	return LeaveResponse{Room: rn.String(), Handle: h.String()}, nil
 }
 
@@ -367,8 +242,8 @@ func (s *Service) Close(ctx context.Context, req CloseRequest) (CloseResponse, e
 	if err != nil {
 		return CloseResponse{}, err
 	}
-	s.notifyAllRoomWaiters(rn)
-	s.notifySync(rn, "room")
+	s.hub.notifyAllRoomWaiters(rn)
+	s.hub.notifySync(rn, "room")
 	return CloseResponse{
 		DaemonVersion: paths.Version,
 		Room:          rm,
@@ -376,7 +251,7 @@ func (s *Service) Close(ctx context.Context, req CloseRequest) (CloseResponse, e
 }
 
 // CloseInactive 批量归档当前所有零在线成员的开放房间，并唤醒可能残留的等待器。
-func (s *Service) CloseInactive(ctx context.Context, _ CloseInactiveRequest) (CloseInactiveResponse, error) {
+func (s *Service) CloseInactive(ctx context.Context) (CloseInactiveResponse, error) {
 	rooms, err := s.store.ListRooms(ctx)
 	if err != nil {
 		return CloseInactiveResponse{}, err
@@ -408,8 +283,8 @@ func (s *Service) CloseInactive(ctx context.Context, _ CloseInactiveRequest) (Cl
 		if err != nil {
 			return CloseInactiveResponse{}, err
 		}
-		s.notifyAllRoomWaiters(rn)
-		s.notifySync(rn, "room")
+		s.hub.notifyAllRoomWaiters(rn)
+		s.hub.notifySync(rn, "room")
 		closed = append(closed, rm.Name)
 	}
 	return CloseInactiveResponse{
@@ -425,7 +300,7 @@ func (s *Service) DisconnectSession(ctx context.Context, sessionID string) error
 		return err
 	}
 	for _, rn := range rooms {
-		s.notifySync(rn, "member")
+		s.hub.notifySync(rn, "member")
 	}
 	return nil
 }
@@ -474,12 +349,12 @@ func (s *Service) Detail(ctx context.Context, req DetailRequest) (DetailResponse
 		return DetailResponse{}, err
 	}
 	members := s.enrichMembers(rawMembers)
-	entries, err := s.store.ListState(ctx, rn)
+	entries, err := s.store.ListStateMeta(ctx, rn)
 	if err != nil {
 		return DetailResponse{}, err
 	}
 	if entries == nil {
-		entries = []StateEntry{}
+		entries = []StateMeta{}
 	}
 	limit := req.HistoryLimit
 	if limit <= 0 {
@@ -515,6 +390,10 @@ func (s *Service) Detail(ctx context.Context, req DetailRequest) (DetailResponse
 			return DetailResponse{}, err
 		}
 	}
+	activeWakes := []ActiveWake{}
+	if s.waker != nil {
+		activeWakes = s.waker.activeWakes(rn)
+	}
 	return DetailResponse{
 		DaemonVersion:  paths.Version,
 		Room:           rm,
@@ -523,6 +402,7 @@ func (s *Service) Detail(ctx context.Context, req DetailRequest) (DetailResponse
 		RecentMessages: recent,
 		Events:         events,
 		HasMoreHistory: hasMore,
+		ActiveWakes:    activeWakes,
 	}, nil
 }
 
@@ -541,7 +421,7 @@ func (s *Service) RecentFeed(ctx context.Context, limit int) (FeedResponse, erro
 	}, nil
 }
 
-// Post 持久化房内消息，唤醒匹配的 L1/L2 等待器或按需委派 WakeDispatcher 执行 L3 唤醒，并持久化投递回执。
+// Post 持久化房内消息，唤醒匹配的 L1/L2 等待器或按需触发房内单飞 L3 唤醒，并持久化投递回执。
 func (s *Service) Post(ctx context.Context, req PostRequest) (PostResponse, error) {
 	rn, err := ParseRoomName(req.Room)
 	if err != nil {
@@ -569,7 +449,7 @@ func (s *Service) Post(ctx context.Context, req PostRequest) (PostResponse, erro
 		SessionID:      req.SessionID,
 		Harness:        req.Harness,
 		Body:           body,
-		Mentions:       ParseMentions(body, req.Mentions, h),
+		Mentions:       parseMentions(body, req.Mentions, h),
 		Refs:           refs,
 		Wake:           wake,
 		ResetLoopGuard: req.ResetLoopGuard,
@@ -580,7 +460,7 @@ func (s *Service) Post(ctx context.Context, req PostRequest) (PostResponse, erro
 
 	rawMembers, err := s.store.ListMembers(ctx, rn)
 	if err != nil {
-		s.broadcastTail(msg)
+		s.hub.broadcastTail(msg)
 		return PostResponse{}, err
 	}
 	now := time.Now().UTC()
@@ -592,7 +472,6 @@ func (s *Service) Post(ctx context.Context, req PostRequest) (PostResponse, erro
 
 	var receipts []DeliveryReceipt
 	var warning string
-	dispatcher := s.wakeDispatcher()
 
 	switch {
 	case suppressed:
@@ -608,7 +487,7 @@ func (s *Service) Post(ctx context.Context, req PostRequest) (PostResponse, erro
 				Note:   "message persisted, but wake suppressed by loop guard",
 			})
 		}
-		for _, wh := range s.allFilterWaiterHandles(rn, h) {
+		for _, wh := range s.hub.allFilterWaiterHandles(rn, h) {
 			if _, listed := targetSet[wh]; !listed {
 				receipts = append(receipts, DeliveryReceipt{
 					Handle: wh,
@@ -628,7 +507,7 @@ func (s *Service) Post(ctx context.Context, req PostRequest) (PostResponse, erro
 		}
 
 	default:
-		wokenSet := s.wakeMatchingWaiters(rn, msg)
+		wokenSet := s.hub.wakeMatchingWaiters(rn, msg)
 		targets := resolveTargets(msg, rawMembers)
 		if len(targets) == 0 {
 			wokenHandles := make([]string, 0, len(wokenSet))
@@ -662,17 +541,9 @@ func (s *Service) Post(ctx context.Context, req PostRequest) (PostResponse, erro
 				})
 				continue
 			}
-			if !rm.IsLoopGuardPaused() && dispatcher != nil && m.Driver != "" {
-				if rec, handled := dispatcher.DispatchWake(WakeDispatchRequest{
-					Room:           rm.Name,
-					Member:         m,
-					HasLiveSession: m.SessionID != "" && m.Presence != PresenceOffline,
-					Sender:         msg.SenderHandle,
-					Seq:            msg.Seq,
-				}); handled {
-					receipts = append(receipts, rec)
-					continue
-				}
+			if rec, handled := s.evaluateL3Wake(rn, rm, m, msg.SenderHandle, msg.Seq); handled {
+				receipts = append(receipts, rec)
+				continue
 			}
 			switch m.Presence {
 			case PresenceOffline:
@@ -726,14 +597,14 @@ func (s *Service) Post(ctx context.Context, req PostRequest) (PostResponse, erro
 		saveCtx, cancelSave := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 		defer cancelSave()
 		if saveErr := s.store.UpdateMessageReceipts(saveCtx, rn, msg.Seq, receipts); saveErr != nil {
-			s.broadcastTail(msg)
+			s.hub.broadcastTail(msg)
 			return PostResponse{}, saveErr
 		}
 		msg.Receipts = receipts
 	}
-	s.broadcastTail(msg)
+	s.hub.broadcastTail(msg)
 	if suppressed || req.ResetLoopGuard {
-		s.notifySync(rn, "room")
+		s.hub.notifySync(rn, "room")
 	}
 
 	return PostResponse{
@@ -791,7 +662,7 @@ func (s *Service) Read(ctx context.Context, req ReadRequest) (ReadResponse, erro
 			if err := s.store.AdvanceCursor(ctx, rn, handle, nextCursor, false); err != nil {
 				return ReadResponse{}, err
 			}
-			s.notifySync(rn, "member")
+			s.hub.notifySync(rn, "member")
 		} else {
 			if err := s.store.TouchMember(ctx, rn, handle); err != nil {
 				return ReadResponse{}, err
@@ -840,14 +711,19 @@ func (s *Service) Wait(ctx context.Context, req WaitRequest) (WaitResponse, erro
 	if err != nil {
 		return WaitResponse{}, err
 	}
-	if rm.Closed {
+	closedResp := func(latestSeq int64, cursor int64, peers []MemberBrief) WaitResponse {
 		return WaitResponse{
-			Status:    "room_closed",
-			Room:      rn.String(),
-			Messages:  []Message{},
-			LatestSeq: rm.Seq,
-			Hint:      fmt.Sprintf("Room %q has been closed.", rn),
-		}, nil
+			Status:      "room_closed",
+			Room:        rn.String(),
+			Messages:    []Message{},
+			NextCursor:  cursor,
+			LatestSeq:   latestSeq,
+			OnlinePeers: peers,
+			Hint:        fmt.Sprintf("Room %q has been closed.", rn),
+		}
+	}
+	if rm.Closed {
+		return closedResp(rm.Seq, 0, nil), nil
 	}
 
 	autoJoined := false
@@ -858,7 +734,7 @@ func (s *Service) Wait(ctx context.Context, req WaitRequest) (WaitResponse, erro
 			Room:      rn,
 			Handle:    handle,
 			SessionID: req.SessionID,
-		}, s.isWaiting)
+		}, s.hub.isWaiting)
 		if err != nil {
 			return WaitResponse{}, err
 		}
@@ -898,7 +774,7 @@ func (s *Service) Wait(ctx context.Context, req WaitRequest) (WaitResponse, erro
 		if err := s.store.AdvanceCursor(ctx, rn, handle, nextCursor, true); err != nil {
 			return WaitResponse{}, false, err
 		}
-		s.notifySync(rn, "member")
+		s.hub.notifySync(rn, "member")
 		return WaitResponse{
 			Status:     "messages",
 			Room:       rn.String(),
@@ -914,18 +790,11 @@ func (s *Service) Wait(ctx context.Context, req WaitRequest) (WaitResponse, erro
 		return resp, nil
 	}
 
-	w := &Waiter{
-		ID:     s.nextID.Add(1),
-		Room:   rn,
-		Handle: handle,
-		Filter: filter,
-		Ch:     make(chan struct{}, 1),
-	}
-	s.addWaiter(w)
-	s.notifySync(rn, "waiter")
+	w := s.hub.addWaiter(rn, handle, filter)
+	s.hub.notifySync(rn, "waiter")
 	roomClosed := false
 	defer func() {
-		s.removeWaiter(w)
+		s.hub.removeWaiter(w)
 		if !roomClosed && ctx.Err() == nil {
 			cleanCtx, cancelClean := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 			defer cancelClean()
@@ -936,7 +805,7 @@ func (s *Service) Wait(ctx context.Context, req WaitRequest) (WaitResponse, erro
 				}
 			}
 		}
-		s.notifySync(rn, "waiter")
+		s.hub.notifySync(rn, "waiter")
 	}()
 
 	// 注册等待器后立即复查已入队消息与关房状态，封堵检查与注册之间的 TOCTOU 竞态窗口。
@@ -951,14 +820,7 @@ func (s *Service) Wait(ctx context.Context, req WaitRequest) (WaitResponse, erro
 	}
 	if rNow.Closed {
 		roomClosed = true
-		return WaitResponse{
-			Status:     "room_closed",
-			Room:       rn.String(),
-			Messages:   []Message{},
-			NextCursor: afterSeq,
-			LatestSeq:  rNow.Seq,
-			Hint:       fmt.Sprintf("Room %q has been closed.", rn),
-		}, nil
+		return closedResp(rNow.Seq, afterSeq, nil), nil
 	}
 
 	timer := time.NewTimer(time.Duration(timeoutSec) * time.Second)
@@ -966,7 +828,7 @@ func (s *Service) Wait(ctx context.Context, req WaitRequest) (WaitResponse, erro
 
 	for {
 		select {
-		case <-w.Ch:
+		case <-w.ch:
 			if resp, ok, err := checkQueued(); err != nil {
 				return WaitResponse{}, err
 			} else if ok {
@@ -978,14 +840,7 @@ func (s *Service) Wait(ctx context.Context, req WaitRequest) (WaitResponse, erro
 			}
 			if rNow.Closed {
 				roomClosed = true
-				return WaitResponse{
-					Status:     "room_closed",
-					Room:       rn.String(),
-					Messages:   []Message{},
-					NextCursor: afterSeq,
-					LatestSeq:  rNow.Seq,
-					Hint:       fmt.Sprintf("Room %q has been closed.", rn),
-				}, nil
+				return closedResp(rNow.Seq, afterSeq, nil), nil
 			}
 		case <-timer.C:
 			rNow, err := s.store.GetRoom(ctx, rn)
@@ -996,13 +851,13 @@ func (s *Service) Wait(ctx context.Context, req WaitRequest) (WaitResponse, erro
 			if err != nil {
 				return WaitResponse{}, err
 			}
-			status := "timeout"
-			hint := "No matching messages yet. Call room_wait again if you are still expecting a reply, or check online_peers."
 			if rNow.Closed {
 				roomClosed = true
-				status = "room_closed"
-				hint = fmt.Sprintf("Room %q has been closed.", rn)
-			} else if rNow.IsLoopGuardPaused() {
+				return closedResp(rNow.Seq, afterSeq, peers), nil
+			}
+			status := "timeout"
+			hint := "No matching messages yet. Call room_wait again if you are still expecting a reply, or check online_peers."
+			if rNow.IsLoopGuardPaused() {
 				status = "loop_guard_paused"
 				hint = fmt.Sprintf("Room %q loop guard is paused; wakes are suspended until resumed via `agora resume %s`.", rn, rn)
 			}
@@ -1021,28 +876,54 @@ func (s *Service) Wait(ctx context.Context, req WaitRequest) (WaitResponse, erro
 	}
 }
 
-// State 读取、写入（支持可选乐观锁版本校验）或删除房间共享黑板条目。
+// State 列举轻量索引、按行分页读取单键、写入（含可选摘要与乐观锁）或删除房间共享黑板条目。
 func (s *Service) State(ctx context.Context, req StateRequest) (StateResponse, error) {
 	rn, err := ParseRoomName(req.Room)
 	if err != nil {
 		return StateResponse{}, err
 	}
-	action := strings.ToLower(strings.TrimSpace(req.Action))
-	if action == "" {
-		action = "get"
+	var handle Handle
+	if strings.TrimSpace(req.Handle) != "" {
+		handle, err = ParseHandle(req.Handle)
+		if err != nil {
+			return StateResponse{}, err
+		}
 	}
+	action, err := parseStateAction(req.Action)
+	if err != nil {
+		return StateResponse{}, err
+	}
+	key := strings.TrimSpace(req.Key)
+
 	switch action {
-	case "get":
-		key := strings.TrimSpace(req.Key)
+	case stateActionList:
+		if key != "" {
+			return StateResponse{}, fmt.Errorf("%w: key is not allowed for action='list'; use action='get' to read a key", ErrInvalidArgument)
+		}
+		if req.Summary != "" || req.Value != "" || req.ExpectedVersion != nil || req.StartLine != 0 || req.MaxLines != 0 {
+			return StateResponse{}, fmt.Errorf("%w: action='list' does not accept summary, value, expected_version, start_line, or max_lines", ErrInvalidArgument)
+		}
+		entries, err := s.store.ListStateMeta(ctx, rn)
+		if err != nil {
+			return StateResponse{}, err
+		}
+		if entries == nil {
+			entries = []StateMeta{}
+		}
+		return StateResponse{Room: rn.String(), Entries: entries}, nil
+
+	case stateActionGet:
 		if key == "" {
-			entries, err := s.store.ListState(ctx, rn)
-			if err != nil {
-				return StateResponse{}, err
-			}
-			if entries == nil {
-				entries = []StateEntry{}
-			}
-			return StateResponse{Room: rn.String(), Entries: entries}, nil
+			return StateResponse{}, fmt.Errorf("%w: state key is required for action='get'; use action='list' to inspect all keys", ErrInvalidArgument)
+		}
+		if req.Summary != "" || req.Value != "" || req.ExpectedVersion != nil {
+			return StateResponse{}, fmt.Errorf("%w: action='get' does not accept summary, value, or expected_version", ErrInvalidArgument)
+		}
+		if req.StartLine < 0 {
+			return StateResponse{}, fmt.Errorf("%w: start_line must be non-negative", ErrInvalidArgument)
+		}
+		if req.MaxLines < 0 {
+			return StateResponse{}, fmt.Errorf("%w: max_lines must be non-negative", ErrInvalidArgument)
 		}
 		entry, err := s.store.GetState(ctx, rn, key)
 		if errors.Is(err, ErrStateNotFound) {
@@ -1051,30 +932,64 @@ func (s *Service) State(ctx context.Context, req StateRequest) (StateResponse, e
 		if err != nil {
 			return StateResponse{}, err
 		}
-		return StateResponse{Room: rn.String(), Entry: &entry}, nil
-	case "set":
-		key := strings.TrimSpace(req.Key)
+		sliced, startLine, endLine, hasMore := sliceStateLines(entry.Value, req.StartLine, req.MaxLines)
+		entry.Value = sliced
+		return StateResponse{
+			Room:      rn.String(),
+			Entry:     &entry,
+			StartLine: startLine,
+			EndLine:   endLine,
+			HasMore:   hasMore,
+		}, nil
+
+	case stateActionSet:
 		if key == "" {
 			return StateResponse{}, fmt.Errorf("%w: state key cannot be empty", ErrInvalidArgument)
 		}
-		entry, err := s.store.SetState(ctx, rn, key, req.Value, req.Handle, req.ExpectedVersion)
+		if req.StartLine != 0 || req.MaxLines != 0 {
+			return StateResponse{}, fmt.Errorf("%w: action='set' does not accept start_line or max_lines", ErrInvalidArgument)
+		}
+		summary := strings.TrimSpace(req.Summary)
+		if len(summary) > MaxStateSummaryBytes {
+			return StateResponse{}, fmt.Errorf("%w: summary exceeds %d bytes", ErrInvalidArgument, MaxStateSummaryBytes)
+		}
+		meta, err := s.store.SetState(ctx, rn, key, req.Value, summary, handle, req.ExpectedVersion)
 		if err != nil {
 			return StateResponse{}, err
 		}
-		s.notifySync(rn, "state")
-		return StateResponse{Room: rn.String(), Entry: &entry}, nil
-	case "delete":
-		deleted, err := s.store.DeleteState(ctx, rn, strings.TrimSpace(req.Key))
+		s.hub.notifySync(rn, "state")
+		return StateResponse{Room: rn.String(), Meta: &meta}, nil
+
+	case stateActionDelete:
+		if key == "" {
+			return StateResponse{}, fmt.Errorf("%w: state key is required for action='delete'", ErrInvalidArgument)
+		}
+		if req.Summary != "" || req.Value != "" || req.ExpectedVersion != nil || req.StartLine != 0 || req.MaxLines != 0 {
+			return StateResponse{}, fmt.Errorf("%w: action='delete' does not accept summary, value, expected_version, start_line, or max_lines", ErrInvalidArgument)
+		}
+		deleted, err := s.store.DeleteState(ctx, rn, key)
 		if err != nil {
 			return StateResponse{}, err
 		}
 		if deleted {
-			s.notifySync(rn, "state")
+			s.hub.notifySync(rn, "state")
 		}
 		return StateResponse{Room: rn.String(), Deleted: deleted}, nil
-	default:
-		return StateResponse{}, fmt.Errorf("%w: action must be 'get', 'set', or 'delete'", ErrInvalidArgument)
 	}
+	return StateResponse{}, fmt.Errorf("%w: unsupported state action %q", ErrInvalidArgument, action.val)
+}
+
+// GetStateEntry 返回指定房间共享黑板单个键的完整只读条目（不截断正文），供 Web 控制台按需展开查看。
+func (s *Service) GetStateEntry(ctx context.Context, roomName, rawKey string) (StateEntry, error) {
+	rn, err := ParseRoomName(roomName)
+	if err != nil {
+		return StateEntry{}, err
+	}
+	key := strings.TrimSpace(rawKey)
+	if key == "" {
+		return StateEntry{}, fmt.Errorf("%w: state key cannot be empty", ErrInvalidArgument)
+	}
+	return s.store.GetState(ctx, rn, key)
 }
 
 // Resume 清零房间的 Loop Guard 连续唤醒计数，解除熔断并按需更新最大唤醒阈值。
@@ -1087,324 +1002,176 @@ func (s *Service) Resume(ctx context.Context, req ResumeRequest) (ResumeResponse
 	if err != nil {
 		return ResumeResponse{}, err
 	}
-	s.notifySync(rn, "room")
+	s.hub.notifySync(rn, "room")
 	return ResumeResponse{Room: rm}, nil
 }
 
-// --- 召唤与 L3 唤醒协同原语（由 cmd/agora 通过窄接口桥接给 harness 域） ---
-
-// CheckSummonTarget 在执行任何外部拉起副作用前，预检房间熔断状态与目标句柄占用冲突。
-func (s *Service) CheckSummonTarget(ctx context.Context, roomName, handle string) (string, string, error) {
-	rn, err := ParseRoomName(roomName)
+// Summon 执行归属房间域的三阶段跨宿主会话召入流程：
+// 阶段 A 校验房间熔断/句柄冲突并通过 driver.Runtime.PrepareSpawn 基于单次配置解析完成外部预检（失败零写库）；
+// 阶段 B 根据 SpawnPlan 预注册无在线租约成员并写入交接消息；
+// 阶段 C 启动外部回合，若同步窗口失败或取消则原子回滚阶段 B，同步返回与迟到外部会话 ID 回调严格互斥绑定。
+func (s *Service) Summon(ctx context.Context, req SummonRequest) (SummonResponse, error) {
+	if s.drivers == nil {
+		return SummonResponse{}, fmt.Errorf("%w: no driver runtime configured", ErrDriverUnavailable)
+	}
+	drvInput := strings.TrimSpace(req.Driver)
+	if drvInput == "" {
+		return SummonResponse{}, fmt.Errorf("%w: driver is required", ErrInvalidArgument)
+	}
+	taskPrompt := strings.TrimSpace(req.Prompt)
+	if taskPrompt == "" {
+		return SummonResponse{}, fmt.Errorf("%w: prompt cannot be empty", ErrInvalidArgument)
+	}
+	rn, err := ParseRoomName(req.Room)
 	if err != nil {
-		return "", "", err
+		return SummonResponse{}, err
 	}
-	h, err := ParseHandle(handle)
+	h, err := ParseHandle(req.Handle)
 	if err != nil {
-		return "", "", err
-	}
-	if rm, err := s.store.GetRoom(ctx, rn); err == nil {
-		if rm.IsLoopGuardPaused() {
-			return "", "", fmt.Errorf("%w: room %q loop guard is paused; run `agora resume %s` first", ErrRoomPaused, rn, rn)
-		}
-	} else if !errors.Is(err, ErrRoomNotFound) {
-		return "", "", err
-	}
-	if existing, err := s.store.GetMember(ctx, rn, h); err == nil {
-		now := time.Now().UTC()
-		live := (existing.LeaseExpiresAt != nil && existing.LeaseExpiresAt.After(now)) || s.isWaiting(rn, h)
-		if live && existing.SessionID != "" {
-			return "", "", fmt.Errorf("%w: handle %q is already active in room %q (harness=%q)", ErrHandleInUse, h, rn, existing.Harness)
-		}
-	} else if !errors.Is(err, ErrMemberNotFound) {
-		return "", "", err
-	}
-	return rn.String(), h.String(), nil
-}
-
-// StageSummon 原子预注册无活跃租约的待入房成员，并追加初始任务交接消息。
-func (s *Service) StageSummon(ctx context.Context, p StageSummonParams) (SummonStaging, Message, error) {
-	rn, err := ParseRoomName(p.Room)
-	if err != nil {
-		return SummonStaging{}, Message{}, err
-	}
-	h, err := ParseHandle(p.Handle)
-	if err != nil {
-		return SummonStaging{}, Message{}, err
+		return SummonResponse{}, err
 	}
 	var caller Handle
-	if rawCaller := strings.TrimSpace(p.CallerHandle); rawCaller != "" {
+	if rawCaller := strings.TrimSpace(req.CallerHandle); rawCaller != "" {
 		parsedCaller, cerr := ParseHandle(rawCaller)
 		if cerr != nil {
-			return SummonStaging{}, Message{}, cerr
+			return SummonResponse{}, cerr
 		}
 		if parsedCaller != h {
 			caller = parsedCaller
 		}
 	}
-	wp, err := ParseWakePolicy(p.WakePolicy, WakePolicyManual)
-	if err != nil {
-		return SummonStaging{}, Message{}, err
+	var explicitWakePolicy *WakePolicy
+	if rawWP := strings.TrimSpace(req.WakePolicy); rawWP != "" {
+		parsedWP, werr := parseWakePolicy(rawWP, WakePolicyManual)
+		if werr != nil {
+			return SummonResponse{}, werr
+		}
+		explicitWakePolicy = &parsedWP
 	}
-	st, msg, err := s.store.StageSummon(ctx, StagedSummonInput{
+
+	if err := s.checkSummonTarget(ctx, rn, h); err != nil {
+		return SummonResponse{}, err
+	}
+
+	cwd := strings.TrimSpace(req.CWD)
+	if cwd == "" {
+		if wd, werr := os.Getwd(); werr == nil {
+			cwd = wd
+		}
+	}
+	model := strings.TrimSpace(req.Model)
+	reqBaseURL := strings.TrimSpace(req.BaseURL)
+	handoffBody := fmt.Sprintf("@%s %s", h, taskPrompt)
+
+	// 阶段 A：单次配置解析 + 外部预检（任一步失败零数据库写入）。
+	plan, err := s.drivers.PrepareSpawn(ctx, driver.SpawnInput{
+		Driver:  drvInput,
+		Room:    rn.String(),
+		Handle:  h.String(),
+		Prompt:  buildSpawnPrompt(rn.String(), h.String(), cwd, taskPrompt),
+		CWD:     cwd,
+		Model:   model,
+		BaseURL: reqBaseURL,
+	})
+	if err != nil {
+		return SummonResponse{}, err
+	}
+
+	wakePol := deriveSummonWakePolicy(explicitWakePolicy, plan.SupportsWake)
+	if plan.Start == nil {
+		_, msg, err := s.stageSummon(ctx, StagedSummonInput{
+			Room:          rn,
+			Handle:        h,
+			CallerHandle:  caller,
+			Driver:        plan.Canonical,
+			WakePolicy:    wakePol,
+			DriverMeta:    buildDriverMeta(reqBaseURL, model),
+			CWD:           cwd,
+			HandoffBody:   handoffBody,
+			ReceiptStatus: "manual_invite_required",
+		})
+		if err != nil {
+			return SummonResponse{}, err
+		}
+		return SummonResponse{
+			DaemonVersion: paths.Version,
+			Status:        "manual_invite_required",
+			Room:          rn.String(),
+			Handle:        h.String(),
+			Driver:        plan.Canonical,
+			MessageSeq:    msg.Seq,
+			InvitePrompt:  buildManualInvite(rn.String(), h.String(), cwd),
+			Note:          fmt.Sprintf("driver %q does not support programmatic spawn; paste invite_prompt into the target harness", plan.Canonical),
+		}, nil
+	}
+
+	baseURL := plan.ResolvedBaseURL
+	if baseURL == "" {
+		baseURL = reqBaseURL
+	}
+	meta := buildDriverMeta(baseURL, model)
+
+	// 阶段 B：房间独占预注册无在线租约成员并写入交接消息。
+	staged, msg, err := s.stageSummon(ctx, StagedSummonInput{
 		Room:              rn,
 		Handle:            h,
 		CallerHandle:      caller,
-		Driver:            strings.ToLower(strings.TrimSpace(p.Driver)),
-		ExternalSessionID: strings.TrimSpace(p.ExternalSessionID),
-		WakePolicy:        wp,
-		DriverMeta:        p.DriverMeta,
-		CWD:               p.CWD,
-		HandoffBody:       p.HandoffBody,
-		ReceiptStatus:     strings.TrimSpace(p.ReceiptStatus),
+		Driver:            plan.Canonical,
+		ExternalSessionID: plan.PreAssignedID,
+		WakePolicy:        wakePol,
+		DriverMeta:        maps.Clone(meta),
+		CWD:               cwd,
+		HandoffBody:       handoffBody,
+		ReceiptStatus:     "summoned",
 	})
 	if err != nil {
-		return SummonStaging{}, Message{}, err
+		return SummonResponse{}, err
 	}
-	s.broadcastTail(msg)
-	s.notifySync(st.Room(), "member")
-	return st, msg, nil
-}
 
-// RollbackSummon 在召唤同步启动窗口失败且目标尚未入房握手前，回滚预注册成员与孤儿交接消息。
-func (s *Service) RollbackSummon(ctx context.Context, st SummonStaging) error {
-	if err := s.store.RollbackSummon(ctx, st); err != nil {
-		return err
-	}
-	s.notifySync(st.Room(), "room")
-	return nil
-}
-
-// BindMemberDriver 更新既有成员绑定的 L3 驱动名、外部会话 ID、唤醒策略与扩展元数据。
-func (s *Service) BindMemberDriver(ctx context.Context, roomName, handle, drv, extSessionID, wakePolicy string, meta map[string]string) error {
-	rn, err := ParseRoomName(roomName)
-	if err != nil {
-		return err
-	}
-	h, err := ParseHandle(handle)
-	if err != nil {
-		return err
-	}
-	var wpPtr *WakePolicy
-	if strings.TrimSpace(wakePolicy) != "" {
-		wp, werr := ParseWakePolicy(wakePolicy, WakePolicyManual)
-		if werr != nil {
-			return werr
+	// 阶段 C：启动已预检外部回合；同步失败/取消则回滚阶段 B，迟到 ID 与同步返回严格互斥绑定。
+	sessionID, err := plan.Start(ctx, func(cbCtx context.Context, sid string) {
+		bindCtx, cancelBind := context.WithTimeout(cbCtx, 3*time.Second)
+		defer cancelBind()
+		if berr := s.bindMemberDriver(bindCtx, rn, h, plan.Canonical, sid, wakePol, maps.Clone(meta)); berr != nil && cbCtx.Err() == nil {
+			log.Printf("[room] async bind external_session_id for @%s in #%s failed: %v", h, rn, berr)
 		}
-		wpPtr = &wp
+	})
+	if err != nil {
+		rbCtx, cancelRB := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+		defer cancelRB()
+		if rbErr := s.store.RollbackSummon(rbCtx, staged); rbErr != nil {
+			return SummonResponse{}, errors.Join(err, fmt.Errorf("rollback staged summon: %w", rbErr))
+		}
+		s.hub.notifySync(staged.Room, "room")
+		return SummonResponse{}, err
 	}
-	if err := s.store.SetMemberDriverBinding(ctx, rn, h, strings.ToLower(strings.TrimSpace(drv)), strings.TrimSpace(extSessionID), wpPtr, meta); err != nil {
-		return err
-	}
-	s.notifySync(rn, "member")
-	return nil
-}
 
-// InspectWakeMember 在单次领域调用中聚合返回目标房间、成员记录与 L1/L2 等待器状态快照。
-func (s *Service) InspectWakeMember(ctx context.Context, roomName, handle string) (WakeMemberSnapshot, error) {
-	rn, err := ParseRoomName(roomName)
-	if err != nil {
-		return WakeMemberSnapshot{}, err
+	if sessionID != "" && sessionID != plan.PreAssignedID {
+		if err := s.bindMemberDriver(ctx, rn, h, plan.Canonical, sessionID, wakePol, maps.Clone(meta)); err != nil {
+			return SummonResponse{}, fmt.Errorf("bind member driver: %w", err)
+		}
 	}
-	h, err := ParseHandle(handle)
-	if err != nil {
-		return WakeMemberSnapshot{}, err
+
+	status := "spawning"
+	note := "process started in background; external_session_id will bind automatically when emitted"
+	if sessionID != "" {
+		status = "spawned"
+		note = ""
 	}
-	rm, err := s.store.GetRoom(ctx, rn)
-	if err != nil {
-		return WakeMemberSnapshot{}, err
-	}
-	mem, err := s.store.GetMember(ctx, rn, h)
-	if err != nil {
-		return WakeMemberSnapshot{}, err
-	}
-	return WakeMemberSnapshot{
-		Room:    rm,
-		Member:  mem,
-		Waiting: s.isWaiting(rn, h),
+	return SummonResponse{
+		DaemonVersion:     paths.Version,
+		Status:            status,
+		Room:              rn.String(),
+		Handle:            h.String(),
+		Driver:            plan.Canonical,
+		ExternalSessionID: sessionID,
+		MessageSeq:        msg.Seq,
+		Note:              note,
 	}, nil
 }
 
 // SubscribeTail 注册实时消息与同步通知订阅句柄，供 CLI tail 或 SSE 推送消费。
 // 传入零值 RoomName 时订阅全部房间的事件。
 func (s *Service) SubscribeTail(rn RoomName) (*TailSub, func()) {
-	sub := &TailSub{
-		ID:   s.nextID.Add(1),
-		Room: rn,
-		Ch:   make(chan StreamEvent, 64),
-	}
-	s.mu.Lock()
-	s.tailSubs[sub.ID] = sub
-	s.mu.Unlock()
-	cancel := func() {
-		s.mu.Lock()
-		delete(s.tailSubs, sub.ID)
-		s.mu.Unlock()
-	}
-	return sub, cancel
-}
-
-// NotifySync 供外部领域回调（如 L3 Waker）广播轻量级房间状态变更通知。
-func (s *Service) NotifySync(rawRoom, reason string) {
-	rn, err := ParseRoomName(rawRoom)
-	if err != nil {
-		return
-	}
-	s.notifySync(rn, reason)
-}
-
-// notifySync 向指定房间的尾流订阅者发送轻量级状态同步通知。
-func (s *Service) notifySync(rn RoomName, reason string) {
-	s.broadcastEvent(SyncEvent{Notice: SyncNotice{Room: rn.String(), Reason: reason}})
-}
-
-// broadcastTail 将新落库的消息封装为 MessageEvent 并广播给匹配的尾流订阅者。
-func (s *Service) broadcastTail(msg Message) {
-	s.broadcastEvent(MessageEvent{Message: msg})
-}
-
-// broadcastEvent 在读锁保护下非阻塞投递事件至所有匹配房间（或全房订阅）的尾流通道。
-func (s *Service) broadcastEvent(ev StreamEvent) {
-	evRoom := ev.EventRoom()
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	for _, sub := range s.tailSubs {
-		if sub.Room.IsZero() || sub.Room.String() == evRoom {
-			select {
-			case sub.Ch <- ev:
-			default:
-			}
-		}
-	}
-}
-
-// onlinePeers 返回房内除 excludeHandle 外所有当前在线成员的精简摘要。
-func (s *Service) onlinePeers(ctx context.Context, rn RoomName, excludeHandle Handle) ([]MemberBrief, error) {
-	raw, err := s.store.ListMembers(ctx, rn)
-	if err != nil {
-		return nil, err
-	}
-	enriched := s.enrichMembers(raw)
-	exclude := excludeHandle.String()
-	var out []MemberBrief
-	for _, m := range enriched {
-		if m.Handle != exclude && m.Presence != PresenceOffline {
-			out = append(out, toBrief(m))
-		}
-	}
-	return out, nil
-}
-
-// addWaiter 在写锁保护下将阻塞等待器登记到对应房间的等待表。
-func (s *Service) addWaiter(w *Waiter) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.waiters[w.Room] == nil {
-		s.waiters[w.Room] = make(map[uint64]*Waiter)
-	}
-	s.waiters[w.Room][w.ID] = w
-}
-
-// removeWaiter 从房间等待表移除已结束的等待器，并在子映射为空时删除顶层房间键以防内存滞留。
-func (s *Service) removeWaiter(w *Waiter) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if m := s.waiters[w.Room]; m != nil {
-		delete(m, w.ID)
-		if len(m) == 0 {
-			delete(s.waiters, w.Room)
-		}
-	}
-}
-
-// wakeMatchingWaiters 向房内所有匹配消息唤醒条件的等待器发送非阻塞信号，并返回被唤醒句柄集合。
-func (s *Service) wakeMatchingWaiters(rn RoomName, msg Message) map[string]struct{} {
-	woken := make(map[string]struct{})
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	for _, w := range s.waiters[rn] {
-		h := w.Handle.String()
-		if messageTriggersWaiter(msg, h, w.Filter) {
-			select {
-			case w.Ch <- struct{}{}:
-			default:
-			}
-			woken[h] = struct{}{}
-		}
-	}
-	return woken
-}
-
-// allFilterWaiterHandles 收集房内除发送者外所有以 filter=all 挂起的等待者句柄并排序去重。
-func (s *Service) allFilterWaiterHandles(rn RoomName, excludeSender Handle) []string {
-	s.mu.RLock()
-	seen := make(map[string]struct{})
-	for _, w := range s.waiters[rn] {
-		if w.Filter == "all" && w.Handle != excludeSender {
-			seen[w.Handle.String()] = struct{}{}
-		}
-	}
-	s.mu.RUnlock()
-	out := make([]string, 0, len(seen))
-	for h := range seen {
-		out = append(out, h)
-	}
-	slices.Sort(out)
-	return out
-}
-
-// notifyAllRoomWaiters 向指定房间内全部挂起等待器发送非阻塞信号（用于关房时立即解除等待）。
-func (s *Service) notifyAllRoomWaiters(rn RoomName) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	for _, w := range s.waiters[rn] {
-		select {
-		case w.Ch <- struct{}{}:
-		default:
-		}
-	}
-}
-
-// resolveTargets 将消息的 Mentions 展开并去重为具体目标句柄列表，其中 "all" 展开为除发送者外的全部成员。
-func resolveTargets(msg Message, members []Member) []string {
-	if len(msg.Mentions) == 0 {
-		return nil
-	}
-	seen := make(map[string]struct{})
-	var targets []string
-	for _, m := range msg.Mentions {
-		if m == "all" {
-			for _, mem := range members {
-				if mem.Handle == msg.SenderHandle {
-					continue
-				}
-				if _, ok := seen[mem.Handle]; !ok {
-					seen[mem.Handle] = struct{}{}
-					targets = append(targets, mem.Handle)
-				}
-			}
-			continue
-		}
-		if _, ok := seen[m]; !ok {
-			seen[m] = struct{}{}
-			targets = append(targets, m)
-		}
-	}
-	return targets
-}
-
-// messageTriggersWaiter 判断单条消息按唤醒标志、发送者排除与过滤模式是否应触发指定等待者。
-func messageTriggersWaiter(msg Message, handle, filter string) bool {
-	if !msg.Wake || msg.SenderHandle == handle {
-		return false
-	}
-	if filter == "all" {
-		return true
-	}
-	for _, m := range msg.Mentions {
-		if m == handle || m == "all" {
-			return true
-		}
-	}
-	return false
+	return s.hub.subscribeTail(rn)
 }

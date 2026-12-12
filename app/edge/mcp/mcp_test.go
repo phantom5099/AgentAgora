@@ -14,46 +14,6 @@ import (
 	agoramcp "github.com/phantom5099/AgentAgora/app/edge/mcp"
 )
 
-type testBridge struct {
-	rooms     *room.Service
-	harnesses *harness.Service
-}
-
-func (b *testBridge) CheckSummonTarget(ctx context.Context, r, h string) (string, string, error) {
-	return b.rooms.CheckSummonTarget(ctx, r, h)
-}
-func (b *testBridge) StageSummon(ctx context.Context, in harness.StageInput) (harness.RollbackFunc, int64, error) {
-	st, msg, err := b.rooms.StageSummon(ctx, room.StageSummonParams{
-		Room: in.Room, Handle: in.Handle, CallerHandle: in.CallerHandle,
-		Driver: in.Driver, ExternalSessionID: in.ExternalSessionID,
-		WakePolicy: in.WakePolicy, DriverMeta: in.DriverMeta,
-		CWD: in.CWD, HandoffBody: in.HandoffBody, ReceiptStatus: in.ReceiptStatus,
-	})
-	if err != nil {
-		return nil, 0, err
-	}
-	return func(rbCtx context.Context) error {
-		return b.rooms.RollbackSummon(rbCtx, st)
-	}, msg.Seq, nil
-}
-func (b *testBridge) BindMemberDriver(ctx context.Context, r, h, d, sid, wp string, meta map[string]string) error {
-	return b.rooms.BindMemberDriver(ctx, r, h, d, sid, wp, meta)
-}
-func (b *testBridge) InspectWakeTarget(_ context.Context, _, _ string) (harness.TargetCheckSnapshot, error) {
-	return harness.TargetCheckSnapshot{}, nil
-}
-func (b *testBridge) DispatchWake(req room.WakeDispatchRequest) (room.DeliveryReceipt, bool) {
-	out, ok := b.harnesses.EvaluateWake(harness.WakeEvalInput{
-		Room: req.Room, Handle: req.Member.Handle, Driver: req.Member.Driver,
-		ExternalSessionID: req.Member.ExternalSessionID, WakePolicy: req.Member.WakePolicy,
-		HasLiveSession: req.HasLiveSession, Sender: req.Sender, Seq: req.Seq,
-	})
-	if !ok {
-		return room.DeliveryReceipt{}, false
-	}
-	return room.DeliveryReceipt{Handle: req.Member.Handle, Status: out.Status, Note: out.Note}, true
-}
-
 func TestMCPAnnotationsSharedConnectionGuardAndClose(t *testing.T) {
 	st, err := sqlite.Open(t.Context(), ":memory:")
 	if err != nil {
@@ -61,14 +21,12 @@ func TestMCPAnnotationsSharedConnectionGuardAndClose(t *testing.T) {
 	}
 	defer func() { _ = st.Close() }()
 
-	roomSvc := room.NewService(st)
-	bridge := &testBridge{rooms: roomSvc}
-	harnessSvc := harness.NewService(t.Context(), t.TempDir(), bridge)
+	harnessSvc := harness.NewService(t.Context(), t.TempDir())
 	defer harnessSvc.Close()
-	bridge.harnesses = harnessSvc
-	roomSvc.SetWakeDispatcher(bridge)
+	roomSvc := room.NewService(t.Context(), st, harnessSvc)
+	defer roomSvc.Shutdown()
 
-	inst := agoramcp.New(roomSvc, harnessSvc)
+	inst := agoramcp.New(roomSvc)
 
 	ctx := context.Background()
 	t1, t2 := sdkmcp.NewInMemoryTransports()
@@ -172,5 +130,71 @@ func TestMCPAnnotationsSharedConnectionGuardAndClose(t *testing.T) {
 	rawJSON, _ := json.Marshal(listRes.StructuredContent)
 	if strings.Contains(string(rawJSON), `"shared"`) {
 		t.Fatalf("expected closed room excluded from default room_list, got %s", string(rawJSON))
+	}
+
+	// Blackboard progressive disclosure via MCP: set returns meta (no value echo), room_join & room_state(list) omit value, room_state(get) paginates.
+	secretPayload := "line-1-secret\nline-2-secret\nline-3-secret"
+	setRes, err := cliSess.CallTool(ctx, &sdkmcp.CallToolParams{
+		Name: "room_state",
+		Arguments: map[string]any{
+			"room": "bb-mcp", "handle": "alice", "action": "set",
+			"key": "arch", "summary": "核心架构草案", "value": secretPayload,
+		},
+	})
+	if err != nil || setRes.IsError {
+		t.Fatalf("room_state set failed: %v %+v", err, setRes)
+	}
+	setRaw, _ := json.Marshal(setRes.StructuredContent)
+	if strings.Contains(string(setRaw), "line-1-secret") || !strings.Contains(string(setRaw), `"核心架构草案"`) || !strings.Contains(string(setRaw), `"lines":3`) {
+		t.Fatalf("expected room_state set to return lightweight meta without value echo, got %s", string(setRaw))
+	}
+
+	joinBB, err := cliSess.CallTool(ctx, &sdkmcp.CallToolParams{
+		Name:      "room_join",
+		Arguments: map[string]any{"room": "bb-mcp", "handle": "bob"},
+	})
+	if err != nil || joinBB.IsError {
+		t.Fatalf("room_join bb-mcp failed: %v %+v", err, joinBB)
+	}
+	joinBBRaw, _ := json.Marshal(joinBB.StructuredContent)
+	if strings.Contains(string(joinBBRaw), "line-1-secret") || !strings.Contains(string(joinBBRaw), `"核心架构草案"`) {
+		t.Fatalf("expected room_join state to be lightweight index without value, got %s", string(joinBBRaw))
+	}
+
+	listBB, err := cliSess.CallTool(ctx, &sdkmcp.CallToolParams{
+		Name:      "room_state",
+		Arguments: map[string]any{"room": "bb-mcp"},
+	})
+	if err != nil || listBB.IsError {
+		t.Fatalf("room_state default list failed: %v %+v", err, listBB)
+	}
+	listBBRaw, _ := json.Marshal(listBB.StructuredContent)
+	if strings.Contains(string(listBBRaw), "line-1-secret") || !strings.Contains(string(listBBRaw), `"arch"`) {
+		t.Fatalf("expected room_state list without value, got %s", string(listBBRaw))
+	}
+
+	// action='get' without key and action='list' with key must both be rejected cleanly.
+	for _, badArgs := range []map[string]any{
+		{"room": "bb-mcp", "action": "get"},
+		{"room": "bb-mcp", "action": "list", "key": "arch"},
+	} {
+		badRes, badErr := cliSess.CallTool(ctx, &sdkmcp.CallToolParams{Name: "room_state", Arguments: badArgs})
+		if badErr == nil && (badRes == nil || !badRes.IsError) {
+			t.Fatalf("expected error for invalid room_state args %+v", badArgs)
+		}
+	}
+
+	getPage1, err := cliSess.CallTool(ctx, &sdkmcp.CallToolParams{
+		Name: "room_state",
+		Arguments: map[string]any{
+			"room": "bb-mcp", "action": "get", "key": "arch", "start_line": 1, "max_lines": 2,
+		},
+	})
+	if err != nil || getPage1.IsError {
+		t.Fatalf("room_state get page 1 failed: %v %+v", err, getPage1)
+	}
+	getPage1Raw, _ := json.Marshal(getPage1.StructuredContent)
+	if !strings.Contains(string(getPage1Raw), "line-1-secret") || strings.Contains(string(getPage1Raw), "line-3-secret") || !strings.Contains(string(getPage1Raw), `"has_more":true`) {
+		t.Fatalf("unexpected room_state paginated get page 1: %s", string(getPage1Raw))
 	}
 }
