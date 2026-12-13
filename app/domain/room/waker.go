@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/phantom5099/AgentAgora/app/domain/driver"
+	"github.com/phantom5099/AgentAgora/app/platform/lockscope"
 )
 
 // wakeMemberSnapshot 聚合目标房间、成员持久化记录与 L1/L2 等待器状态，供单飞唤醒执行前复检。
@@ -111,32 +112,30 @@ func newWaker(parentCtx context.Context, exec wakeExecFunc, inspect wakeInspectF
 
 // close 标记调度器关闭、取消后台上下文，并阻塞等待分发协程与全部在途唤醒协程退出。
 func (w *waker) close() {
-	w.mu.Lock()
-	w.closed = true
-	w.mu.Unlock()
+	lockscope.Do(&w.mu, func() { w.closed = true })
 	w.cancel()
 	w.wg.Wait()
 }
 
 // activeWakes 返回当前运行中的 L3 唤醒确定性快照；当 filter 非零时仅返回该房间的活跃记录。
 func (w *waker) activeWakes(filter RoomName) []ActiveWake {
-	w.mu.Lock()
 	out := make([]ActiveWake, 0)
-	for _, fl := range w.flights {
-		if !fl.running {
-			continue
+	lockscope.Do(&w.mu, func() {
+		for _, fl := range w.flights {
+			if !fl.running {
+				continue
+			}
+			if !filter.IsZero() && fl.room != filter {
+				continue
+			}
+			out = append(out, ActiveWake{
+				Room:      fl.room.String(),
+				Handle:    fl.handle.String(),
+				TargetSeq: fl.lastSeq,
+				Coalesced: fl.dirty,
+			})
 		}
-		if !filter.IsZero() && fl.room != filter {
-			continue
-		}
-		out = append(out, ActiveWake{
-			Room:      fl.room.String(),
-			Handle:    fl.handle.String(),
-			TargetSeq: fl.lastSeq,
-			Coalesced: fl.dirty,
-		})
-	}
-	w.mu.Unlock()
+	})
 	slices.SortFunc(out, func(a, b ActiveWake) int {
 		if c := strings.Compare(a.Room, b.Room); c != 0 {
 			return c
@@ -155,50 +154,61 @@ func (w *waker) notifyChange(rn RoomName) {
 // 合并到在途任务返回 ("coalesced_l3", true)，调度器已关闭时返回 ("", false)。
 func (w *waker) trigger(rn RoomName, h Handle, sender string, seq int64) (string, bool) {
 	key := rn.String() + "/" + h.String()
-	w.mu.Lock()
-	if w.closed {
-		w.mu.Unlock()
-		return "", false
-	}
-	if len(w.flights) > 256 {
-		cutoff := time.Now().Add(-2*w.cooldown - time.Minute)
-		swept := false
-		for k, item := range w.flights {
-			if !item.running && !item.lastRunEnd.IsZero() && item.lastRunEnd.Before(cutoff) {
-				delete(w.flights, k)
-				swept = true
+	var (
+		closed     bool
+		coalesced  bool
+		wasDirty   bool
+		seqChanged bool
+	)
+	lockscope.Do(&w.mu, func() {
+		if w.closed {
+			closed = true
+			return
+		}
+		if len(w.flights) > 256 {
+			cutoff := time.Now().Add(-2*w.cooldown - time.Minute)
+			swept := false
+			for k, item := range w.flights {
+				if !item.running && !item.lastRunEnd.IsZero() && item.lastRunEnd.Before(cutoff) {
+					delete(w.flights, k)
+					swept = true
+				}
+			}
+			if swept {
+				compacted := make(map[string]*memberFlight, len(w.flights))
+				maps.Copy(compacted, w.flights)
+				w.flights = compacted
 			}
 		}
-		if swept {
-			compacted := make(map[string]*memberFlight, len(w.flights))
-			maps.Copy(compacted, w.flights)
-			w.flights = compacted
+		fl := w.flights[key]
+		if fl == nil {
+			fl = &memberFlight{room: rn, handle: h}
+			w.flights[key] = fl
 		}
+		fl.lastSender = sender
+		if seq > fl.lastSeq {
+			fl.lastSeq = seq
+			seqChanged = true
+		}
+		if fl.running {
+			wasDirty = fl.dirty
+			fl.dirty = true
+			coalesced = true
+			return
+		}
+		fl.running = true
+		fl.dirty = false
+		w.pending = append(w.pending, pendingWake{room: rn, handle: h, key: key})
+	})
+	if closed {
+		return "", false
 	}
-	fl := w.flights[key]
-	if fl == nil {
-		fl = &memberFlight{room: rn, handle: h}
-		w.flights[key] = fl
-	}
-	fl.lastSender = sender
-	seqChanged := false
-	if seq > fl.lastSeq {
-		fl.lastSeq = seq
-		seqChanged = true
-	}
-	if fl.running {
-		wasDirty := fl.dirty
-		fl.dirty = true
-		w.mu.Unlock()
+	if coalesced {
 		if !wasDirty || seqChanged {
 			w.notifyChange(rn)
 		}
 		return "coalesced_l3", true
 	}
-	fl.running = true
-	fl.dirty = false
-	w.pending = append(w.pending, pendingWake{room: rn, handle: h, key: key})
-	w.mu.Unlock()
 
 	select {
 	case w.dispatchCh <- struct{}{}:
@@ -213,48 +223,64 @@ func (w *waker) dispatchLoop(bgCtx context.Context) {
 	for {
 		select {
 		case <-bgCtx.Done():
-			w.mu.Lock()
-			items := w.pending
-			w.pending = nil
-			w.mu.Unlock()
-			for _, it := range items {
-				w.finishFlight(it.key)
-			}
+			w.abandonPending(w.takePending())
 			return
 		case <-w.dispatchCh:
-			w.mu.Lock()
-			items := w.pending
-			w.pending = nil
-			w.mu.Unlock()
-			for _, it := range items {
-				if bgCtx.Err() != nil {
-					w.finishFlight(it.key)
-					continue
-				}
-				w.wg.Add(1)
-				go func(pw pendingWake) {
-					defer w.wg.Done()
-					w.runLoop(bgCtx, pw.room, pw.handle, pw.key)
-				}(it)
-			}
+			w.dispatchPending(bgCtx, w.takePending())
 		}
+	}
+}
+
+// takePending 在锁内取走并清空待派发的成员唤醒队列。
+func (w *waker) takePending() []pendingWake {
+	var items []pendingWake
+	lockscope.Do(&w.mu, func() {
+		items = w.pending
+		w.pending = nil
+	})
+	return items
+}
+
+// abandonPending 在调度器关闭时把已取走的待派发唤醒逐项复位为空闲单飞槽位。
+func (w *waker) abandonPending(items []pendingWake) {
+	for _, it := range items {
+		w.finishFlight(it.key)
+	}
+}
+
+// dispatchPending 逐项把已取走的待派发唤醒派发到独立协程执行；后台上下文已取消时复位槽位。
+func (w *waker) dispatchPending(bgCtx context.Context, items []pendingWake) {
+	for _, it := range items {
+		if bgCtx.Err() != nil {
+			w.finishFlight(it.key)
+			continue
+		}
+		w.wg.Add(1)
+		go func(pw pendingWake) {
+			defer w.wg.Done()
+			w.runLoop(bgCtx, pw.room, pw.handle, pw.key)
+		}(it)
 	}
 }
 
 // runLoop 负责单个成员的单飞执行循环：遵守冷却窗口、延后复检房间状态、调用外部驱动唤醒并在合并标记置位时续跑。
 func (w *waker) runLoop(bgCtx context.Context, rn RoomName, h Handle, key string) {
 	for {
-		w.mu.Lock()
-		fl := w.flights[key]
-		sender := fl.lastSender
-		seq := fl.lastSeq
-		waitCooldown := time.Duration(0)
-		if !fl.lastRunEnd.IsZero() && w.cooldown > 0 {
-			if elapsed := time.Since(fl.lastRunEnd); elapsed < w.cooldown {
-				waitCooldown = w.cooldown - elapsed
+		var (
+			sender       string
+			seq          int64
+			waitCooldown time.Duration
+		)
+		lockscope.Do(&w.mu, func() {
+			fl := w.flights[key]
+			sender = fl.lastSender
+			seq = fl.lastSeq
+			if !fl.lastRunEnd.IsZero() && w.cooldown > 0 {
+				if elapsed := time.Since(fl.lastRunEnd); elapsed < w.cooldown {
+					waitCooldown = w.cooldown - elapsed
+				}
 			}
-		}
-		w.mu.Unlock()
+		})
 
 		if waitCooldown > 0 {
 			timer := time.NewTimer(waitCooldown)
@@ -273,18 +299,25 @@ func (w *waker) runLoop(bgCtx context.Context, rn RoomName, h Handle, key string
 			}
 		}
 
-		w.mu.Lock()
-		fl = w.flights[key]
-		fl.lastRunEnd = time.Now()
-		if !fl.dirty || bgCtx.Err() != nil {
-			fl.running = false
-			w.mu.Unlock()
+		var (
+			finished bool
+			nextSeq  int64
+		)
+		lockscope.Do(&w.mu, func() {
+			fl := w.flights[key]
+			fl.lastRunEnd = time.Now()
+			if !fl.dirty || bgCtx.Err() != nil {
+				fl.running = false
+				finished = true
+				return
+			}
+			fl.dirty = false
+			nextSeq = fl.lastSeq
+		})
+		if finished {
 			w.notifyChange(rn)
 			return
 		}
-		fl.dirty = false
-		nextSeq := fl.lastSeq
-		w.mu.Unlock()
 
 		if _, ok := w.shouldRun(bgCtx, rn, h, nextSeq); !ok {
 			w.finishFlight(key)
@@ -312,14 +345,14 @@ func (w *waker) execOneWake(bgCtx context.Context, snap wakeMemberSnapshot, rn R
 // finishFlight 将指定成员的单飞槽位复位为空闲，并在原先处于运行态时通知房间订阅者。
 func (w *waker) finishFlight(key string) {
 	var notifyRoom RoomName
-	w.mu.Lock()
-	fl := w.flights[key]
-	if fl.running {
-		notifyRoom = fl.room
-	}
-	fl.running = false
-	fl.dirty = false
-	w.mu.Unlock()
+	lockscope.Do(&w.mu, func() {
+		fl := w.flights[key]
+		if fl.running {
+			notifyRoom = fl.room
+		}
+		fl.running = false
+		fl.dirty = false
+	})
 	if !notifyRoom.IsZero() {
 		w.notifyChange(notifyRoom)
 	}

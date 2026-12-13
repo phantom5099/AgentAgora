@@ -33,14 +33,14 @@
 | 工具 | 用途 | 必填参数 | 主要可选参数 | 核心返回 |
 | :--- | :--- | :--- | :--- | :--- |
 | `room_list` | 查看本机有哪些协作房间、在线成员与对应工作目录 | 无 | `include_empty`, `include_closed`, `only_online`, `workspace` | `daemon_version`, `rooms[]`（默认排除已归档关闭房间） |
-| `room_join` | 加入、新建或重开协作房间，并一次拉回冷启动上下文 | `room`, `handle` | `harness`, `driver`, `external_session_id`, `wake_policy`, `topic`, `cwd`, `summary`, `max_hops`, `history_limit`, `force` | 冷启动快照：`daemon_version`, `room`（若原已关闭则自动重开）, `member`（含 `read_seq`）, `peers`, `state`（轻量黑板索引 `StateMeta[]`，不含正文）, `recent_messages` |
+| `room_join` | 加入、新建或重开协作房间，并一次拉回冷启动上下文 | `room`, `handle` | `harness`, `driver`, `external_session_id`, `wake_policy`, `topic`, `cwd`, `summary`, `max_hops`, `history_limit`, `force` | 冷启动快照：`daemon_version`, `room`（若原已关闭则自动重开）, `member`（含 `read_seq`）, `peers`, `state`（第 1 页轻量黑板索引，固定最近 16 条 `StateMeta[]`，按 `updated_seq` 倒序，不含正文）, `state_page`, `state_total_pages`, `state_total`, `state_older_count`, `recent_messages` |
 | `room_leave` | 主动退出指定房间，将自己的在线状态标记为离线 | 无（已 join 时） | `room`, `handle` | `room`, `handle` |
 | `room_close` | 归档关闭已结束的任务房间（保留历史消息，不再出现在默认列表） | 无（已 join 时） | `room` | `daemon_version`, `room`（清空全体成员租约并唤醒挂起监听返回 `room_closed`） |
 | `room_who` | 查看房间里当前有哪些成员、在线状态、驱动绑定与离场原因 | 无（已 join 时） | `room`, `include_offline` | `daemon_version`, `room`, `members[]`（含 `external_session_id`、`last_posted_seq` 与离线成员的 `left_at`/`leave_reason`） |
 | `room_post` | 在房间内发消息，可 `@成员`/`@all` 唤醒对方并附带源码指针 `refs` | `body` | `room`, `handle`, `mentions`, `refs[]`, `wake`（默认 `true`）, `reset_loop_guard` | `message`, `receipts[]`, `consecutive_wakes`, `max_hops`, `warning` |
 | `room_read` | 按游标增量拉取未读消息并推进自己的已读位置（非阻塞） | 无（已 join 时） | `room`, `handle`, `after_seq`, `limit` | `room`, `messages[]`, `next_cursor`, `latest_seq`, `has_more` |
 | `room_wait` | 阻塞等待新消息到达（等待期间零 Token，超时或关房优雅返回） | 无（已 join 时） | `room`, `handle`, `after_seq`, `filter`, `timeout_sec` | `status` (`messages`\|`timeout`\|`room_closed`\|`loop_guard_paused`), `messages[]`, `next_cursor`, `latest_seq`, `online_peers`, `hint` |
-| `room_state` | 列举轻量黑板索引、按需读取单键（默认全量，可选按行切片）、写入（支持摘要与乐观锁防覆盖）或删除共享黑板键值 | 无（默认 `list`） | `room`, `handle`, `action` (`list`\|`get`\|`set`\|`delete`), `key`, `summary`, `value`, `expected_version`, `start_line`, `max_lines` | `entries[]`（`StateMeta`，`list`）或 `entry` + `start_line`/`end_line`/`has_more`（`get`）或 `meta`（`set`）或 `deleted`（`delete`） |
+| `room_state` | 按最近更新倒序固定分页列举轻量黑板索引（第 1 页固定最近 16 条，第 2 页起固定每页 32 条，支持按页码 `page` 直达）、按需读取单键（默认全量，可选按行切片）、写入（支持摘要与乐观锁防覆盖）或删除共享黑板键值 | 无（默认 `list`） | `room`, `handle`, `action` (`list`\|`get`\|`set`\|`delete`), `key`, `summary`, `value`, `expected_version`, `start_line`, `max_lines`, `page` | `entries[]` + `page`/`total_pages`/`total_count`/`older_count`（`list`）或 `entry` + `start_line`/`end_line`/`has_more`（`get`）或 `meta`（`set`）或 `deleted`（`delete`） |
 | `room_summon` | 拉起另一个 AI 宿主的新会话并自动绑入房间，派发首轮任务 | `handle`, `driver`, `prompt` | `room`, `caller_handle`, `cwd`, `model`, `base_url`, `wake_policy` | `daemon_version`, `status` (`spawned`\|`spawning`\|`manual_invite_required`), `driver`, `external_session_id`, `message_seq`, `invite_prompt`, `note` |
 
 ### 内置驱动与别名
@@ -81,7 +81,7 @@
 | `agora summon` | `--room <r>`, `--as <h>`, `--driver <d>`, `<prompt...>` | `--from <caller>`, `--cwd`, `--model`, `--base-url`, `--wake-policy` (`auto`\|`manual`), `--json` | 三阶段召入异构宿主会话并写入交接消息 |
 | `agora rooms` | 别名 `list` | `--all`（含空房）, `--closed`（含已归档）, `--online`（仅在线房）, `--workspace <subpath>`, `--json` | 列出房间摘要（含熔断标记与在线成员） |
 | `agora who` | `--room <r>` 或 `[room]` | `--all`（含离线成员）, `--json` | 查看房间成员在线态、驱动绑定与工作目录 |
-| `agora detail` | `--room <r>` 或 `[room]` | `--limit`（默认 `50`）, `--json` | 查看房间完整只读快照（成员、黑板键数与近期消息；`--json` 输出完整结构） |
+| `agora detail` | `--room <r>` 或 `[room]` | `--limit`（默认 `50`）, `--state-page`（默认 `1`，第 1 页 16 条，第 2 页起 32 条/页）, `--json` | 查看房间只读快照（成员、固定分页黑板索引与近期消息；`--json` 输出完整结构） |
 | `agora post` | `--room <r>`, `--as <h>`, `<message...>` | `--no-wake`, `--reset-guard`, `--json` | 向房间发言并打印逐目标投递回执 |
 | `agora read` | `--room <r>` 或 `[room]` | `--as <h>`, `--after <seq>`, `--limit`（默认 `50`）, `--json` | 读取房间消息并可选推进指定句柄阅读游标 |
 | `agora tail` | 可选 `--room <r>` 或 `[room]` | `--data-dir`, `--url` | 通过 SSE 实时订阅单房或全房消息流（`Ctrl+C` 退出） |
@@ -128,7 +128,7 @@
 | `GET /api/v1/status` | 守护进程运行状态与开放房间统计 |
 | `GET /api/v1/drivers` | 探测本机全部驱动（含别名、可用性与唤醒支持） |
 | `GET /api/v1/rooms` | 只读房间列表（支持 `?include_empty=1&include_closed=1&only_online=1&workspace=...`，含 `loop_guard_paused` 熔断标识） |
-| `GET /api/v1/rooms/{room}` | 只读房间详情快照（支持 `?limit=50&before_seq=<N>`，返回 `room`, `members`（含 `left_at`/`leave_reason`）, `state`（轻量黑板索引 `StateMeta[]`，含 `summary`/`size_bytes`/`lines`）, `recent_messages`（含持久化 `receipts`）, `events`（退房/断连/关房时间线事件）, `has_more_history`, `active_wakes`） |
+| `GET /api/v1/rooms/{room}` | 只读 Web 控制台房间详情快照（支持 `?limit=50&before_seq=<N>`，返回 `room`, `members`（含 `left_at`/`leave_reason`）, `state`（全部轻量黑板索引 `StateMeta[]`，按 `updated_seq` 倒序，含 `summary`/`size_bytes`/`lines`/`updated_seq`，不含正文）, `recent_messages`（含持久化 `receipts`）, `events`（退房/断连/关房时间线事件）, `has_more_history`, `active_wakes`） |
 | `GET /api/v1/rooms/{room}/state?key=<key>` | 只读单键共享黑板完整条目（返回完整 `StateEntry`，供 Web 控制台展开卡片按需拉取；缺失返回 `404`） |
 | `GET /api/v1/messages` | 只读跨房最近消息流（支持 `?limit=50`，含 `receipts`，供全局动态首屏加载） |
 | `GET /api/v1/events?room=<name>` | SSE 实时事件流（默认消息帧 `data: <Message>`（含 `receipts`）+ 状态同步帧 `event: sync`） |

@@ -193,10 +193,26 @@ type StateMeta struct {
 	Lines int `json:"lines"`
 	// Version 为单调递增的乐观锁版本号（新建为 1）。
 	Version int64 `json:"version"`
+	// UpdatedSeq 为房内单调递增的黑板更新序号，用于固定页码倒序分页（最近更新优先）与修订版本比对。
+	UpdatedSeq int64 `json:"updated_seq"`
 	// UpdatedBy 为最后修改该条目的成员句柄。
 	UpdatedBy string `json:"updated_by,omitempty"`
 	// UpdatedAt 为最后一次修改的 UTC 时间戳。
 	UpdatedAt time.Time `json:"updated_at"`
+}
+
+// StateMetaPage 封装单页轻量黑板目录索引及其页码、总页数、房间总数与更早未展示计数。
+type StateMetaPage struct {
+	// Entries 为按 updated_seq 倒序排列的当前页轻量黑板索引（不含正文 Value）。
+	Entries []StateMeta
+	// Page 为当前 1-based 页码（第 1 页固定最近 16 条，第 2 页起固定每页 32 条）。
+	Page int
+	// TotalPages 为按固定分页规则计算的总页数（至少为 1）。
+	TotalPages int
+	// TotalCount 为房间当前共享黑板的条目总数。
+	TotalCount int
+	// OlderCount 为当前页之后尚未展示的更早黑板条目数量。
+	OlderCount int
 }
 
 // StateEntry 表示房间共享黑板上带正文内容、摘要、体积元信息与乐观锁版本号的键值条目。
@@ -215,6 +231,8 @@ type StateEntry struct {
 	Lines int `json:"lines"`
 	// Version 为单调递增的乐观锁版本号（新建为 1）。
 	Version int64 `json:"version"`
+	// UpdatedSeq 为房内单调递增的黑板更新序号。
+	UpdatedSeq int64 `json:"updated_seq"`
 	// UpdatedBy 为最后修改该条目的成员句柄。
 	UpdatedBy string `json:"updated_by,omitempty"`
 	// UpdatedAt 为最后一次修改的 UTC 时间戳。
@@ -285,8 +303,16 @@ type JoinResponse struct {
 	Member Member `json:"member"`
 	// Peers 为房内除自身外的其他成员列表（附带实时在线态）。
 	Peers []Member `json:"peers"`
-	// State 为房间共享黑板的轻量目录索引列表（不含正文 Value）。
+	// State 为房间共享黑板第 1 页轻量目录索引（固定最近 16 条，按 updated_seq 倒序，不含正文 Value）。
 	State []StateMeta `json:"state"`
+	// StatePage 为当前返回的黑板目录页码（固定为 1）。
+	StatePage int `json:"state_page"`
+	// StateTotalPages 为房间共享黑板目录总页数（第 1 页 16 条，第 2 页起每页 32 条）。
+	StateTotalPages int `json:"state_total_pages"`
+	// StateTotal 为房间当前共享黑板的条目总数。
+	StateTotal int `json:"state_total"`
+	// StateOlderCount 为第 1 页之后尚未展示的更早共享黑板条目数量。
+	StateOlderCount int `json:"state_older_count"`
 	// RecentMessages 为按序号升序排列的近期历史消息。
 	RecentMessages []Message `json:"recent_messages"`
 }
@@ -359,8 +385,48 @@ type WhoResponse struct {
 	Members []Member `json:"members"`
 }
 
-// DetailRequest 描述获取房间完整只读快照的请求参数（供 GET /api/v1/rooms/{room} 与 Web 控制台使用）。
+// DetailRequest 描述获取房间只读详情快照的请求参数（供 CLI `agora detail` 与内部 RPC 使用，黑板索引固定 16/32 分页）。
 type DetailRequest struct {
+	// Room 为目标房间名。
+	Room string `json:"room"`
+	// BeforeSeq 为可选向上翻页游标，仅拉取序号严格小于该值的历史消息。
+	BeforeSeq *int64 `json:"before_seq,omitempty"`
+	// HistoryLimit 为单次拉取的历史消息条数上限，非正数时默认 50。
+	HistoryLimit int `json:"history_limit,omitempty"`
+	// StatePage 为可选的 1-based 黑板目录页码（省略或 1 返回最近 16 条，2 及以上每页固定 32 条）。
+	StatePage *int `json:"state_page,omitempty"`
+}
+
+// DetailResponse 将房间元数据、成员、固定分页黑板索引、历史消息与生命周期事件打包为单次只读响应。
+type DetailResponse struct {
+	// DaemonVersion 为当前守护进程版本号。
+	DaemonVersion string `json:"daemon_version,omitempty"`
+	// Room 为房间当前状态。
+	Room Room `json:"room"`
+	// Members 为房内全部成员列表（附带实时在线态与超时离场回填）。
+	Members []Member `json:"members"`
+	// State 为房间共享黑板当前页轻量目录索引（第 1 页固定最近 16 条，第 2 页起每页 32 条，按 updated_seq 倒序，不含正文 Value）。
+	State []StateMeta `json:"state"`
+	// StatePage 为当前返回的 1-based 黑板目录页码。
+	StatePage int `json:"state_page"`
+	// StateTotalPages 为房间共享黑板目录总页数（第 1 页 16 条，第 2 页起每页 32 条）。
+	StateTotalPages int `json:"state_total_pages"`
+	// StateTotal 为房间当前共享黑板的条目总数。
+	StateTotal int `json:"state_total"`
+	// StateOlderCount 为当前页之后尚未展示的更早共享黑板条目数量。
+	StateOlderCount int `json:"state_older_count"`
+	// RecentMessages 为当前分页窗口内按序号升序排列的消息列表。
+	RecentMessages []Message `json:"recent_messages"`
+	// Events 为与当前消息分页窗口对齐的成员离场与关房事件列表。
+	Events []MemberEvent `json:"events,omitempty"`
+	// HasMoreHistory 标识当前窗口之前是否还有更早的历史消息。
+	HasMoreHistory bool `json:"has_more_history,omitempty"`
+	// ActiveWakes 为当前房间正在执行中的 L3 自动唤醒状态列表。
+	ActiveWakes []ActiveWake `json:"active_wakes"`
+}
+
+// ConsoleDetailRequest 描述 Web 控制台获取房间只读详情快照的请求参数（供 GET /api/v1/rooms/{room} 使用）。
+type ConsoleDetailRequest struct {
 	// Room 为目标房间名。
 	Room string `json:"room"`
 	// BeforeSeq 为可选向上翻页游标，仅拉取序号严格小于该值的历史消息。
@@ -369,15 +435,15 @@ type DetailRequest struct {
 	HistoryLimit int `json:"history_limit,omitempty"`
 }
 
-// DetailResponse 将房间元数据、成员、黑板、历史消息与生命周期事件打包为单次只读响应。
-type DetailResponse struct {
+// ConsoleDetailResponse 面向 Web 控制台返回房间状态、成员、全量轻量黑板索引（不含正文 Value）、历史消息与活跃唤醒。
+type ConsoleDetailResponse struct {
 	// DaemonVersion 为当前守护进程版本号。
 	DaemonVersion string `json:"daemon_version,omitempty"`
 	// Room 为房间当前状态。
 	Room Room `json:"room"`
 	// Members 为房内全部成员列表（附带实时在线态与超时离场回填）。
 	Members []Member `json:"members"`
-	// State 为房间共享黑板轻量目录索引列表（不含正文 Value）。
+	// State 为房间共享黑板的全部轻量目录索引（按 updated_seq 倒序，不含正文 Value，供人类控制台直接滚动与搜索）。
 	State []StateMeta `json:"state"`
 	// RecentMessages 为当前分页窗口内按序号升序排列的消息列表。
 	RecentMessages []Message `json:"recent_messages"`
@@ -513,14 +579,24 @@ type StateRequest struct {
 	StartLine int `json:"start_line,omitempty"`
 	// MaxLines 为 get 操作可选的单次最大返回行数，0 或省略表示不限制并返回至文末。
 	MaxLines int `json:"max_lines,omitempty"`
+	// Page 为 list 操作可选的 1-based 页码（省略或 1 返回最近 16 条，2 及以上每页固定 32 条）。
+	Page *int `json:"page,omitempty"`
 }
 
 // StateResponse 封装共享黑板列举、读取、写入或删除操作的返回结果。
 type StateResponse struct {
 	// Room 为规范化后的房间名。
 	Room string `json:"room"`
-	// Entries 为 action="list" 返回的按键名升序轻量黑板目录索引（不含正文 Value）。
+	// Entries 为 action="list" 返回的按 updated_seq 倒序轻量黑板目录索引（不含正文 Value）。
 	Entries []StateMeta `json:"entries,omitempty"`
+	// Page 为 action="list" 当前返回的 1-based 页码。
+	Page int `json:"page,omitempty"`
+	// TotalPages 为 action="list" 按固定分页（第 1 页 16 条，后续每页 32 条）计算的总页数。
+	TotalPages int `json:"total_pages,omitempty"`
+	// TotalCount 为 action="list" 时房间共享黑板的条目总数。
+	TotalCount int `json:"total_count,omitempty"`
+	// OlderCount 为 action="list" 时当前页之后尚未展示的更早黑板条目数量。
+	OlderCount int `json:"older_count,omitempty"`
 	// Entry 为 action="get" 返回的单键条目指针（不存在时为 nil）。
 	Entry *StateEntry `json:"entry,omitempty"`
 	// Meta 为 action="set" 写入成功后返回的轻量元信息指针（不回显正文 Value）。
@@ -732,8 +808,8 @@ type Store interface {
 	// AdvanceCursor 单调推进成员的阅读游标（delivered 为真时同步推进投递游标）并续约在线租约。
 	AdvanceCursor(ctx context.Context, rn RoomName, h Handle, seq int64, delivered bool) error
 
-	// ListStateMeta 列出房间共享黑板的全部轻量元信息索引（不含正文 Value），按键名升序排列。
-	ListStateMeta(ctx context.Context, rn RoomName) ([]StateMeta, error)
+	// ListStateMeta 按 updated_seq 倒序列出房间共享黑板的轻量目录索引（支持固定 16/32 分页或 Web 全量模式，不含正文 Value）。
+	ListStateMeta(ctx context.Context, rn RoomName, q StateQuery) (StateMetaPage, error)
 	// GetState 读取房间共享黑板的单个键值完整条目，不存在时返回 ErrStateNotFound。
 	GetState(ctx context.Context, rn RoomName, key string) (StateEntry, error)
 	// SetState 在事务内校验可选乐观锁版本并覆盖写入黑板正文与摘要，返回新版本轻量元信息。

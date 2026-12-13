@@ -248,11 +248,12 @@ func cmdWho(ctx context.Context, args []string, hooks Hooks) error {
 	return nil
 }
 
-// cmdDetail 实现 `agora detail` 子命令，输出房间的完整状态、黑板键统计及近期消息列表。
+// cmdDetail 实现 `agora detail` 子命令，输出房间的完整状态、固定分页黑板索引及近期消息列表。
 func cmdDetail(ctx context.Context, args []string, hooks Hooks) error {
 	fs := flag.NewFlagSet("detail", flag.ContinueOnError)
 	roomFlag := fs.String("room", "", "Room name")
 	limitFlag := fs.Int("limit", 50, "Recent message limit")
+	statePageFlag := fs.Int("state-page", 1, "Blackboard index page (page 1: 16 most recent, page 2+: 32/page)")
 	cm := bindCommon(fs, true)
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -262,14 +263,19 @@ func cmdDetail(ctx context.Context, args []string, hooks Hooks) error {
 		rn = fs.Arg(0)
 	}
 	if rn == "" {
-		return errors.New("usage: agora detail <room> [--limit N] [--json]")
+		return errors.New("usage: agora detail [--limit N] [--state-page N] [--json] <room>")
 	}
 
 	d, _, err := cm.connect(ctx, hooks)
 	if err != nil {
 		return err
 	}
-	resp, err := d.Detail(ctx, room.DetailRequest{Room: rn, HistoryLimit: *limitFlag})
+	statePage := *statePageFlag
+	resp, err := d.Detail(ctx, room.DetailRequest{
+		Room:         rn,
+		HistoryLimit: *limitFlag,
+		StatePage:    &statePage,
+	})
 	if err != nil {
 		return err
 	}
@@ -281,13 +287,23 @@ func cmdDetail(ctx context.Context, args []string, hooks Hooks) error {
 	if resp.Room.Topic != "" {
 		fmt.Printf("Topic: %s\n", resp.Room.Topic)
 	}
-	fmt.Printf("Members (%d) | State keys (%d) | Recent messages (%d)\n",
-		len(resp.Members), len(resp.State), len(resp.RecentMessages))
+	curPage := max(resp.StatePage, 1)
+	totalPages := max(resp.StateTotalPages, 1)
+	fmt.Printf("Members (%d) | State keys (%d, page %d/%d) | Recent messages (%d)\n",
+		len(resp.Members), resp.StateTotal, curPage, totalPages, len(resp.RecentMessages))
 	for _, st := range resp.State {
 		if st.Summary != "" {
-			fmt.Printf("  [state] %s (v%d, %d lines, %dB) — %s\n", st.Key, st.Version, st.Lines, st.SizeBytes, st.Summary)
+			fmt.Printf("  [state] %s (v%d, seq=%d, %d lines, %dB) — %s\n", st.Key, st.Version, st.UpdatedSeq, st.Lines, st.SizeBytes, st.Summary)
 		} else {
-			fmt.Printf("  [state] %s (v%d, %d lines, %dB)\n", st.Key, st.Version, st.Lines, st.SizeBytes)
+			fmt.Printf("  [state] %s (v%d, seq=%d, %d lines, %dB)\n", st.Key, st.Version, st.UpdatedSeq, st.Lines, st.SizeBytes)
+		}
+	}
+	if resp.StateOlderCount > 0 {
+		nextPage := curPage + 1
+		if nextPage >= totalPages {
+			fmt.Printf("  ... and %d older state key(s) (next: --state-page %d, 32/page)\n", resp.StateOlderCount, nextPage)
+		} else {
+			fmt.Printf("  ... and %d older state key(s) (pages %d-%d, 32/page; use --state-page N)\n", resp.StateOlderCount, nextPage, totalPages)
 		}
 	}
 	for _, m := range resp.RecentMessages {

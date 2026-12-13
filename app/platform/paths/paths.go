@@ -12,6 +12,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/phantom5099/AgentAgora/app/platform/lockscope"
 )
 
 // renameMu 串行化进程内原子替换操作，减少 Windows 下 MoveFileExW 的瞬时句柄竞争。
@@ -130,11 +132,10 @@ func WriteJSONAtomic(targetPath string, v any, perm os.FileMode) error {
 	if err := tmpFile.Close(); err != nil {
 		return err
 	}
-	renameMu.Lock()
-	err = renameRobust(tmpName, targetPath)
-	renameMu.Unlock()
-	if err != nil {
-		return fmt.Errorf("atomic replace %s: %w", targetPath, err)
+	var renameErr error
+	lockscope.Do(&renameMu, func() { renameErr = renameRobust(tmpName, targetPath) })
+	if renameErr != nil {
+		return fmt.Errorf("atomic replace %s: %w", targetPath, renameErr)
 	}
 	cleanup = false
 	return nil

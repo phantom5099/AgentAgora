@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"math"
 	"path/filepath"
 	"strings"
@@ -707,10 +708,23 @@ CREATE TABLE room_state (
 		t.Fatalf("seed message: %v", err)
 	}
 	legacyVal := "旧黑板第一行\n第二行\n"
-	if _, err := rawDB.Exec(`INSERT INTO room_state VALUES ('old-room', 'legacy-plan', ?, 2, 'codex', ?)`,
-		legacyVal, seenAt.Format(time.RFC3339Nano)); err != nil {
-		_ = rawDB.Close()
-		t.Fatalf("seed room_state: %v", err)
+	// Deliberately use variable-length RFC3339Nano strings within the same second where naive text sort fails ('Z' > '.').
+	tOldest := "2026-12-10T06:36:35Z"
+	tMiddle := "2026-12-10T06:36:35.5Z"
+	tNewest := "2026-12-10T06:36:35.51Z"
+	for _, seed := range []struct {
+		key, val, ts string
+		ver          int
+	}{
+		{"legacy-oldest", "a", tOldest, 1},
+		{"legacy-newest", legacyVal, tNewest, 2},
+		{"legacy-middle", "b", tMiddle, 1},
+	} {
+		if _, err := rawDB.Exec(`INSERT INTO room_state VALUES ('old-room', ?, ?, ?, 'codex', ?)`,
+			seed.key, seed.val, seed.ver, seed.ts); err != nil {
+			_ = rawDB.Close()
+			t.Fatalf("seed room_state %s: %v", seed.key, err)
+		}
 	}
 	if err := rawDB.Close(); err != nil {
 		t.Fatalf("close legacy db: %v", err)
@@ -733,12 +747,26 @@ CREATE TABLE room_state (
 	if len(det.Members) != 1 || det.Members[0].LeaveReason != "expired" || det.Members[0].LeftAt == nil || !det.Members[0].LeftAt.Equal(expiredAt) {
 		t.Fatalf("expected expired lease enrichment on migrated member, got %+v", det.Members)
 	}
-	if len(det.State) != 1 || det.State[0].Key != "legacy-plan" || det.State[0].Summary != "" || det.State[0].SizeBytes != len(legacyVal) || det.State[0].Lines != 2 || det.State[0].Version != 2 {
-		t.Fatalf("unexpected migrated legacy state meta: %+v", det.State)
+	if det.StatePage != 1 || det.StateTotalPages != 1 || det.StateTotal != 3 || det.StateOlderCount != 0 || len(det.State) != 3 {
+		t.Fatalf("unexpected migrated legacy state counts: page=%d/%d total=%d older=%d len=%d", det.StatePage, det.StateTotalPages, det.StateTotal, det.StateOlderCount, len(det.State))
 	}
-	fullLegacy, err := svc.GetStateEntry(t.Context(), "old-room", "legacy-plan")
-	if err != nil || fullLegacy.Value != legacyVal || fullLegacy.Summary != "" || fullLegacy.SizeBytes != len(legacyVal) || fullLegacy.Lines != 2 {
+	// Backfilled updated_seq must follow true chronological time.Time order (not broken RFC3339Nano string order) and return newest first.
+	if det.State[0].Key != "legacy-newest" || det.State[0].UpdatedSeq != 3 ||
+		det.State[1].Key != "legacy-middle" || det.State[1].UpdatedSeq != 2 ||
+		det.State[2].Key != "legacy-oldest" || det.State[2].UpdatedSeq != 1 {
+		t.Fatalf("unexpected migrated legacy state order/seq: %+v", det.State)
+	}
+	if det.State[0].Summary != "" || det.State[0].SizeBytes != len(legacyVal) || det.State[0].Lines != 2 || det.State[0].Version != 2 {
+		t.Fatalf("unexpected migrated legacy state meta: %+v", det.State[0])
+	}
+	fullLegacy, err := svc.GetStateEntry(t.Context(), "old-room", "legacy-newest")
+	if err != nil || fullLegacy.Value != legacyVal || fullLegacy.Summary != "" || fullLegacy.SizeBytes != len(legacyVal) || fullLegacy.Lines != 2 || fullLegacy.UpdatedSeq != 3 {
 		t.Fatalf("unexpected migrated legacy state entry: err=%v entry=%+v", err, fullLegacy)
+	}
+	// Subsequent write must advance rooms.state_seq past backfilled max (3 -> 4).
+	nextSet, err := svc.State(t.Context(), room.StateRequest{Room: "old-room", Handle: "codex", Action: "set", Key: "after-mig", Value: "v"})
+	if err != nil || nextSet.Meta == nil || nextSet.Meta.UpdatedSeq != 4 {
+		t.Fatalf("expected post-migration set updated_seq=4, got err=%v resp=%+v", err, nextSet)
 	}
 }
 
@@ -1070,21 +1098,29 @@ func TestBlackboardProgressiveDisclosureAndLinePagination(t *testing.T) {
 	}
 
 	// Strict boundary validation: no legacy fallback and no cross-action parameter pollution.
+	zeroPage := 0
+	negPage := -2
+	posPage := 2
 	invalidReqs := []room.StateRequest{
 		{Room: "bb", Action: "unknown"},
 		{Room: "bb", Handle: "all", Action: "set", Key: "lf", Value: "x"},
 		{Room: "bb", Handle: "bad handle!", Action: "set", Key: "lf", Value: "x"},
 		{Room: "bb", Action: "list", Key: "lf"},
 		{Room: "bb", Action: "list", MaxLines: 10},
+		{Room: "bb", Action: "list", Page: &zeroPage},
+		{Room: "bb", Action: "list", Page: &negPage},
 		{Room: "bb", Action: "get"},
+		{Room: "bb", Action: "get", Key: "lf", Page: &posPage},
 		{Room: "bb", Action: "get", Key: "lf", StartLine: -1},
 		{Room: "bb", Action: "get", Key: "lf", MaxLines: -5},
 		{Room: "bb", Action: "get", Key: "lf", Summary: "bad"},
 		{Room: "bb", Action: "set", Key: ""},
 		{Room: "bb", Action: "set", Key: "lf", Value: "x", StartLine: 1},
+		{Room: "bb", Action: "set", Key: "lf", Value: "x", Page: &posPage},
 		{Room: "bb", Action: "set", Key: "lf", Value: "x", Summary: strings.Repeat("a", room.MaxStateSummaryBytes+1)},
 		{Room: "bb", Action: "delete"},
 		{Room: "bb", Action: "delete", Key: "lf", Value: "x"},
+		{Room: "bb", Action: "delete", Key: "lf", Page: &posPage},
 	}
 	for _, req := range invalidReqs {
 		if _, err := svc.State(ctx, req); !errors.Is(err, room.ErrInvalidArgument) {
@@ -1098,5 +1134,354 @@ func TestBlackboardProgressiveDisclosureAndLinePagination(t *testing.T) {
 	}
 	if _, err := svc.GetStateEntry(ctx, "bb", "missing"); !errors.Is(err, room.ErrStateNotFound) {
 		t.Fatalf("expected ErrStateNotFound for missing GetStateEntry key, got %v", err)
+	}
+}
+
+func TestBlackboardIndexPaginationRecent16AndOlder32(t *testing.T) {
+	// Table-driven boundary verification for fixed 16 / 32 page math (including math.MaxInt overflow safety).
+	for _, tc := range []struct {
+		total     int
+		wantPages int
+	}{
+		{0, 1},
+		{1, 1},
+		{16, 1},
+		{17, 2},
+		{48, 2},
+		{49, 3},
+		{64, 3},
+		{65, 3},
+		{80, 3},
+		{81, 4},
+		{math.MaxInt, 2 + (math.MaxInt-room.StateRecentPageSize-1)/room.StateOlderPageSize},
+	} {
+		if got := room.StateTotalPages(tc.total); got != tc.wantPages {
+			t.Fatalf("StateTotalPages(%d) = %d, want %d", tc.total, got, tc.wantPages)
+		}
+	}
+	for _, wc := range []struct {
+		page       int
+		wantLimit  int
+		wantOffset int
+	}{
+		{1, 16, 0},
+		{2, 32, 16},
+		{3, 32, 48},
+		{4, 32, 80},
+	} {
+		gotLimit, gotOffset := room.StatePageWindow(wc.page)
+		if gotLimit != wc.wantLimit || gotOffset != wc.wantOffset {
+			t.Fatalf("StatePageWindow(%d) = (%d,%d), want (%d,%d)", wc.page, gotLimit, gotOffset, wc.wantLimit, wc.wantOffset)
+		}
+	}
+
+	svc := newTestService(t)
+	ctx := t.Context()
+
+	// Empty room still reports page 1/1 with zero counts.
+	emptyJoin, err := svc.Join(ctx, room.JoinRequest{Room: "empty-bb", Handle: "alice", SessionID: "s-empty"})
+	if err != nil {
+		t.Fatalf("Join empty-bb: %v", err)
+	}
+	if emptyJoin.StatePage != 1 || emptyJoin.StateTotalPages != 1 || emptyJoin.StateTotal != 0 || emptyJoin.StateOlderCount != 0 || len(emptyJoin.State) != 0 {
+		t.Fatalf("unexpected empty room state pagination: page=%d/%d total=%d older=%d len=%d",
+			emptyJoin.StatePage, emptyJoin.StateTotalPages, emptyJoin.StateTotal, emptyJoin.StateOlderCount, len(emptyJoin.State))
+	}
+
+	const total = 64
+	for i := 1; i <= total; i++ {
+		key := fmt.Sprintf("k%02d", i)
+		res, err := svc.State(ctx, room.StateRequest{
+			Room: "paged", Handle: "alice", Action: "set", Key: key, Summary: fmt.Sprintf("summary-%02d", i), Value: key,
+		})
+		if err != nil || res.Meta == nil || res.Meta.UpdatedSeq != int64(i) {
+			t.Fatalf("set %s failed: err=%v resp=%+v", key, err, res)
+		}
+	}
+
+	// 1. Join, CLI Detail, and default list must all return fixed page 1/3 (16 most recent: k64..k49, older_count=48);
+	//    ConsoleDetail (Web UI) must return ALL 64 lightweight indexes newest-first without pagination cutoff.
+	joinResp, err := svc.Join(ctx, room.JoinRequest{Room: "paged", Handle: "bob", SessionID: "s-bob"})
+	if err != nil {
+		t.Fatalf("Join: %v", err)
+	}
+	detResp, err := svc.Detail(ctx, room.DetailRequest{Room: "paged"})
+	if err != nil {
+		t.Fatalf("Detail: %v", err)
+	}
+	consoleDet, err := svc.ConsoleDetail(ctx, room.ConsoleDetailRequest{Room: "paged"})
+	if err != nil {
+		t.Fatalf("ConsoleDetail: %v", err)
+	}
+	if len(consoleDet.State) != 64 || consoleDet.State[0].Key != "k64" || consoleDet.State[0].UpdatedSeq != 64 || consoleDet.State[63].Key != "k01" || consoleDet.State[63].UpdatedSeq != 1 {
+		t.Fatalf("expected ConsoleDetail to return all 64 lightweight entries newest-first, got len=%d first=%+v last=%+v",
+			len(consoleDet.State), consoleDet.State[0], consoleDet.State[len(consoleDet.State)-1])
+	}
+	listResp, err := svc.State(ctx, room.StateRequest{Room: "paged"})
+	if err != nil {
+		t.Fatalf("State default list: %v", err)
+	}
+	if joinResp.StatePage != 1 || joinResp.StateTotalPages != 3 || joinResp.StateTotal != 64 || joinResp.StateOlderCount != 48 || len(joinResp.State) != 16 {
+		t.Fatalf("unexpected Join state pagination: page=%d/%d total=%d older=%d len=%d",
+			joinResp.StatePage, joinResp.StateTotalPages, joinResp.StateTotal, joinResp.StateOlderCount, len(joinResp.State))
+	}
+	if detResp.StatePage != 1 || detResp.StateTotalPages != 3 || detResp.StateTotal != 64 || detResp.StateOlderCount != 48 || len(detResp.State) != 16 {
+		t.Fatalf("unexpected Detail state pagination: page=%d/%d total=%d older=%d len=%d",
+			detResp.StatePage, detResp.StateTotalPages, detResp.StateTotal, detResp.StateOlderCount, len(detResp.State))
+	}
+	zeroStatePage := 0
+	if _, err := svc.Detail(ctx, room.DetailRequest{Room: "paged", StatePage: &zeroStatePage}); !errors.Is(err, room.ErrInvalidArgument) {
+		t.Fatalf("expected ErrInvalidArgument for Detail state_page=0, got %v", err)
+	}
+	detPage2Num := 2
+	detPage2, err := svc.Detail(ctx, room.DetailRequest{Room: "paged", StatePage: &detPage2Num})
+	if err != nil || detPage2.StatePage != 2 || detPage2.StateTotalPages != 3 || detPage2.StateTotal != 64 || detPage2.StateOlderCount != 16 || len(detPage2.State) != 32 || detPage2.State[0].Key != "k48" || detPage2.State[31].Key != "k17" {
+		t.Fatalf("unexpected Detail state_page=2: err=%v page=%d/%d total=%d older=%d len=%d",
+			err, detPage2.StatePage, detPage2.StateTotalPages, detPage2.StateTotal, detPage2.StateOlderCount, len(detPage2.State))
+	}
+	if listResp.Page != 1 || listResp.TotalPages != 3 || listResp.TotalCount != 64 || listResp.OlderCount != 48 || len(listResp.Entries) != 16 {
+		t.Fatalf("unexpected list state pagination: page=%d/%d total=%d older=%d len=%d",
+			listResp.Page, listResp.TotalPages, listResp.TotalCount, listResp.OlderCount, len(listResp.Entries))
+	}
+	if listResp.Entries[0].Key != "k64" || listResp.Entries[0].UpdatedSeq != 64 || listResp.Entries[15].Key != "k49" || listResp.Entries[15].UpdatedSeq != 49 {
+		t.Fatalf("unexpected page 1 boundaries: first=%+v last=%+v", listResp.Entries[0], listResp.Entries[15])
+	}
+
+	// 2. Direct jump to page 3/3 (fixed 32/page, offset 48): returns k16..k01, older_count=0 without walking page 2.
+	p3 := 3
+	page3, err := svc.State(ctx, room.StateRequest{Room: "paged", Action: "list", Page: &p3})
+	if err != nil {
+		t.Fatalf("page 3: %v", err)
+	}
+	if page3.Page != 3 || page3.TotalPages != 3 || page3.TotalCount != 64 || page3.OlderCount != 0 || len(page3.Entries) != 16 {
+		t.Fatalf("unexpected page 3: page=%d/%d total=%d older=%d len=%d",
+			page3.Page, page3.TotalPages, page3.TotalCount, page3.OlderCount, len(page3.Entries))
+	}
+	if page3.Entries[0].Key != "k16" || page3.Entries[15].Key != "k01" {
+		t.Fatalf("unexpected page 3 boundaries: first=%+v last=%+v", page3.Entries[0], page3.Entries[15])
+	}
+
+	// 3. Page 2/3 (fixed 32/page, offset 16): returns k48..k17, older_count=16.
+	p2 := 2
+	page2, err := svc.State(ctx, room.StateRequest{Room: "paged", Action: "list", Page: &p2})
+	if err != nil {
+		t.Fatalf("page 2: %v", err)
+	}
+	if page2.Page != 2 || page2.TotalPages != 3 || page2.TotalCount != 64 || page2.OlderCount != 16 || len(page2.Entries) != 32 {
+		t.Fatalf("unexpected page 2: page=%d/%d total=%d older=%d len=%d",
+			page2.Page, page2.TotalPages, page2.TotalCount, page2.OlderCount, len(page2.Entries))
+	}
+	if page2.Entries[0].Key != "k48" || page2.Entries[31].Key != "k17" {
+		t.Fatalf("unexpected page 2 boundaries: first=%+v last=%+v", page2.Entries[0], page2.Entries[31])
+	}
+
+	// 4. Out-of-range page (including math.MaxInt) returns empty entries cleanly without integer overflow.
+	for _, oob := range []int{4, math.MaxInt} {
+		p := oob
+		emptyPage, err := svc.State(ctx, room.StateRequest{Room: "paged", Action: "list", Page: &p})
+		if err != nil || len(emptyPage.Entries) != 0 || emptyPage.Page != oob || emptyPage.TotalPages != 3 || emptyPage.TotalCount != 64 || emptyPage.OlderCount != 0 {
+			t.Fatalf("unexpected out-of-range page=%d: err=%v resp=%+v", oob, err, emptyPage)
+		}
+	}
+
+	// 5. Updating an older key advances its updated_seq to 65 (moves to top of page 1); deleting it and adding a new key gets 66 (never reused).
+	updated, err := svc.State(ctx, room.StateRequest{Room: "paged", Handle: "bob", Action: "set", Key: "k05", Value: "bumped"})
+	if err != nil || updated.Meta == nil || updated.Meta.UpdatedSeq != 65 {
+		t.Fatalf("expected updated k05 seq=65, got err=%v resp=%+v", err, updated)
+	}
+	if _, err := svc.State(ctx, room.StateRequest{Room: "paged", Action: "delete", Key: "k05"}); err != nil {
+		t.Fatalf("delete k05: %v", err)
+	}
+	created, err := svc.State(ctx, room.StateRequest{Room: "paged", Handle: "bob", Action: "set", Key: "k65", Value: "new"})
+	if err != nil || created.Meta == nil || created.Meta.UpdatedSeq != 66 {
+		t.Fatalf("expected new k65 seq=66 (never reusing deleted 65), got err=%v resp=%+v", err, created)
+	}
+	afterTop, err := svc.State(ctx, room.StateRequest{Room: "paged", Action: "list"})
+	if err != nil || len(afterTop.Entries) != 16 || afterTop.Entries[0].Key != "k65" || afterTop.TotalPages != 3 || afterTop.OlderCount != 48 {
+		t.Fatalf("unexpected page 1 after bump+delete+create: err=%v resp=%+v", err, afterTop)
+	}
+}
+
+func TestSQLiteConcurrentBackfillStateSeqIsAtomicAndMonotonic(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "concurrent-backfill.db")
+	rawDB, err := sql.Open("sqlite3", dbPath)
+	if err != nil {
+		t.Fatalf("open raw db: %v", err)
+	}
+	// Create migrated column layout with 20 unsequenced legacy rows (updated_seq=0, state_seq=0)
+	// to race multiple sqlite.Open callers directly through backfillStateSeq.
+	const seedDDL = `
+PRAGMA journal_mode = WAL;
+CREATE TABLE rooms (
+	name TEXT PRIMARY KEY,
+	topic TEXT NOT NULL DEFAULT '',
+	seq INTEGER NOT NULL DEFAULT 0,
+	state_seq INTEGER NOT NULL DEFAULT 0,
+	max_hops INTEGER NOT NULL DEFAULT 20,
+	consecutive_wakes INTEGER NOT NULL DEFAULT 0,
+	closed INTEGER NOT NULL DEFAULT 0,
+	updated_at TEXT NOT NULL
+);
+CREATE TABLE members (
+	room TEXT NOT NULL,
+	handle TEXT NOT NULL,
+	session_id TEXT NOT NULL DEFAULT '',
+	harness TEXT NOT NULL DEFAULT '',
+	driver TEXT NOT NULL DEFAULT '',
+	external_session_id TEXT NOT NULL DEFAULT '',
+	wake_policy TEXT NOT NULL DEFAULT 'manual',
+	driver_meta_json TEXT NOT NULL DEFAULT '{}',
+	cwd TEXT NOT NULL DEFAULT '',
+	summary TEXT NOT NULL DEFAULT '',
+	read_seq INTEGER NOT NULL DEFAULT 0,
+	last_delivered_seq INTEGER NOT NULL DEFAULT 0,
+	last_posted_seq INTEGER NOT NULL DEFAULT 0,
+	last_seen_at TEXT NOT NULL,
+	lease_expires_at TEXT NOT NULL,
+	left_at TEXT NOT NULL DEFAULT '',
+	leave_reason TEXT NOT NULL DEFAULT '',
+	PRIMARY KEY (room, handle)
+);
+CREATE TABLE messages (
+	room TEXT NOT NULL,
+	seq INTEGER NOT NULL,
+	sender_handle TEXT NOT NULL,
+	sender_harness TEXT NOT NULL DEFAULT '',
+	body TEXT NOT NULL,
+	mentions_json TEXT NOT NULL DEFAULT '[]',
+	refs_json TEXT NOT NULL DEFAULT '[]',
+	receipts_json TEXT NOT NULL DEFAULT '[]',
+	wake INTEGER NOT NULL DEFAULT 1,
+	created_at TEXT NOT NULL,
+	PRIMARY KEY (room, seq)
+);
+CREATE TABLE member_events (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	room TEXT NOT NULL,
+	handle TEXT NOT NULL DEFAULT '',
+	harness TEXT NOT NULL DEFAULT '',
+	kind TEXT NOT NULL,
+	after_seq INTEGER NOT NULL DEFAULT 0,
+	created_at TEXT NOT NULL
+);
+CREATE TABLE room_state (
+	room TEXT NOT NULL,
+	key TEXT NOT NULL,
+	summary TEXT NOT NULL DEFAULT '',
+	value TEXT NOT NULL,
+	version INTEGER NOT NULL DEFAULT 1,
+	updated_seq INTEGER NOT NULL DEFAULT 0,
+	updated_by TEXT NOT NULL DEFAULT '',
+	updated_at TEXT NOT NULL,
+	PRIMARY KEY (room, key)
+);
+`
+	if _, err := rawDB.Exec(seedDDL); err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("seed ddl: %v", err)
+	}
+	baseTime := time.Date(2026, 12, 10, 6, 0, 0, 0, time.UTC)
+	if _, err := rawDB.Exec(`INSERT INTO rooms VALUES ('race-mig', 'topic', 0, 0, 20, 0, 0, ?)`, baseTime.Format(time.RFC3339Nano)); err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("seed room: %v", err)
+	}
+	const legacyCount = 20
+	for i := 1; i <= legacyCount; i++ {
+		ts := baseTime.Add(time.Duration(i) * time.Second).Format(time.RFC3339Nano)
+		if _, err := rawDB.Exec(`INSERT INTO room_state VALUES ('race-mig', ?, '', 'v', 1, 0, 'alice', ?)`,
+			fmt.Sprintf("k%02d", i), ts); err != nil {
+			_ = rawDB.Close()
+			t.Fatalf("seed row %d: %v", i, err)
+		}
+	}
+	if err := rawDB.Close(); err != nil {
+		t.Fatalf("close seed db: %v", err)
+	}
+
+	const workers = 6
+	start := make(chan struct{})
+	errCh := make(chan error, workers)
+	firstStoreCh := make(chan *sqlite.Store, 1)
+	var (
+		pickOnce sync.Once
+		wg       sync.WaitGroup
+	)
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			st, oerr := sqlite.Open(t.Context(), dbPath)
+			if oerr != nil {
+				errCh <- oerr
+				return
+			}
+			picked := false
+			pickOnce.Do(func() {
+				firstStoreCh <- st
+				picked = true
+			})
+			if !picked {
+				_ = st.Close()
+			}
+		}()
+	}
+	close(start)
+	var firstStore *sqlite.Store
+	select {
+	case firstStore = <-firstStoreCh:
+	case oerr := <-errCh:
+		wg.Wait()
+		t.Fatalf("concurrent sqlite.Open failed: %v", oerr)
+	}
+	defer func() { _ = firstStore.Close() }()
+
+	// Perform a real live write right after the first opener completes, while sibling openers may still be racing.
+	svc := room.NewService(t.Context(), firstStore, nil)
+	liveRes, err := svc.State(t.Context(), room.StateRequest{
+		Room: "race-mig", Handle: "alice", Action: "set", Key: "k21-live", Value: "fresh",
+	})
+	if err != nil {
+		t.Fatalf("live SetState during concurrent startup: %v", err)
+	}
+
+	wg.Wait()
+	close(errCh)
+	for oerr := range errCh {
+		t.Fatalf("concurrent sqlite.Open failed: %v", oerr)
+	}
+
+	// Open once more after all workers finish and verify monotonic ordering: k21-live MUST stay newest (seq=21),
+	// and k01..k20 MUST remain strictly 1..20 (never overwritten past 21).
+	verifyStore, err := sqlite.Open(t.Context(), dbPath)
+	if err != nil {
+		t.Fatalf("verify sqlite.Open: %v", err)
+	}
+	defer func() { _ = verifyStore.Close() }()
+
+	verifySvc := room.NewService(t.Context(), verifyStore, nil)
+	p1, err := verifySvc.State(t.Context(), room.StateRequest{Room: "race-mig", Action: "list"})
+	if err != nil {
+		t.Fatalf("verify State list page 1: %v", err)
+	}
+	p2Num := 2
+	p2, err := verifySvc.State(t.Context(), room.StateRequest{Room: "race-mig", Action: "list", Page: &p2Num})
+	if err != nil {
+		t.Fatalf("verify State list page 2: %v", err)
+	}
+	allEntries := append(append([]room.StateMeta(nil), p1.Entries...), p2.Entries...)
+	if p1.TotalCount != legacyCount+1 || p1.TotalPages != 2 || len(p1.Entries) != 16 || len(p2.Entries) != 5 || len(allEntries) != legacyCount+1 {
+		t.Fatalf("unexpected paged verify totals: p1=%+v p2=%+v", p1, p2)
+	}
+	if liveRes.Meta == nil || liveRes.Meta.UpdatedSeq != 21 || allEntries[0].Key != "k21-live" || allEntries[0].UpdatedSeq != 21 {
+		t.Fatalf("live write was overwritten or misordered: live=%+v top=%+v", liveRes.Meta, allEntries[0])
+	}
+	for idx := 1; idx <= legacyCount; idx++ {
+		wantSeq := int64(legacyCount + 1 - idx)
+		wantKey := fmt.Sprintf("k%02d", wantSeq)
+		got := allEntries[idx]
+		if got.Key != wantKey || got.UpdatedSeq != wantSeq {
+			t.Fatalf("entry[%d] mismatch: want %s@%d, got %s@%d", idx, wantKey, wantSeq, got.Key, got.UpdatedSeq)
+		}
 	}
 }

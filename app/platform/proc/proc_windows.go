@@ -11,6 +11,8 @@ import (
 	"syscall"
 
 	"golang.org/x/sys/windows"
+
+	"github.com/phantom5099/AgentAgora/app/platform/lockscope"
 )
 
 // ConfigureBackground 为短生命周期无头 CLI 子进程设置隐藏窗口标志，避免 Windows 弹出控制台窗口。
@@ -62,21 +64,21 @@ func watchParent(ctx context.Context, ppid int) (context.Context, context.Cancel
 		waitDone    = make(chan struct{})
 	)
 	stopAfter := context.AfterFunc(childCtx, func() {
-		eventMu.Lock()
-		if !eventClosed {
-			_ = windows.SetEvent(stopEvent)
-		}
-		eventMu.Unlock()
+		lockscope.Do(&eventMu, func() {
+			if !eventClosed {
+				_ = windows.SetEvent(stopEvent)
+			}
+		})
 	})
 
 	go func() {
 		defer close(waitDone)
 		defer func() {
 			stopAfter()
-			eventMu.Lock()
-			eventClosed = true
-			_ = windows.CloseHandle(stopEvent)
-			eventMu.Unlock()
+			lockscope.Do(&eventMu, func() {
+				eventClosed = true
+				_ = windows.CloseHandle(stopEvent)
+			})
 			_ = windows.CloseHandle(parentHandle)
 		}()
 

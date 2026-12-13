@@ -19,6 +19,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/phantom5099/AgentAgora/app/platform/lockscope"
 	"github.com/phantom5099/AgentAgora/app/platform/paths"
 )
 
@@ -272,9 +273,8 @@ func (s *Service) loadFromDisk() error {
 
 // LocalAuthMe 在单次持锁内生成本机控制面的完整身份快照（含 2FA 启用态）。
 func (s *Service) LocalAuthMe() AuthMe {
-	s.mu.Lock()
-	totpEnabled := s.totp.enabled()
-	s.mu.Unlock()
+	var totpEnabled bool
+	lockscope.Do(&s.mu, func() { totpEnabled = s.totp.enabled() })
 	return AuthMe{
 		MobileMode:    false,
 		Authenticated: true,
@@ -292,32 +292,40 @@ func (s *Service) verifyToken(rawToken string) (SessionView, bool, bool) {
 	}
 	now := s.now().UTC()
 
-	s.mu.Lock()
-	s.pruneExpiredLocked(now)
-	totpEnabled := s.totp.enabled()
-	var matched *sessionRecord
-	if len(incomingBytes) > 0 {
-		for _, rec := range s.sessions {
-			if len(rec.tokenHash) == len(incomingBytes) &&
-				subtle.ConstantTimeCompare([]byte(rec.tokenHash), incomingBytes) == 1 &&
-				rec.expiresAt.After(now) {
-				matched = rec
+	var (
+		view        SessionView
+		matchedOK   bool
+		totpEnabled bool
+		needPersist bool
+	)
+	lockscope.Do(&s.mu, func() {
+		s.pruneExpiredLocked(now)
+		totpEnabled = s.totp.enabled()
+		var matched *sessionRecord
+		if len(incomingBytes) > 0 {
+			for _, rec := range s.sessions {
+				if len(rec.tokenHash) == len(incomingBytes) &&
+					subtle.ConstantTimeCompare([]byte(rec.tokenHash), incomingBytes) == 1 &&
+					rec.expiresAt.After(now) {
+					matched = rec
+				}
 			}
 		}
-	}
-	if matched == nil {
-		s.mu.Unlock()
+		if matched == nil {
+			return
+		}
+		matched.lastSeenAt = now
+		needPersist = now.Sub(matched.lastPersistedAt) >= lastSeenPersistInterval
+		view = matched.view()
+		matchedOK = true
+	})
+	if !matchedOK {
 		return SessionView{}, false, totpEnabled
 	}
-	matched.lastSeenAt = now
-	needPersist := now.Sub(matched.lastPersistedAt) >= lastSeenPersistInterval
-	view := matched.view()
-	s.mu.Unlock()
 
 	if needPersist {
-		s.persistMu.Lock()
-		err := s.persistHoldingWriteLock()
-		s.persistMu.Unlock()
+		var err error
+		lockscope.Do(&s.persistMu, func() { err = s.persistHoldingWriteLock() })
 		if err != nil {
 			log.Printf("persist mobile session last_seen: %v", err)
 		}
@@ -359,52 +367,56 @@ func (s *Service) persistHoldingWriteLock() error {
 		return nil
 	}
 
-	s.mu.Lock()
-	now := s.now().UTC()
-	s.pruneExpiredLocked(now)
-	snap := authDisk{
-		Version:  1,
-		Sessions: make([]sessionDisk, 0, len(s.sessions)),
-	}
-	if s.totp.enabled() {
-		snap.TOTP = &totpDisk{
-			SecretBase32: s.totp.secret,
-			Account:      s.totp.account,
-			AllowSummon:  s.totp.allowSummon,
-			LastUsedStep: s.totp.lastUsedStep,
-			EnabledAt:    s.totp.enabledAt,
+	var (
+		snap          authDisk
+		persistedSeen map[string]time.Time
+	)
+	lockscope.Do(&s.mu, func() {
+		now := s.now().UTC()
+		s.pruneExpiredLocked(now)
+		snap = authDisk{
+			Version:  1,
+			Sessions: make([]sessionDisk, 0, len(s.sessions)),
 		}
-	}
-	persistedSeen := make(map[string]time.Time, len(s.sessions))
-	for _, rec := range s.sessions {
-		persistedSeen[rec.id.String()] = rec.lastSeenAt
-		snap.Sessions = append(snap.Sessions, sessionDisk{
-			ID:          rec.id.String(),
-			Label:       rec.label,
-			TokenSHA256: rec.tokenHash,
-			AllowSummon: rec.allowSummon,
-			AuthMethod:  string(rec.authMethod),
-			CreatedAt:   rec.createdAt,
-			LastSeenAt:  rec.lastSeenAt,
-			ExpiresAt:   rec.expiresAt,
+		if s.totp.enabled() {
+			snap.TOTP = &totpDisk{
+				SecretBase32: s.totp.secret,
+				Account:      s.totp.account,
+				AllowSummon:  s.totp.allowSummon,
+				LastUsedStep: s.totp.lastUsedStep,
+				EnabledAt:    s.totp.enabledAt,
+			}
+		}
+		persistedSeen = make(map[string]time.Time, len(s.sessions))
+		for _, rec := range s.sessions {
+			persistedSeen[rec.id.String()] = rec.lastSeenAt
+			snap.Sessions = append(snap.Sessions, sessionDisk{
+				ID:          rec.id.String(),
+				Label:       rec.label,
+				TokenSHA256: rec.tokenHash,
+				AllowSummon: rec.allowSummon,
+				AuthMethod:  string(rec.authMethod),
+				CreatedAt:   rec.createdAt,
+				LastSeenAt:  rec.lastSeenAt,
+				ExpiresAt:   rec.expiresAt,
+			})
+		}
+		sort.Slice(snap.Sessions, func(i, j int) bool {
+			return snap.Sessions[i].ID < snap.Sessions[j].ID
 		})
-	}
-	sort.Slice(snap.Sessions, func(i, j int) bool {
-		return snap.Sessions[i].ID < snap.Sessions[j].ID
 	})
-	s.mu.Unlock()
 
 	if err := paths.WriteJSONAtomic(s.filePath, snap, 0o600); err != nil {
 		return err
 	}
 
-	s.mu.Lock()
-	for id, ts := range persistedSeen {
-		if rec, ok := s.sessions[id]; ok && ts.After(rec.lastPersistedAt) {
-			rec.lastPersistedAt = ts
+	lockscope.Do(&s.mu, func() {
+		for id, ts := range persistedSeen {
+			if rec, ok := s.sessions[id]; ok && ts.After(rec.lastPersistedAt) {
+				rec.lastPersistedAt = ts
+			}
 		}
-	}
-	s.mu.Unlock()
+	})
 	return nil
 }
 
@@ -460,18 +472,18 @@ func (s *Service) CreatePairCode(req CreatePairRequest) (CreatePairResponse, err
 	now := s.now().UTC()
 	expiresAt := now.Add(pairCodeTTL)
 
-	s.mu.Lock()
-	s.pruneExpiredLocked(now)
-	if len(s.pairCodes) >= maxPendingPairs {
-		s.evictOldestPairLocked()
-	}
-	s.pairCodes[code] = pendingPairRecord{
-		label:       label,
-		allowSummon: allowSummon,
-		createdAt:   now,
-		expiresAt:   expiresAt,
-	}
-	s.mu.Unlock()
+	lockscope.Do(&s.mu, func() {
+		s.pruneExpiredLocked(now)
+		if len(s.pairCodes) >= maxPendingPairs {
+			s.evictOldestPairLocked()
+		}
+		s.pairCodes[code] = pendingPairRecord{
+			label:       label,
+			allowSummon: allowSummon,
+			createdAt:   now,
+			expiresAt:   expiresAt,
+		}
+	})
 
 	return CreatePairResponse{
 		Code:        formatted,
@@ -503,44 +515,53 @@ func (s *Service) RedeemPairCode(rateKey string, req RedeemPairRequest) (AuthMe,
 	defer s.persistMu.Unlock()
 
 	now := s.now().UTC()
-	s.mu.Lock()
-	s.pruneExpiredLocked(now)
-	if err := s.limiter.check(rateKey, now); err != nil {
-		s.mu.Unlock()
-		return AuthMe{}, "", err
-	}
+	var (
+		me        AuthMe
+		rawToken  string
+		sessKey   string
+		redeemErr error
+	)
+	lockscope.Do(&s.mu, func() {
+		s.pruneExpiredLocked(now)
+		if err := s.limiter.check(rateKey, now); err != nil {
+			redeemErr = err
+			return
+		}
 
-	parsed, parseErr := parsePairCode(req.Code)
-	if parseErr != nil {
-		s.limiter.recordFailure(rateKey, now)
-		s.mu.Unlock()
-		return AuthMe{}, "", ErrUnauthorized
-	}
+		parsed, parseErr := parsePairCode(req.Code)
+		if parseErr != nil {
+			s.limiter.recordFailure(rateKey, now)
+			redeemErr = ErrUnauthorized
+			return
+		}
 
-	rec, ok := s.pairCodes[parsed]
-	if !ok || !rec.expiresAt.After(now) {
+		rec, ok := s.pairCodes[parsed]
+		if !ok || !rec.expiresAt.After(now) {
+			delete(s.pairCodes, parsed)
+			s.limiter.recordFailure(rateKey, now)
+			redeemErr = ErrUnauthorized
+			return
+		}
+
+		// 一次性配对码命中后立即销毁，防止并发或重复兑换。
 		delete(s.pairCodes, parsed)
-		s.limiter.recordFailure(rateKey, now)
-		s.mu.Unlock()
-		return AuthMe{}, "", ErrUnauthorized
+		s.limiter.reset(rateKey)
+		label := sanitizeLabel(req.Label, rec.label)
+		sess, tok, err := s.issueSessionLocked(label, rec.allowSummon, AuthMethodPairCode, now)
+		if err != nil {
+			redeemErr = err
+			return
+		}
+		rawToken = tok
+		sessKey = sess.id.String()
+		me = authenticatedMobileMe(sess.view(), s.totp.enabled())
+	})
+	if redeemErr != nil {
+		return AuthMe{}, "", redeemErr
 	}
-
-	// 一次性配对码命中后立即销毁，防止并发或重复兑换。
-	delete(s.pairCodes, parsed)
-	s.limiter.reset(rateKey)
-	label := sanitizeLabel(req.Label, rec.label)
-	sess, rawToken, err := s.issueSessionLocked(label, rec.allowSummon, AuthMethodPairCode, now)
-	if err != nil {
-		s.mu.Unlock()
-		return AuthMe{}, "", err
-	}
-	me := authenticatedMobileMe(sess.view(), s.totp.enabled())
-	s.mu.Unlock()
 
 	if err := s.persistHoldingWriteLock(); err != nil {
-		s.mu.Lock()
-		delete(s.sessions, sess.id.String())
-		s.mu.Unlock()
+		lockscope.Do(&s.mu, func() { delete(s.sessions, sessKey) })
 		return AuthMe{}, "", err
 	}
 	return me, rawToken, nil
@@ -557,14 +578,14 @@ func (s *Service) StartTOTPSetup(req TOTPSetupRequest) (TOTPSetupResponse, error
 	now := s.now().UTC()
 	expiresAt := now.Add(pendingTOTPTTL)
 
-	s.mu.Lock()
-	s.pruneExpiredLocked(now)
-	s.pendingTOTP = &pendingTOTPRecord{
-		secret:    secretB32,
-		account:   account,
-		expiresAt: expiresAt,
-	}
-	s.mu.Unlock()
+	lockscope.Do(&s.mu, func() {
+		s.pruneExpiredLocked(now)
+		s.pendingTOTP = &pendingTOTPRecord{
+			secret:    secretB32,
+			account:   account,
+			expiresAt: expiresAt,
+		}
+	})
 
 	return TOTPSetupResponse{
 		Secret:     secretB32,
@@ -590,48 +611,57 @@ func (s *Service) ConfirmTOTPSetup(req TOTPConfirmRequest) (TOTPStatus, error) {
 	defer s.persistMu.Unlock()
 
 	now := s.now().UTC()
-	s.mu.Lock()
-	s.pruneExpiredLocked(now)
-	if s.pendingTOTP == nil || !s.pendingTOTP.expiresAt.After(now) {
+	var (
+		resp        TOTPStatus
+		prevTOTP    totpState
+		prevPending *pendingTOTPRecord
+		confirmErr  error
+	)
+	lockscope.Do(&s.mu, func() {
+		s.pruneExpiredLocked(now)
+		if s.pendingTOTP == nil || !s.pendingTOTP.expiresAt.After(now) {
+			s.pendingTOTP = nil
+			confirmErr = fmt.Errorf("%w: no pending 2FA setup, start setup first", ErrInvalidInput)
+			return
+		}
+		secretBytes, decErr := decodeTOTPSecret(s.pendingTOTP.secret)
+		if decErr != nil {
+			confirmErr = decErr
+			return
+		}
+		matchedStep, ok := matchTOTPStep(secretBytes, code, now, -1)
+		if !ok {
+			confirmErr = fmt.Errorf("%w: invalid 2FA verification code", ErrUnauthorized)
+			return
+		}
+		prevTOTP = s.totp
+		prevPending = s.pendingTOTP
+		// 记录确认时使用的时间片序号，防止同一 6 位码紧接着被重放登录。
+		s.totp = totpState{
+			secret:       s.pendingTOTP.secret,
+			account:      s.pendingTOTP.account,
+			allowSummon:  allowSummon,
+			lastUsedStep: matchedStep,
+			enabledAt:    now,
+		}
 		s.pendingTOTP = nil
-		s.mu.Unlock()
-		return TOTPStatus{}, fmt.Errorf("%w: no pending 2FA setup, start setup first", ErrInvalidInput)
+		resp = TOTPStatus{
+			Enabled:     true,
+			AllowSummon: s.totp.allowSummon,
+			Account:     s.totp.account,
+		}
+	})
+	if confirmErr != nil {
+		return TOTPStatus{}, confirmErr
 	}
-	secretBytes, decErr := decodeTOTPSecret(s.pendingTOTP.secret)
-	if decErr != nil {
-		s.mu.Unlock()
-		return TOTPStatus{}, decErr
-	}
-	matchedStep, ok := matchTOTPStep(secretBytes, code, now, -1)
-	if !ok {
-		s.mu.Unlock()
-		return TOTPStatus{}, fmt.Errorf("%w: invalid 2FA verification code", ErrUnauthorized)
-	}
-	prevTOTP := s.totp
-	prevPending := s.pendingTOTP
-	// 记录确认时使用的时间片序号，防止同一 6 位码紧接着被重放登录。
-	s.totp = totpState{
-		secret:       s.pendingTOTP.secret,
-		account:      s.pendingTOTP.account,
-		allowSummon:  allowSummon,
-		lastUsedStep: matchedStep,
-		enabledAt:    now,
-	}
-	s.pendingTOTP = nil
-	resp := TOTPStatus{
-		Enabled:     true,
-		AllowSummon: s.totp.allowSummon,
-		Account:     s.totp.account,
-	}
-	s.mu.Unlock()
 
 	if err := s.persistHoldingWriteLock(); err != nil {
-		s.mu.Lock()
-		s.totp = prevTOTP
-		if s.pendingTOTP == nil {
-			s.pendingTOTP = prevPending
-		}
-		s.mu.Unlock()
+		lockscope.Do(&s.mu, func() {
+			s.totp = prevTOTP
+			if s.pendingTOTP == nil {
+				s.pendingTOTP = prevPending
+			}
+		})
 		return TOTPStatus{}, err
 	}
 	return resp, nil
@@ -642,20 +672,24 @@ func (s *Service) DisableTOTP() (TOTPStatus, error) {
 	s.persistMu.Lock()
 	defer s.persistMu.Unlock()
 
-	s.mu.Lock()
-	prevPending := s.pendingTOTP
-	prevTOTP := s.totp
-	s.pendingTOTP = nil
-	s.totp = totpState{lastUsedStep: -1}
-	s.mu.Unlock()
+	var (
+		prevPending *pendingTOTPRecord
+		prevTOTP    totpState
+	)
+	lockscope.Do(&s.mu, func() {
+		prevPending = s.pendingTOTP
+		prevTOTP = s.totp
+		s.pendingTOTP = nil
+		s.totp = totpState{lastUsedStep: -1}
+	})
 
 	if err := s.persistHoldingWriteLock(); err != nil {
-		s.mu.Lock()
-		if s.pendingTOTP == nil {
-			s.pendingTOTP = prevPending
-		}
-		s.totp = prevTOTP
-		s.mu.Unlock()
+		lockscope.Do(&s.mu, func() {
+			if s.pendingTOTP == nil {
+				s.pendingTOTP = prevPending
+			}
+			s.totp = prevTOTP
+		})
 		return TOTPStatus{}, err
 	}
 	return TOTPStatus{Enabled: false}, nil
@@ -681,51 +715,63 @@ func (s *Service) VerifyTOTPAndLogin(rateKey string, req VerifyTOTPRequest) (Aut
 	defer s.persistMu.Unlock()
 
 	now := s.now().UTC()
-	s.mu.Lock()
-	s.pruneExpiredLocked(now)
-	if err := s.limiter.check(rateKey, now); err != nil {
-		s.mu.Unlock()
-		return AuthMe{}, "", err
-	}
-	if !s.totp.enabled() {
-		s.mu.Unlock()
-		return AuthMe{}, "", fmt.Errorf("%w: 2FA authenticator is not enabled", ErrForbidden)
-	}
-	code, parseErr := parseTOTPCode(req.Code)
-	if parseErr != nil {
-		s.limiter.recordFailure(rateKey, now)
-		s.mu.Unlock()
-		return AuthMe{}, "", ErrUnauthorized
-	}
-	secretBytes, decErr := decodeTOTPSecret(s.totp.secret)
-	if decErr != nil {
-		s.mu.Unlock()
-		return AuthMe{}, "", decErr
-	}
-	matchedStep, ok := matchTOTPStep(secretBytes, code, now, s.totp.lastUsedStep)
-	if !ok {
-		s.limiter.recordFailure(rateKey, now)
-		s.mu.Unlock()
-		return AuthMe{}, "", ErrUnauthorized
-	}
+	var (
+		me       AuthMe
+		rawToken string
+		sessKey  string
+		prevStep int64
+		loginErr error
+	)
+	lockscope.Do(&s.mu, func() {
+		s.pruneExpiredLocked(now)
+		if err := s.limiter.check(rateKey, now); err != nil {
+			loginErr = err
+			return
+		}
+		if !s.totp.enabled() {
+			loginErr = fmt.Errorf("%w: 2FA authenticator is not enabled", ErrForbidden)
+			return
+		}
+		code, parseErr := parseTOTPCode(req.Code)
+		if parseErr != nil {
+			s.limiter.recordFailure(rateKey, now)
+			loginErr = ErrUnauthorized
+			return
+		}
+		secretBytes, decErr := decodeTOTPSecret(s.totp.secret)
+		if decErr != nil {
+			loginErr = decErr
+			return
+		}
+		matchedStep, ok := matchTOTPStep(secretBytes, code, now, s.totp.lastUsedStep)
+		if !ok {
+			s.limiter.recordFailure(rateKey, now)
+			loginErr = ErrUnauthorized
+			return
+		}
 
-	label := sanitizeLabel(req.Label, "2FA 验证设备")
-	sess, rawToken, err := s.issueSessionLocked(label, s.totp.allowSummon, AuthMethodTOTP, now)
-	if err != nil {
-		s.mu.Unlock()
-		return AuthMe{}, "", err
+		label := sanitizeLabel(req.Label, "2FA 验证设备")
+		sess, tok, err := s.issueSessionLocked(label, s.totp.allowSummon, AuthMethodTOTP, now)
+		if err != nil {
+			loginErr = err
+			return
+		}
+		prevStep = s.totp.lastUsedStep
+		s.totp.lastUsedStep = matchedStep
+		s.limiter.reset(rateKey)
+		rawToken = tok
+		sessKey = sess.id.String()
+		me = authenticatedMobileMe(sess.view(), true)
+	})
+	if loginErr != nil {
+		return AuthMe{}, "", loginErr
 	}
-	prevStep := s.totp.lastUsedStep
-	s.totp.lastUsedStep = matchedStep
-	s.limiter.reset(rateKey)
-	me := authenticatedMobileMe(sess.view(), true)
-	s.mu.Unlock()
 
 	if err := s.persistHoldingWriteLock(); err != nil {
-		s.mu.Lock()
-		delete(s.sessions, sess.id.String())
-		s.totp.lastUsedStep = prevStep
-		s.mu.Unlock()
+		lockscope.Do(&s.mu, func() {
+			delete(s.sessions, sessKey)
+			s.totp.lastUsedStep = prevStep
+		})
 		return AuthMe{}, "", err
 	}
 	return me, rawToken, nil
@@ -743,13 +789,14 @@ func (s *Service) AuthenticateToken(rawToken string) (SessionView, error) {
 // ListSessions 返回按最近活跃时间倒序排列的全部有效已配对移动设备。
 func (s *Service) ListSessions() []SessionView {
 	now := s.now().UTC()
-	s.mu.Lock()
-	s.pruneExpiredLocked(now)
-	out := make([]SessionView, 0, len(s.sessions))
-	for _, rec := range s.sessions {
-		out = append(out, rec.view())
-	}
-	s.mu.Unlock()
+	var out []SessionView
+	lockscope.Do(&s.mu, func() {
+		s.pruneExpiredLocked(now)
+		out = make([]SessionView, 0, len(s.sessions))
+		for _, rec := range s.sessions {
+			out = append(out, rec.view())
+		}
+	})
 
 	sort.Slice(out, func(i, j int) bool {
 		if !out[i].LastSeenAt.Equal(out[j].LastSeenAt) {
@@ -769,24 +816,25 @@ func (s *Service) RevokeSession(id SessionID) error {
 	defer s.persistMu.Unlock()
 
 	key := id.String()
-	s.mu.Lock()
-	prev, ok := s.sessions[key]
-	if !ok {
-		s.mu.Unlock()
+	var (
+		prev  *sessionRecord
+		found bool
+	)
+	lockscope.Do(&s.mu, func() {
+		prev, found = s.sessions[key]
+		if found {
+			delete(s.sessions, key)
+		}
+	})
+	if !found {
 		return ErrNotFound
 	}
-	delete(s.sessions, key)
-	s.mu.Unlock()
 
 	if err := s.persistHoldingWriteLock(); err != nil {
-		s.mu.Lock()
-		s.sessions[key] = prev
-		s.mu.Unlock()
+		lockscope.Do(&s.mu, func() { s.sessions[key] = prev })
 		return err
 	}
-	s.mu.Lock()
-	s.notifyRevokeLocked()
-	s.mu.Unlock()
+	lockscope.Do(&s.mu, s.notifyRevokeLocked)
 	return nil
 }
 
@@ -795,22 +843,22 @@ func (s *Service) RevokeAllSessions() (int, error) {
 	s.persistMu.Lock()
 	defer s.persistMu.Unlock()
 
-	s.mu.Lock()
-	prev := s.sessions
-	count := len(prev)
-	s.sessions = make(map[string]*sessionRecord)
-	s.mu.Unlock()
+	var (
+		prev  map[string]*sessionRecord
+		count int
+	)
+	lockscope.Do(&s.mu, func() {
+		prev = s.sessions
+		count = len(prev)
+		s.sessions = make(map[string]*sessionRecord)
+	})
 
 	if err := s.persistHoldingWriteLock(); err != nil {
-		s.mu.Lock()
-		maps.Copy(s.sessions, prev)
-		s.mu.Unlock()
+		lockscope.Do(&s.mu, func() { maps.Copy(s.sessions, prev) })
 		return 0, err
 	}
 	if count > 0 {
-		s.mu.Lock()
-		s.notifyRevokeLocked()
-		s.mu.Unlock()
+		lockscope.Do(&s.mu, s.notifyRevokeLocked)
 	}
 	return count, nil
 }
@@ -827,25 +875,36 @@ func (s *Service) WatchSession(id SessionID) (<-chan struct{}, bool) {
 		return nil, false
 	}
 	now := s.now().UTC()
-	s.mu.Lock()
-	rec, ok := s.sessions[id.String()]
-	if !ok || !rec.expiresAt.After(now) {
-		s.mu.Unlock()
+	var (
+		ch     <-chan struct{}
+		active bool
+	)
+	lockscope.Do(&s.mu, func() {
+		rec, ok := s.sessions[id.String()]
+		if !ok || !rec.expiresAt.After(now) {
+			return
+		}
+		ch = s.revokedCh
+		active = true
+	})
+	if !active {
 		return nil, false
 	}
-	ch := s.revokedCh
-	s.mu.Unlock()
 	return ch, true
 }
 
 // Status 依据已铅封的移动端监听地址汇总启用状态、活跃设备数、2FA 配置与候选访问 URL。
 func (s *Service) Status(listenAddr ListenAddr) Status {
 	now := s.now().UTC()
-	s.mu.Lock()
-	s.pruneExpiredLocked(now)
-	active := len(s.sessions)
-	totpSnap := s.totp
-	s.mu.Unlock()
+	var (
+		active   int
+		totpSnap totpState
+	)
+	lockscope.Do(&s.mu, func() {
+		s.pruneExpiredLocked(now)
+		active = len(s.sessions)
+		totpSnap = s.totp
+	})
 
 	enabled := !listenAddr.IsZero()
 	suggested := []string{}
