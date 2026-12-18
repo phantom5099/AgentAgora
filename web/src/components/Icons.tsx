@@ -127,6 +127,14 @@ export function BoltIcon() {
   );
 }
 
+export function BackIcon() {
+  return (
+    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+      <path d="M20 12H4m7-7-7 7 7 7" stroke-linecap="round" stroke-linejoin="round" />
+    </svg>
+  );
+}
+
 export function MenuIcon() {
   return (
     <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'preact/hooks';
+import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import type { ActiveWake, Member, MemberEvent, Message, Room } from '../api/types';
 import {
   avatarLetter,
@@ -19,8 +19,8 @@ import {
 } from '../logic/format';
 import { renderMarkdown } from '../logic/markdown';
 import { messageMatchesEdge } from '../logic/topology';
-import { MenuIcon, PaperclipIcon, WarnIcon } from './Icons';
-import { RefStrip, useTransientCopiedKey, WakeReceiptsBar } from './MessageParts';
+import { BackIcon, MenuIcon, PaperclipIcon, WarnIcon } from './Icons';
+import { RefStrip, useTransientCopiedKey, WakeBadgeTag, WakeReceiptsBar } from './MessageParts';
 
 interface MessageStreamProps {
   readonly room: Room;
@@ -31,6 +31,10 @@ interface MessageStreamProps {
   readonly hasMoreHistory: boolean;
   readonly loadingMore: boolean;
   readonly loadMoreError: string;
+  readonly historySender: string;
+  readonly historyError: string;
+  readonly onRetryHistory: () => void;
+  readonly onBackToRoom: () => void;
   readonly detailOpen: boolean;
   readonly edgeFilter: { readonly from: string; readonly to: string } | null;
   readonly onOpenMobileNav: () => void;
@@ -47,6 +51,27 @@ interface MessageStreamProps {
 }
 
 const HUMAN_HANDLE_KEY = 'agentagora.humanHandle';
+
+// Opening the desktop drawer reflows long messages. Track the first visible
+// message and its offset, with scrollTop as a fallback if that message disappears.
+function roomScrollPosition(el: HTMLDivElement) {
+  const top = el.getBoundingClientRect().top;
+  const rows = el.getElementsByTagName('article');
+  let lo = 0;
+  let hi = rows.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    const row = rows[mid];
+    if (row && row.getBoundingClientRect().bottom <= top) lo = mid + 1;
+    else hi = mid;
+  }
+  const anchor = rows[lo];
+  return {
+    scrollTop: el.scrollTop,
+    seq: anchor?.dataset.seq,
+    offset: anchor ? anchor.getBoundingClientRect().top - top : 0,
+  };
+}
 
 function loadSavedHandle(): string {
   try {
@@ -67,6 +92,10 @@ export function MessageStream({
   hasMoreHistory,
   loadingMore,
   loadMoreError,
+  historySender,
+  historyError,
+  onRetryHistory,
+  onBackToRoom,
   detailOpen,
   edgeFilter,
   onOpenMobileNav,
@@ -93,6 +122,8 @@ export function MessageStream({
 
   const scrollRef = useRef<HTMLDivElement>(null);
   const stickToBottomRef = useRef(true);
+  // Null means the room was following the newest message before opening history.
+  const roomPosition = useRef<ReturnType<typeof roomScrollPosition> | null>(null);
   const activeRoomRef = useRef(room.name);
   const loadMoreRafRef = useRef<number | null>(null);
 
@@ -118,9 +149,10 @@ export function MessageStream({
     }
   }, [paused, room.name]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (activeRoomRef.current !== room.name) {
       activeRoomRef.current = room.name;
+      roomPosition.current = null;
       cancelPendingRaf();
       setExpandedBodies(new Set());
       setExpandedRefs(new Set());
@@ -133,35 +165,53 @@ export function MessageStream({
     }
   }, [room]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
+    cancelPendingRaf();
+    const pos = historySender ? null : roomPosition.current;
+    stickToBottomRef.current = pos === null;
+    const el = scrollRef.current;
+    if (el && pos) {
+      const anchor = pos.seq && el.querySelector(`article[data-seq="${pos.seq}"]`);
+      el.scrollTop = anchor
+        ? el.scrollTop + anchor.getBoundingClientRect().top - el.getBoundingClientRect().top - pos.offset
+        : pos.scrollTop;
+    }
+  }, [room.name, historySender]);
+
+  useLayoutEffect(() => {
     const el = scrollRef.current;
     if (el && stickToBottomRef.current) {
       el.scrollTop = el.scrollHeight;
     }
-  }, [messages, events.length, room.name]);
+  }, [messages, events.length, room.name, historySender]);
 
   const handleScroll = () => {
     const el = scrollRef.current;
     if (!el) return;
     const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
     stickToBottomRef.current = distFromBottom < 80;
+    if (!historySender && !edgeFilter) {
+      roomPosition.current = stickToBottomRef.current ? null : roomScrollPosition(el);
+    }
   };
 
   const handleLoadMoreClick = async () => {
     const originRoom = room.name;
     const el = scrollRef.current;
-    const prevHeight = el?.scrollHeight ?? 0;
+    if (!el) return;
+    const prevHeight = el.scrollHeight;
+    const prevTop = el.scrollTop;
     stickToBottomRef.current = false;
     const loaded = await onLoadMore();
-    if (!loaded || activeRoomRef.current !== originRoom) return;
+    if (!loaded || activeRoomRef.current !== originRoom || scrollRef.current !== el) return;
     cancelPendingRaf();
     loadMoreRafRef.current = window.requestAnimationFrame(() => {
       loadMoreRafRef.current = null;
       if (activeRoomRef.current !== originRoom) return;
       const curEl = scrollRef.current;
-      if (curEl) {
+      if (curEl === el) {
         const delta = curEl.scrollHeight - prevHeight;
-        if (delta > 0) curEl.scrollTop += delta;
+        if (delta > 0) curEl.scrollTop = prevTop + delta;
       }
     });
   };
@@ -229,7 +279,9 @@ export function MessageStream({
     events,
     members,
     hasMoreHistory,
-    edgeFilter ? (m) => messageMatchesEdge(m, edgeFilter) : undefined,
+    historySender
+      ? (m) => m.room === room.name && m.sender_handle === historySender
+      : edgeFilter ? (m) => messageMatchesEdge(m, edgeFilter) : undefined,
   );
 
   const avatarMembers = members
@@ -246,7 +298,7 @@ export function MessageStream({
 
   return (
     <main class="main">
-      <header class="header">
+      <header class={historySender ? 'header history-header' : 'header'}>
         <div class="header-left">
           <button
             type="button"
@@ -256,7 +308,18 @@ export function MessageStream({
           >
             <MenuIcon />
           </button>
-          <h1 class="header-room">
+          {historySender ? (
+            <button
+              type="button"
+              class="icon-btn history-back"
+              aria-label="返回聊天室"
+              title="返回聊天室"
+              onClick={onBackToRoom}
+            >
+              <BackIcon />
+            </button>
+          ) : null}
+          <h1 class="header-room" title={room.name}>
             <span class="room-hash">#</span>
             <span>{room.name}</span>
           </h1>
@@ -281,7 +344,7 @@ export function MessageStream({
         </button>
       </header>
 
-      {paused ? (
+      {paused && !historySender ? (
         <div class="guard-banner" role="alert">
           <div class="guard-left">
             <WarnIcon />
@@ -303,7 +366,14 @@ export function MessageStream({
         </div>
       ) : null}
 
-      {edgeFilter ? (
+      {historySender ? (
+        <div class="filter-banner member-history-banner" role="status">
+          <span>正在查看 <strong>@{historySender}</strong> 的聊天记录</span>
+          {historyError ? (
+            <button type="button" class="filter-clear" onClick={onRetryHistory}>重试</button>
+          ) : null}
+        </div>
+      ) : edgeFilter ? (
         <div class="filter-banner">
           <span>
             当前仅显示 <strong>@{edgeFilter.from}</strong> → <strong>@{edgeFilter.to}</strong> 的消息
@@ -314,7 +384,8 @@ export function MessageStream({
         </div>
       ) : null}
 
-      <div class="stream-scroll" ref={scrollRef} onScroll={handleScroll}>
+      {historyError ? <div class="inline-error" role="alert">{historyError}</div> : null}
+      <div class="stream-scroll" key={historySender} ref={scrollRef} onScroll={handleScroll}>
         <div class="stream-inner">
           {hasMoreHistory ? (
             <div class="history-btn-wrap">
@@ -334,7 +405,13 @@ export function MessageStream({
             </div>
           ) : null}
 
-          {timelineItems.length === 0 ? (
+          {timelineItems.length === 0 && historySender ? (
+            historyError ? null : (
+              <div class="center-state" role="status">
+                <div class="center-state-title">{loadingMore ? '正在加载聊天记录…' : '该成员暂无发言记录'}</div>
+              </div>
+            )
+          ) : timelineItems.length === 0 ? (
             <div class="center-state">
               <div class="center-state-title">
                 {edgeFilter ? '该方向暂无匹配消息' : '房间暂无消息'}
@@ -376,7 +453,7 @@ export function MessageStream({
               const wakeSummary = summarizeWakeReceipts(msg);
 
               return (
-                <article class="msg" key={item.key}>
+                <article class="msg" key={item.key} data-seq={msg.seq}>
                   <div class={`msg-avatar ${avatarToneClass(msg.sender_handle)}`}>
                     {avatarLetter(msg.sender_handle)}
                   </div>
@@ -388,14 +465,14 @@ export function MessageStream({
                         {msg.mentions.length > 0 ? (
                           <span class="route-arrow">
                             →{' '}
-                            <span class="route-target">
+                            <span class={`route-target${wakeSummary.muteMentions ? ' muted' : ''}`}>
                               {msg.mentions.map((t) => `@${t}`).join(' ')}
                             </span>
                           </span>
                         ) : null}
                       </div>
                       <div class="msg-head-right">
-                        {wakeSummary.showFyiTag ? <span class="fyi-tag">仅同步</span> : null}
+                        <WakeBadgeTag badge={wakeSummary.wakeBadge} />
                         <span class="seq-subtle">#{msg.seq}</span>
                         <span title={formatFullDateTime(msg.created_at)}>
                           {formatClock(msg.created_at)}
@@ -483,7 +560,7 @@ export function MessageStream({
             })
           )}
 
-          {activeWakes.length > 0 || readWatermark ? (
+          {!historySender && (activeWakes.length > 0 || readWatermark) ? (
             <div class="stream-status-bar">
               <div>
                 {activeWakes.length > 0 ? (
@@ -502,7 +579,7 @@ export function MessageStream({
         </div>
       </div>
 
-      <div class="composer-wrap">
+      <div class="composer-wrap" hidden={Boolean(historySender)}>
         {!composerOpen ? (
           <button
             type="button"

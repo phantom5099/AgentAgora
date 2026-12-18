@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
 import type { Ref } from '../api/types';
-import { isSafeHttpUrl, type WakeSummarySegment } from '../logic/format';
+import { isSafeHttpUrl, type WakeBadge, type WakeSummarySegment } from '../logic/format';
 import { BoltIcon, CommitIcon, FileIcon, LinkIcon } from './Icons';
 
 /**
@@ -131,6 +131,19 @@ export function RefStrip({ refItem, copied = false, onCopy }: RefStripProps) {
       {refIcon(refItem.kind)}
       <span class="ref-path">{refItem.target}</span>
       {refItem.note ? <span class="ref-note">{refItem.note}</span> : null}
+    </span>
+  );
+}
+
+interface WakeBadgeTagProps {
+  readonly badge: WakeBadge;
+}
+
+export function WakeBadgeTag({ badge }: WakeBadgeTagProps) {
+  return (
+    <span class={`wake-badge wake-badge-${badge.tone}`} title={badge.title}>
+      {badge.kind === 'wake' ? <BoltIcon /> : null}
+      <span>{badge.label}</span>
     </span>
   );
 }

@@ -240,24 +240,28 @@ func (s *Store) ReadMessages(ctx context.Context, rn room.RoomName, afterSeq int
 
 // RecentMessages 倒序拉取近期消息（支持 beforeSeq 向上翻页）并反转为序号升序返回，同时报告是否还有更早历史。
 func (s *Store) RecentMessages(ctx context.Context, rn room.RoomName, beforeSeq int64, limit int) ([]room.Message, bool, error) {
+	return s.RecentMessagesBySender(ctx, rn, room.Handle{}, beforeSeq, limit)
+}
+
+// RecentMessagesBySender 在分页前按指定成员筛选发言，零值句柄用于查询全房间消息。
+func (s *Store) RecentMessagesBySender(ctx context.Context, rn room.RoomName, sender room.Handle, beforeSeq int64, limit int) ([]room.Message, bool, error) {
 	if limit <= 0 {
 		limit = 15
 	} else if limit > 200 {
 		limit = 200
 	}
-	var (
-		rows *sql.Rows
-		err  error
-	)
-	if beforeSeq > 0 {
-		rows, err = s.db.QueryContext(ctx,
-			`SELECT `+messageColumns+` FROM messages WHERE room = ? AND seq < ? ORDER BY seq DESC LIMIT ?`,
-			rn.String(), beforeSeq, limit+1)
-	} else {
-		rows, err = s.db.QueryContext(ctx,
-			`SELECT `+messageColumns+` FROM messages WHERE room = ? ORDER BY seq DESC LIMIT ?`,
-			rn.String(), limit+1)
+	query := `SELECT ` + messageColumns + ` FROM messages WHERE room = ?`
+	args := []any{rn.String()}
+	if !sender.IsZero() {
+		query += ` AND sender_handle = ?`
+		args = append(args, sender.String())
 	}
+	if beforeSeq > 0 {
+		query += ` AND seq < ?`
+		args = append(args, beforeSeq)
+	}
+	query += ` ORDER BY seq DESC LIMIT ?`
+	rows, err := s.db.QueryContext(ctx, query, append(args, limit+1)...)
 	if err != nil {
 		return nil, false, err
 	}

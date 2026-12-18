@@ -455,6 +455,14 @@ type ConsoleDetailResponse struct {
 	ActiveWakes []ActiveWake `json:"active_wakes"`
 }
 
+// MemberMessagesResponse 仅包含指定房间和发送者的历史消息，不推进阅读游标。
+type MemberMessagesResponse struct {
+	// Messages 为当前页按房间序号升序排列的发言。
+	Messages []Message `json:"messages"`
+	// HasMoreHistory 表示同一发送者还有更早的发言。
+	HasMoreHistory bool `json:"has_more_history"`
+}
+
 // FeedResponse 返回跨开放房间的近期全局消息，供 Web 控制台 Firehose 首屏加载。
 type FeedResponse struct {
 	// DaemonVersion 为当前守护进程版本号。
@@ -803,6 +811,8 @@ type Store interface {
 	ReadMessages(ctx context.Context, rn RoomName, afterSeq int64, limit int) ([]Message, int64, bool, error)
 	// RecentMessages 拉取房内近期历史消息（支持按 beforeSeq 向上翻页），返回按序号升序排列的消息与是否还有更早历史。
 	RecentMessages(ctx context.Context, rn RoomName, beforeSeq int64, limit int) ([]Message, bool, error)
+	// RecentMessagesBySender 按发送者筛选后再分页，序号无需连续。
+	RecentMessagesBySender(ctx context.Context, rn RoomName, sender Handle, beforeSeq int64, limit int) ([]Message, bool, error)
 	// RecentGlobalMessages 拉取所有未关闭房间的近期跨房消息，按写入顺序升序返回。
 	RecentGlobalMessages(ctx context.Context, limit int) ([]Message, error)
 	// AdvanceCursor 单调推进成员的阅读游标（delivered 为真时同步推进投递游标）并续约在线租约。

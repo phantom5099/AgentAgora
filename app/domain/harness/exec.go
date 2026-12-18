@@ -74,6 +74,15 @@ func extractSID(raw string, re *regexp.Regexp, jsonPath string) string {
 	return ""
 }
 
+// outputSeen 丢弃事件正文，仅记录子进程是否已开始输出。
+type outputSeen bool
+
+// Write 由 os/exec 的单个复制协程调用，Wait 返回后才读取标记。
+func (seen *outputSeen) Write(p []byte) (int, error) {
+	*seen = true
+	return len(p), nil
+}
+
 // runExecAction 渲染参数并在无窗口后台模式下运行子进程，透传合并环境变量、
 // 通过零缓冲 io.Pipe 安全采集输出并提取外部会话 ID，同时设置 WaitDelay 防止孙进程继承句柄挂死。
 func (s *Service) runExecAction(ctx context.Context, bin string, act actionSpec, td templateData, onSID func(string)) error {
@@ -114,6 +123,10 @@ func (s *Service) runExecAction(ctx context.Context, bin string, act actionSpec,
 	pr, pw := io.Pipe()
 	cmd.Stdout = pw
 	cmd.Stderr = pw
+	var stdoutSeen outputSeen
+	if act.fallbackWhen != nil {
+		cmd.Stdout = &stdoutSeen
+	}
 
 	if err := cmd.Start(); err != nil {
 		_ = pw.Close()
@@ -125,6 +138,7 @@ func (s *Service) runExecAction(ctx context.Context, bin string, act actionSpec,
 	}
 
 	var captured bytes.Buffer
+	var lastLine string
 	scanDone := make(chan struct{})
 	go func() {
 		defer close(scanDone)
@@ -132,6 +146,7 @@ func (s *Service) runExecAction(ctx context.Context, bin string, act actionSpec,
 		sc.Buffer(make([]byte, 0, 64*1024), 2*1024*1024)
 		for sc.Scan() {
 			line := sc.Text()
+			lastLine = line
 			if captured.Len() < 16*1024 {
 				captured.WriteString(line)
 				captured.WriteByte('\n')
@@ -141,6 +156,9 @@ func (s *Service) runExecAction(ctx context.Context, bin string, act actionSpec,
 					onSID(sid)
 				}
 			}
+		}
+		if sc.Err() != nil {
+			lastLine = ""
 		}
 		// 若 Scanner 因超长行（>2MB）提前退出则继续排空管道，避免零缓冲写端阻塞导致 cmd.Wait 死锁。
 		_, _ = io.Copy(io.Discard, pr)
@@ -160,6 +178,12 @@ func (s *Service) runExecAction(ctx context.Context, bin string, act actionSpec,
 	if waitErr != nil {
 		if cerr := ctx.Err(); cerr != nil {
 			return cerr
+		}
+		// 仅在首个事件之前提供完整的末行诊断，避免按截断后的展示文案判断能否重投。
+		if act.fallbackWhen != nil && !stdoutSeen {
+			if exit, ok := errors.AsType[*exec.ExitError](waitErr); ok {
+				exit.Stderr = []byte(lastLine)
+			}
 		}
 		tail := truncateUTF8Tail(strings.TrimSpace(captured.String()), 400)
 		if tail != "" {

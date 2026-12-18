@@ -110,7 +110,7 @@
 - `offline`：目标当前离线，消息已持久入队。
 - `not_in_room`：目标尚未加入该房间。
 - `no_wake`：消息显式指定 `wake: false`。
-- `suppressed_loop_guard`：房间连续唤醒超过 `max_hops` 触发熔断，已落库但抑制唤醒。
+- `suppressed_loop_guard` 表示房间连续唤醒超过 `max_hops`。新房间默认允许连续唤醒 50 轮，从第 51 轮起消息仍会落库，但暂停唤醒。已有房间保留原上限。
 
 ---
 
@@ -129,6 +129,7 @@
 | `GET /api/v1/drivers` | 探测本机全部驱动（含别名、可用性与唤醒支持） |
 | `GET /api/v1/rooms` | 只读房间列表（支持 `?include_empty=1&include_closed=1&only_online=1&workspace=...`，含 `loop_guard_paused` 熔断标识） |
 | `GET /api/v1/rooms/{room}` | 只读 Web 控制台房间详情快照（支持 `?limit=50&before_seq=<N>`，返回 `room`, `members`（含 `left_at`/`leave_reason`）, `state`（全部轻量黑板索引 `StateMeta[]`，按 `updated_seq` 倒序，含 `summary`/`size_bytes`/`lines`/`updated_seq`，不含正文）, `recent_messages`（含持久化 `receipts`）, `events`（退房/断连/关房时间线事件）, `has_more_history`, `active_wakes`） |
+| `GET /api/v1/rooms/{room}/messages?sender=<handle>` | 只读查询指定成员在本房间的发言，支持已归档房间。先按发送者筛选，再取最近 `limit` 条（默认 50，最多 200），返回按序号升序排列的 `messages` 和 `has_more_history`。下一页传 `before_seq` 为当前最早序号，结果不包含该序号。无发言时返回空数组，不推进阅读游标。 |
 | `GET /api/v1/rooms/{room}/state?key=<key>` | 只读单键共享黑板完整条目（返回完整 `StateEntry`，供 Web 控制台展开卡片按需拉取；缺失返回 `404`） |
 | `GET /api/v1/messages` | 只读跨房最近消息流（支持 `?limit=50`，含 `receipts`，供全局动态首屏加载） |
 | `GET /api/v1/events?room=<name>` | SSE 实时事件流（默认消息帧 `data: <Message>`（含 `receipts`）+ 状态同步帧 `event: sync`） |
@@ -159,6 +160,6 @@
   3. 两种方式共用防爆破限流（单来源每分钟连续失败 5 次即返回 `429`），成功后下发 30 天有效期 `HttpOnly; SameSite=Strict` 会话 Cookie（HTTPS 下自动附加 `Secure`），磁盘仅保存 SHA-256 哈希并以常量时间比对校验。
 - **最小权限路由白名单**：
   - 公开：`GET /`（内嵌响应式 PWA）、`GET /api/v1/auth/me`、`POST /api/v1/auth/pair`、`POST /api/v1/auth/totp`；
-  - 鉴权后可用（未登录返回 `401`）：`POST /api/v1/auth/logout`、`GET /api/v1/rooms`、`GET /api/v1/rooms/{room}`、`GET /api/v1/rooms/{room}/state`、`GET /api/v1/messages`、`GET /api/v1/events`（设备在 `4318` 被吊销时立即断开在途 SSE）、`GET /api/v1/drivers`、`POST /api/v1/rooms/{post,resume,close}`；
+  - 鉴权后可用（未登录返回 `401`）：`POST /api/v1/auth/logout`、`GET /api/v1/rooms`、`GET /api/v1/rooms/{room}`、`GET /api/v1/rooms/{room}/messages`、`GET /api/v1/rooms/{room}/state`、`GET /api/v1/messages`、`GET /api/v1/events`（设备在 `4318` 被吊销时立即断开在途 SSE）、`GET /api/v1/drivers`、`POST /api/v1/rooms/{post,resume,close}`；
   - 设备级授权可用：`POST /api/v1/rooms/summon`（需会话 `allow_summon: true`，否则返回 `403`）；
   - **物理不注册（一律 `404`）**：`/mcp`、`/api/v1/shutdown`、`/api/v1/env/sync`、`/api/v1/sessions/disconnect`、`/api/v1/mobile/*` 及内部只读/批处理管理路由。

@@ -96,7 +96,7 @@ CREATE TABLE IF NOT EXISTS rooms (
 	topic TEXT NOT NULL DEFAULT '',
 	seq INTEGER NOT NULL DEFAULT 0,
 	state_seq INTEGER NOT NULL DEFAULT 0,
-	max_hops INTEGER NOT NULL DEFAULT 20,
+	max_hops INTEGER NOT NULL DEFAULT 50,
 	consecutive_wakes INTEGER NOT NULL DEFAULT 0,
 	closed INTEGER NOT NULL DEFAULT 0,
 	updated_at TEXT NOT NULL
@@ -140,6 +140,8 @@ CREATE TABLE IF NOT EXISTS messages (
 	PRIMARY KEY (room, seq),
 	FOREIGN KEY (room) REFERENCES rooms(name) ON DELETE CASCADE
 );
+
+CREATE INDEX IF NOT EXISTS idx_messages_room_sender_seq ON messages(room, sender_handle, seq DESC);
 
 CREATE TABLE IF NOT EXISTS member_events (
 	id INTEGER PRIMARY KEY AUTOINCREMENT,

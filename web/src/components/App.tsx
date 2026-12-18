@@ -45,6 +45,7 @@ import { MobileDrawer } from './MobileDrawer';
 import { PairGate } from './PairGate';
 import { Sidebar, type RoomsLoadState } from './Sidebar';
 import { SummonDrawer } from './SummonDrawer';
+import { useMemberHistory } from './useMemberHistory';
 
 const THEME_KEY = 'agentagora.theme';
 const MAX_FIREHOSE_ITEMS = 200;
@@ -248,6 +249,15 @@ export function App() {
     [checkAuth],
   );
 
+  const {
+    history: memberHistory,
+    open: openMemberHistory,
+    close: closeMemberHistory,
+    refresh: refreshMemberHistory,
+    receive: receiveMemberMessage,
+    loadMore: loadMoreMemberMessages,
+  } = useMemberHistory(handlePossibleAuthError);
+
   const loadRooms = useCallback(async () => {
     roomsAbortRef.current?.abort();
     const ac = new AbortController();
@@ -416,6 +426,7 @@ export function App() {
       if (curRoute.view === 'firehose') {
         void loadFirehose();
       } else if (curRoute.room) {
+        refreshMemberHistory();
         const curDetail = detailStateRef.current;
         const silent = curDetail.kind === 'ready' && curDetail.room === curRoute.room;
         void loadRoomDetail(curRoute.room, { silent });
@@ -447,6 +458,7 @@ export function App() {
         const curRoute = routeRef.current;
         const viewingThisRoom = curRoute.view === 'room' && curRoute.room === msg.room;
         if (viewingThisRoom) {
+          receiveMemberMessage(msg);
           setDetailState((prev) => {
             if (prev.kind !== 'ready' || prev.room !== msg.room) return prev;
             return {
@@ -520,10 +532,13 @@ export function App() {
     loadFirehose,
     scheduleRoomsRefresh,
     scheduleDetailRefresh,
+    receiveMemberMessage,
+    refreshMemberHistory,
   ]);
 
   // Load room detail whenever selected room changes; abort stale detail/pagination immediately on leave.
   useEffect(() => {
+    closeMemberHistory();
     if (!isAuthReady) return;
     setEdgeFilter(null);
     setLoadMoreError('');
@@ -546,7 +561,7 @@ export function App() {
       detailAbortRef.current?.abort();
       loadMoreAbortRef.current?.abort();
     };
-  }, [isAuthReady, route.view, route.room, loadRoomDetail]);
+  }, [isAuthReady, route.view, route.room, loadRoomDetail, closeMemberHistory]);
 
   // Fetch cross-room feed directly via GET /api/v1/messages when entering Firehose view; abort on exit.
   useEffect(() => {
@@ -841,6 +856,7 @@ export function App() {
   const auth = authState.auth;
   const detailMatchesRoom =
     detailState.kind === 'ready' && detailState.room === route.room ? detailState.detail : null;
+  const history = memberHistory?.room === route.room ? memberHistory : null;
 
   const renderFallbackHeader = (title: string) => (
     <header class="header mobile-fallback-header">
@@ -966,18 +982,22 @@ export function App() {
             <MessageStream
               room={detailMatchesRoom.room}
               members={detailMatchesRoom.members}
-              messages={detailMatchesRoom.recent_messages}
+              messages={history ? history.messages : detailMatchesRoom.recent_messages}
               events={detailMatchesRoom.events}
               activeWakes={detailMatchesRoom.active_wakes}
-              hasMoreHistory={detailMatchesRoom.has_more_history}
-              loadingMore={loadingMore}
-              loadMoreError={loadMoreError}
+              hasMoreHistory={history ? history.has_more_history : detailMatchesRoom.has_more_history}
+              loadingMore={history ? history.loading : loadingMore}
+              loadMoreError={history ? (history.beforeSeq ? history.error : '') : loadMoreError}
+              historySender={history?.sender ?? ''}
+              historyError={history && !history.beforeSeq ? history.error : ''}
+              onRetryHistory={refreshMemberHistory}
+              onBackToRoom={closeMemberHistory}
               detailOpen={rightDrawer.kind === 'detail'}
               edgeFilter={edgeFilter}
               onOpenMobileNav={() => setMobileNavOpen(true)}
               onToggleDetail={handleToggleDetail}
               onClearEdgeFilter={() => setEdgeFilter(null)}
-              onLoadMore={() => handleLoadMore(detailMatchesRoom.room.name)}
+              onLoadMore={history ? loadMoreMemberMessages : () => handleLoadMore(detailMatchesRoom.room.name)}
               onResumeRoom={() => handleResumeRoom(detailMatchesRoom.room.name)}
               onSendMessage={(payload) => handleSendMessage(detailMatchesRoom.room.name, payload)}
             />
@@ -997,7 +1017,15 @@ export function App() {
                   setLastDetailTab(tab);
                   setRightDrawer({ kind: 'detail', tab });
                 }}
-                onSelectEdge={setEdgeFilter}
+                onSelectEdge={(edge) => {
+                  closeMemberHistory();
+                  setEdgeFilter(edge);
+                }}
+                onViewMemberHistory={(sender) => {
+                  setEdgeFilter(null);
+                  closeRightDrawer();
+                  void openMemberHistory(detailMatchesRoom.room.name, sender);
+                }}
                 onOpenSummon={() => handleOpenSummon(detailMatchesRoom.room.name)}
                 onFetchStateEntry={handleFetchStateEntry}
                 onArchiveRoom={() => handleArchiveRoom(detailMatchesRoom.room.name)}

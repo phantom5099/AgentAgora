@@ -79,6 +79,72 @@ func newTestHTTPServer(t *testing.T) (*liveTestServer, *room.Service) {
 	return &liveTestServer{URL: baseURL, Close: closeFn}, roomSvc
 }
 
+func TestMemberMessages(t *testing.T) {
+	ts, svc := newTestHTTPServer(t)
+	wake := false
+	post := func(rn, sender string) {
+		t.Helper()
+		if _, err := svc.Post(t.Context(), room.PostRequest{Room: rn, Handle: sender, Body: "hi @art5", Wake: &wake}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	post("other", "art5")
+	for seq := 1; seq <= 95; seq++ {
+		if seq == 2 || seq == 19 || seq == 43 {
+			post("mainland", "art5")
+		} else {
+			post("mainland", "writer")
+		}
+	}
+	if _, err := svc.Close(t.Context(), room.CloseRequest{Room: "mainland"}); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		query string
+		seqs  []int64
+		more  bool
+	}{
+		{"sender=art5", []int64{2, 19, 43}, false},
+		{"sender=%40Art5&limit=2", []int64{19, 43}, true},
+		{"sender=art5&limit=2&before_seq=19", []int64{2}, false},
+		{"sender=art5&before_seq=2", []int64{}, false},
+		{"sender=quiet", []int64{}, false},
+	} {
+		resp, err := http.Get(ts.URL + "/api/v1/rooms/mainland/messages?" + tc.query)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var page room.MemberMessagesResponse
+		err = json.NewDecoder(resp.Body).Decode(&page)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || err != nil || page.Messages == nil || len(page.Messages) != len(tc.seqs) || page.HasMoreHistory != tc.more {
+			t.Fatalf("%s: status %d, page %+v, err %v", tc.query, resp.StatusCode, page, err)
+		}
+		for i, msg := range page.Messages {
+			if msg.Room != "mainland" || msg.SenderHandle != "art5" || msg.Seq != tc.seqs[i] {
+				t.Fatalf("%s: unexpected message %+v", tc.query, msg)
+			}
+		}
+	}
+	for path, want := range map[string]int{
+		"mainland/messages":                          http.StatusBadRequest,
+		"mainland/messages?sender=all":               http.StatusBadRequest,
+		"mainland/messages?sender=art5&limit=0":      http.StatusBadRequest,
+		"mainland/messages?sender=art5&before_seq=0": http.StatusBadRequest,
+		"missing/messages?sender=art5":               http.StatusNotFound,
+	} {
+		resp, err := http.Get(ts.URL + "/api/v1/rooms/" + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != want {
+			t.Errorf("%s: status %d, want %d", path, resp.StatusCode, want)
+		}
+	}
+}
+
 func TestLoopbackClientAutoHealAndWebDetailEndpoint(t *testing.T) {
 	ts1, _ := newTestHTTPServer(t)
 	ts2, _ := newTestHTTPServer(t)

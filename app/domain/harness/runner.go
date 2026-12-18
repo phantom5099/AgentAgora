@@ -300,16 +300,19 @@ func (s *Service) wake(ctx context.Context, p driver.WakeInput) error {
 			return berr
 		}
 		err := s.runExecAction(ctx, bin, *spec.Wake, td, nil)
-		if err != nil && spec.Wake.Fallback != nil && ctx.Err() == nil {
-			fbBin := bin
-			if len(spec.Wake.Fallback.BinCandidates) > 0 {
-				if resolved, rerr := resolveBinary(spec.Wake.Fallback.BinCandidates, env); rerr == nil {
-					fbBin = resolved
-				}
-			}
-			return s.runExecAction(ctx, fbBin, *spec.Wake.Fallback, td, nil)
+		fallback := spec.Wake.Fallback
+		if err == nil || fallback == nil || ctx.Err() != nil {
+			return err
 		}
-		return err
+		if when := spec.Wake.fallbackWhen; when != nil && !when(td.SessionID, err) {
+			return err
+		}
+		if len(fallback.BinCandidates) > 0 {
+			if resolved, rerr := resolveBinary(fallback.BinCandidates, env); rerr == nil {
+				bin = resolved
+			}
+		}
+		return s.runExecAction(ctx, bin, *fallback, td, nil)
 
 	case ModeHTTP:
 		return s.runHTTPAction(ctx, *spec.Wake, td, nil)

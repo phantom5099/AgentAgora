@@ -144,6 +144,11 @@ export interface RecentMessagesResponse {
   readonly messages: readonly Message[];
 }
 
+export interface MemberMessagesResponse {
+  readonly messages: readonly Message[];
+  readonly has_more_history: boolean;
+}
+
 export interface RoomDetailResponse {
   readonly daemon_version?: string;
   readonly room: Room;

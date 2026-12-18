@@ -481,6 +481,29 @@ func (s *Service) ConsoleDetail(ctx context.Context, req ConsoleDetailRequest) (
 	}, nil
 }
 
+// MemberMessages 只读查询房内某成员的发言，允许浏览已归档房间和已离线成员。
+func (s *Service) MemberMessages(ctx context.Context, rawRoom, rawSender string, beforeSeq int64, limit int) (MemberMessagesResponse, error) {
+	rn, err := ParseRoomName(rawRoom)
+	if err != nil {
+		return MemberMessagesResponse{}, err
+	}
+	sender, err := ParseHandle(rawSender)
+	if err != nil {
+		return MemberMessagesResponse{}, err
+	}
+	if _, err := s.store.GetRoom(ctx, rn); err != nil {
+		return MemberMessagesResponse{}, err
+	}
+	msgs, hasMore, err := s.store.RecentMessagesBySender(ctx, rn, sender, beforeSeq, limit)
+	if err != nil {
+		return MemberMessagesResponse{}, err
+	}
+	if msgs == nil {
+		msgs = []Message{}
+	}
+	return MemberMessagesResponse{Messages: msgs, HasMoreHistory: hasMore}, nil
+}
+
 // RecentFeed 返回所有开放房间的近期跨房消息，用于全局 Firehose 视图首屏加载。
 func (s *Service) RecentFeed(ctx context.Context, limit int) (FeedResponse, error) {
 	msgs, err := s.store.RecentGlobalMessages(ctx, limit)
