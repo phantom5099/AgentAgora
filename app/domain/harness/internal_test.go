@@ -15,6 +15,38 @@ import (
 	"github.com/phantom5099/AgentAgora/app/domain/driver"
 )
 
+func TestCodexWakeOnlyRetriesTargetWriterConflict(t *testing.T) {
+	// 用测试进程模拟 CLI 的两个输出通道，确保事件正文不能触发二次投递。
+	if code := os.Getenv("AGORA_TEST_RESUME_STDERR"); code != "" {
+		_, _ = os.Stdout.WriteString(os.Getenv("AGORA_TEST_RESUME_STDOUT"))
+		_, _ = os.Stderr.WriteString(code)
+		os.Exit(1)
+	}
+	const conflict = "Error: thread/resume: thread/resume failed: thread target already has an active writer (code -32600)\r\n"
+	const missing = "Error: thread/resume: thread/resume failed: no rollout found for thread id target (code -32600)\n"
+	svc := NewService(t.Context(), t.TempDir())
+	defer svc.Close()
+	wake := *builtinSpecs()["codex"].Wake
+	wake.Args = []string{"-test.run=^TestCodexWakeOnlyRetriesTargetWriterConflict$"}
+	for _, tc := range []struct {
+		session, stdout, stderr string
+		queue                   bool
+	}{
+		{"target", "", "warning\n" + conflict, true},
+		{"other", "", conflict, false},
+		{"target", "", missing, false},
+		{"target", "", conflict + "unrelated failure\n", false},
+		{"target", "{\"type\":\"turn.started\"}\n", conflict, false},
+	} {
+		t.Setenv("AGORA_TEST_RESUME_STDOUT", tc.stdout)
+		t.Setenv("AGORA_TEST_RESUME_STDERR", tc.stderr)
+		err := svc.runExecAction(t.Context(), os.Args[0], wake, templateData{SessionID: tc.session}, nil)
+		if !errors.Is(err, ErrDriverUnavailable) || wake.fallbackWhen(tc.session, err) != tc.queue {
+			t.Errorf("resume %+v: unexpected fallback decision, err=%v", tc, err)
+		}
+	}
+}
+
 func TestHungSSETurnBoundedBySpawnTurnTimeout(t *testing.T) {
 	streamCanceled := make(chan struct{}, 1)
 	sseSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

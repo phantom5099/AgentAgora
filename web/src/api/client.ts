@@ -3,6 +3,7 @@ import {
   parseAuthMeResponse,
   parseListDriversResponse,
   parseListRoomsResponse,
+  parseMemberMessagesResponse,
   parseMessageFrame,
   parseMobilePairResponse,
   parseMobileSessionsResponse,
@@ -22,6 +23,7 @@ import type {
   AuthMeResponse,
   ListDriversResponse,
   ListRoomsResponse,
+  MemberMessagesResponse,
   Message,
   MobilePairRequest,
   MobilePairResponse,
@@ -125,6 +127,21 @@ export function fetchRoomDetail(
   return requestJSON(
     `/api/v1/rooms/${encodeURIComponent(roomName)}${qs ? `?${qs}` : ''}`,
     parseRoomDetailResponse,
+    withOptionalSignal(signal),
+  );
+}
+
+export function fetchMemberMessages(
+  roomName: string,
+  sender: string,
+  opts: { limit: number; beforeSeq?: number },
+  signal?: AbortSignal,
+): Promise<MemberMessagesResponse> {
+  const q = new URLSearchParams({ sender, limit: String(opts.limit) });
+  if (opts.beforeSeq !== undefined) q.set('before_seq', String(opts.beforeSeq));
+  return requestJSON(
+    `/api/v1/rooms/${encodeURIComponent(roomName)}/messages?${q}`,
+    parseMemberMessagesResponse,
     withOptionalSignal(signal),
   );
 }

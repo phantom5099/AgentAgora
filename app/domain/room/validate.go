@@ -17,7 +17,7 @@ import (
 
 const (
 	// DefaultMaxHops 为房间 Loop Guard 默认允许的最大连续唤醒次数。
-	DefaultMaxHops = 20
+	DefaultMaxHops = 50
 	// DefaultLease 为成员在线租约的默认有效期，超期未续约且无等待器则推导为离线。
 	DefaultLease = 15 * time.Minute
 )
@@ -44,8 +44,8 @@ var (
 var (
 	// slugRe 校验规范化后的房间名与成员句柄（1~64 位小写字母/数字开头，可含 . _ -）。
 	slugRe = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
-	// mentionRe 从消息正文中提取合法的 @handle 提及，避免误匹配邮箱等词中 @。
-	mentionRe = regexp.MustCompile(`(?i)(?:^|[\s(\[{"',;:])@([a-z0-9][a-z0-9._-]{0,63})`)
+	// mentionRe 从消息正文中提取合法的 @handle 提及，支持 ASCII 分隔符及中文等非 ASCII 字符或标点前导，避免误匹配邮箱、反引号代码与路径中的 @。
+	mentionRe = regexp.MustCompile(`(?i)(?:^|[\s(\[{"',;:!?]|\P{ASCII})@([a-z0-9][a-z0-9._-]{0,63})`)
 )
 
 // RoomName 是经过边界校验与规范化的真铅封房间标识符，仅能通过 ParseRoomName 构造。

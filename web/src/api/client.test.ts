@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   ApiError,
   fetchAuthMe,
+  fetchMemberMessages,
   fetchRoomDetail,
   fetchRooms,
   fetchRoomStateEntry,
@@ -13,6 +14,7 @@ import {
   parseAuthMeResponse,
   parseListDriversResponse,
   parseListRoomsResponse,
+  parseMemberMessagesResponse,
   parseMessageFrame,
   parseMobileStatusResponse,
   parsePostMessageResponse,
@@ -147,6 +149,28 @@ describe('API boundary parsers (Parse, dont validate)', () => {
 describe('HTTP client error envelope and AbortSignal handling', () => {
   afterEach(() => {
     vi.restoreAllMocks();
+  });
+
+  it('fetches a room-scoped sender page with an exclusive cursor and validates the response', async () => {
+    const ac = new AbortController();
+    const spy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      Response.json({
+        messages: [{
+          seq: 19, room: 'demo', sender_handle: 'art5', body: 'hello', wake: false,
+          created_at: '2026-12-07T00:00:00Z',
+        }],
+        has_more_history: true,
+      }),
+    );
+    const page = await fetchMemberMessages('demo', '@art5', { limit: 1, beforeSeq: 43 }, ac.signal);
+    expect(spy).toHaveBeenCalledWith(
+      '/api/v1/rooms/demo/messages?sender=%40art5&limit=1&before_seq=43',
+      { signal: ac.signal },
+    );
+    expect(page.messages[0]).toMatchObject({ seq: 19, sender_handle: 'art5', refs: [], receipts: [] });
+    expect(page.has_more_history).toBe(true);
+    expect(() => parseMemberMessagesResponse({ messages: [] })).toThrow();
+    expect(() => parseMemberMessagesResponse({ messages: [{}], has_more_history: false })).toThrow();
   });
 
   it('parses structured JSON error envelopes and falls back to HTTP status for plain-text errors', async () => {

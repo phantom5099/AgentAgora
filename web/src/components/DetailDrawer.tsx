@@ -22,7 +22,9 @@ import {
   isPendingSummon,
   leaveReasonLabel,
   memberStatusView,
+  memberWakePolicyView,
   shortenPath,
+  summarizeMembersWake,
 } from '../logic/format';
 import { renderMarkdown, tryPrettyJSON } from '../logic/markdown';
 import { buildTopology, type TopologyEdge, type TopologyNode } from '../logic/topology';
@@ -48,6 +50,7 @@ interface DetailDrawerProps {
   readonly edgeFilter: { readonly from: string; readonly to: string } | null;
   readonly onChangeTab: (tab: DetailTab) => void;
   readonly onSelectEdge: (edge: { readonly from: string; readonly to: string } | null) => void;
+  readonly onViewMemberHistory: (handle: string) => void;
   readonly onOpenSummon: () => void;
   readonly onFetchStateEntry: (roomName: string, key: string, signal: AbortSignal) => Promise<StateEntry>;
   readonly onArchiveRoom: () => Promise<void>;
@@ -81,6 +84,7 @@ export function DetailDrawer({
   edgeFilter,
   onChangeTab,
   onSelectEdge,
+  onViewMemberHistory,
   onOpenSummon,
   onFetchStateEntry,
   onArchiveRoom,
@@ -215,6 +219,7 @@ export function DetailDrawer({
   }, [stateEntries, expandedKeys, loadEntry]);
 
   const wakeByHandle = new Map(activeWakes.map((w) => [w.handle, w]));
+  const wakeCounts = summarizeMembersWake(members);
   const topo = buildTopology(members, messages, activeWakes);
   const nodeMap = new Map(topo.nodes.map((n) => [n.handle, n]));
 
@@ -429,86 +434,143 @@ export function DetailDrawer({
             {members.length === 0 ? (
               <div class="empty-rooms">暂无成员记录</div>
             ) : (
-              <div class="card-list">
-                {members.map((m) => {
-                  const st = memberStatusView(m, wakeByHandle.get(m.handle));
-                  const harnessLabel = formatHarnessLabel(m.handle, m.harness);
-                  const isOpen = expandedMembers.has(m.handle);
-                  const exitSuffix = st.kind === 'offline' && st.exitTime ? ` · ${st.exitTime}` : '';
+              <div class="member-section">
+                <div class="member-wake-summary">
+                  <span class={wakeCounts.l3Ready > 0 ? 'ready' : ''}>
+                    L3 就绪 {wakeCounts.l3Ready}
+                  </span>
+                  {wakeCounts.autoIncomplete > 0 ? (
+                    <>
+                      <span>·</span>
+                      <span class="warn">待补齐 {wakeCounts.autoIncomplete}</span>
+                    </>
+                  ) : null}
+                  <span>·</span>
+                  <span>等待中 {wakeCounts.waiting}</span>
+                  <span>·</span>
+                  <span>
+                    在线 {wakeCounts.online} / {wakeCounts.total}
+                  </span>
+                </div>
+                <div class="card-list">
+                  {members.map((m) => {
+                    const st = memberStatusView(m, wakeByHandle.get(m.handle));
+                    const policy = memberWakePolicyView(m);
+                    const harnessLabel = formatHarnessLabel(m.handle, m.harness);
+                    const isOpen = expandedMembers.has(m.handle);
+                    const exitSuffix = st.kind === 'offline' && st.exitTime ? ` · ${st.exitTime}` : '';
+                    const policyCodeClass =
+                      policy.tone === 'warn' ? 'warn' : policy.tone === 'ready' ? 'ready' : '';
+                    const showSessionRow = Boolean(
+                      m.external_session_id || m.driver || m.wake_policy === 'auto',
+                    );
 
-                  return (
-                    <div class="member-item" key={m.handle}>
-                      <button
-                        type="button"
-                        class="member-row"
-                        onClick={() => toggleMember(m.handle)}
-                      >
-                        <div class="member-left">
-                          <span class={`dot ${st.dotClass}`} />
-                          <span class="member-handle">{m.handle}</span>
-                          {harnessLabel ? (
-                            <span class="member-harness">{harnessLabel}</span>
-                          ) : null}
-                        </div>
-                        <span
-                          class={`member-state${st.muted ? ' muted' : ''}`}
-                          title={
-                            m.left_at
-                              ? `${leaveReasonLabel(m.leave_reason)}：${formatFullDateTime(m.left_at)}`
-                              : undefined
-                          }
+                    return (
+                      <div class="member-item" key={m.handle}>
+                        <button
+                          type="button"
+                          class="member-row"
+                          onClick={() => toggleMember(m.handle)}
                         >
-                          {st.label}
-                          {exitSuffix} {isOpen ? '▾' : '▸'}
-                        </span>
-                      </button>
+                          <div class="member-row-main">
+                            <div class="member-left">
+                              <span class={`dot ${st.dotClass}`} />
+                              <span class="member-handle" title={m.handle}>
+                                {m.handle}
+                              </span>
+                            </div>
+                            <div class="member-right">
+                              {policy.showInRow ? (
+                                <span
+                                  class={`policy-tag policy-tag-${policy.tone}`}
+                                  title={policy.title}
+                                >
+                                  {policy.shortLabel}
+                                </span>
+                              ) : null}
+                              <span class="member-chevron" aria-hidden="true">
+                                {isOpen ? '▾' : '▸'}
+                              </span>
+                            </div>
+                          </div>
+                          <div class="member-row-sub">
+                            {harnessLabel ? (
+                              <span class="member-harness" title={harnessLabel}>
+                                {harnessLabel}
+                              </span>
+                            ) : null}
+                            <span
+                              class={`member-state${st.muted ? ' muted' : ''}`}
+                              title={
+                                m.left_at
+                                  ? `${leaveReasonLabel(m.leave_reason)}：${formatFullDateTime(m.left_at)}`
+                                  : undefined
+                              }
+                            >
+                              {st.label}
+                              {exitSuffix}
+                            </span>
+                          </div>
+                        </button>
 
-                      {isOpen ? (
-                        <div class="member-detail">
-                          {m.summary ? <div>说明：{m.summary}</div> : null}
-                          {m.presence === 'offline' && !isPendingSummon(m) && m.left_at ? (
+                        {isOpen ? (
+                          <div class="member-detail">
+                            {m.summary ? <div>说明：{m.summary}</div> : null}
+                            {m.presence === 'offline' && !isPendingSummon(m) && m.left_at ? (
+                              <div>
+                                离开时间：<code>{formatFullDateTime(m.left_at)}</code>
+                                {'（'}
+                                {leaveReasonLabel(m.leave_reason)}
+                                {'）'}
+                              </div>
+                            ) : null}
+                            {m.last_seen_at ? (
+                              <div>
+                                最后活跃：<code>{formatFullDateTime(m.last_seen_at)}</code>
+                              </div>
+                            ) : null}
                             <div>
-                              离开时间：<code>{formatFullDateTime(m.left_at)}</code>
-                              {'（'}
-                              {leaveReasonLabel(m.leave_reason)}
-                              {'）'}
+                              唤醒策略：<code class={policyCodeClass}>{policy.detailLabel}</code>
                             </div>
-                          ) : null}
-                          {m.last_seen_at ? (
-                            <div>
-                              最后活跃：<code>{formatFullDateTime(m.last_seen_at)}</code>
-                            </div>
-                          ) : null}
-                          {m.driver ? (
                             <div>
                               驱动：
-                              <code>
-                                {m.driver} · {m.wake_policy === 'auto' ? '自动唤醒 (L3)' : '手动 (L1/L2)'}
+                              <code class={policy.driverMissing ? 'warn' : ''}>
+                                {policy.driverLabel}
                               </code>
                             </div>
-                          ) : null}
-                          <div>
-                            阅读进度：
-                            <code>
-                              已读 #{m.read_seq} / {room.seq}
-                              {m.last_posted_seq > 0 ? ` · 最近发言 #${m.last_posted_seq}` : ''}
-                            </code>
-                          </div>
-                          {m.cwd ? (
-                            <div title={m.cwd}>
-                              工作目录：<code>{shortenPath(m.cwd)}</code>
-                            </div>
-                          ) : null}
-                          {m.external_session_id ? (
                             <div>
-                              外部会话：<code>{m.external_session_id}</code>
+                              阅读进度：
+                              <code>
+                                已读 #{m.read_seq} / {room.seq}
+                                {m.last_posted_seq > 0 ? ` · 最近发言 #${m.last_posted_seq}` : ''}
+                              </code>
                             </div>
-                          ) : null}
-                        </div>
-                      ) : null}
-                    </div>
-                  );
-                })}
+                            {m.cwd ? (
+                              <div title={m.cwd}>
+                                工作目录：<code>{shortenPath(m.cwd)}</code>
+                              </div>
+                            ) : null}
+                            {showSessionRow ? (
+                              <div>
+                                外部会话：
+                                <code class={policy.sessionMissing ? 'warn' : ''}>
+                                  {policy.sessionLabel}
+                                </code>
+                              </div>
+                            ) : null}
+                            <button
+                              type="button"
+                              class="member-history-link"
+                              onClick={() => onViewMemberHistory(m.handle)}
+                            >
+                              查看该成员聊天记录 <span aria-hidden="true">→</span>
+                            </button>
+                          </div>
+                        ) : null}
+                      </div>
+                    );
+                  })}
+                </div>
               </div>
             )}
 

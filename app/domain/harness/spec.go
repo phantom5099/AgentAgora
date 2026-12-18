@@ -4,11 +4,13 @@ package harness
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"net"
 	"net/url"
 	"os"
+	"os/exec"
 	"slices"
 	"strconv"
 	"strings"
@@ -89,6 +91,8 @@ type actionSpec struct {
 	StdinPrompt bool `json:"stdin_prompt,omitempty"`
 	// Fallback 为主唤醒命令失败（且上下文未取消）时尝试的备用执行配置。
 	Fallback *actionSpec `json:"fallback,omitempty"`
+	// fallbackWhen 可将内置驱动的回退限定到特定启动错误，避免重复投递已受理的消息。
+	fallbackWhen func(sessionID string, err error) bool
 
 	// Method 为 http 模式下的请求方法，留空时默认使用 POST。
 	Method string `json:"method,omitempty"`
@@ -139,12 +143,22 @@ type driversFile struct {
 	Drivers map[string]driverSpec `json:"drivers"`
 }
 
+// codexWriterConflict 只识别目标会话的写锁冲突。会话不存在等错误也使用 -32600。
+func codexWriterConflict(sessionID string, err error) bool {
+	exit, ok := errors.AsType[*exec.ExitError](err)
+	if !ok || exit.ExitCode() != 1 {
+		return false
+	}
+	want := fmt.Sprintf("Error: thread/resume: thread/resume failed: thread %s already has an active writer (code -32600)", sessionID)
+	return string(exit.Stderr) == want
+}
+
 // builtinSpecs 返回内置支持的全部外部 Harness 驱动默认声明映射。
 func builtinSpecs() map[string]driverSpec {
 	return map[string]driverSpec{
 		"codex": {
 			Name:        "codex",
-			Description: "OpenAI Codex CLI (exec spawn + exec resume wake)",
+			Description: "OpenAI Codex CLI (exec resume, queue on writer conflict)",
 			Mode:        ModeExec,
 			BinCandidates: []string{
 				"codex",
@@ -156,9 +170,14 @@ func builtinSpecs() map[string]driverSpec {
 				StdinPrompt:  true,
 				ExtractRegex: `(?i)session id:\s*([0-9a-f-]{8,})`,
 			},
+			// --json 让会话事件独占 stdout，首个事件后不再尝试排队。
 			Wake: &actionSpec{
-				Args:        []string{"exec", "--approve-for-me", "--skip-git-repo-check", "-C", "{{.CWD}}", "resume", "{{.SessionID}}", "-"},
-				StdinPrompt: true,
+				Args:         []string{"exec", "--skip-git-repo-check", "--json", "resume", "--", "{{.SessionID}}", "-"},
+				StdinPrompt:  true,
+				fallbackWhen: codexWriterConflict,
+				Fallback: &actionSpec{
+					Args: []string{"queue", "--thread", "{{.SessionID}}", "--message", "{{.Prompt}}"},
+				},
 			},
 		},
 		"claude": {

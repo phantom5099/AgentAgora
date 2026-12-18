@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -90,6 +91,37 @@ func newTestServiceWithDrivers(t *testing.T, rt driver.Runtime) *room.Service {
 	svc := room.NewService(t.Context(), st, rt)
 	t.Cleanup(svc.Shutdown)
 	return svc
+}
+
+func TestParseMentionsSupportsNonASCIIBoundaries(t *testing.T) {
+	svc := newTestService(t)
+	ctx := t.Context()
+	wake := false
+
+	for _, tc := range []struct {
+		body string
+		want []string
+	}{
+		{"怎么没人说话讨论？@lead7", []string{"lead7"}},
+		{"这点没告诉他们@lead5", []string{"lead5"}},
+		{"掉了两个，@gamecodex @voicecoach3。@return6", []string{"gamecodex", "voicecoach3", "return6"}},
+		{"（@Bob）!@Carol?@Dave", []string{"bob", "carol", "dave"}},
+		{"我@alice 只叫自己不计入", nil},
+		{"联系 dev@example.com 或看 `@ignored` 与 https://example.com/@nope", nil},
+	} {
+		resp, err := svc.Post(ctx, room.PostRequest{
+			Room:   "mentions",
+			Handle: "alice",
+			Body:   tc.body,
+			Wake:   &wake,
+		})
+		if err != nil {
+			t.Fatalf("Post %q: %v", tc.body, err)
+		}
+		if !slices.Equal(resp.Message.Mentions, tc.want) {
+			t.Errorf("Post %q: mentions = %v, want %v", tc.body, resp.Message.Mentions, tc.want)
+		}
+	}
 }
 
 func TestWaitWakesOnMentionAndRoomClose(t *testing.T) {
@@ -422,6 +454,26 @@ func TestBlackboardOptimisticLock(t *testing.T) {
 		Room: "ops", Handle: "b", Action: "set", Key: "plan", Value: "conflict", ExpectedVersion: &v0,
 	}); !errors.Is(err, room.ErrVersionConflict) {
 		t.Fatalf("expected ErrVersionConflict, got %v", err)
+	}
+}
+
+func TestDefaultLoopGuardLimit(t *testing.T) {
+	svc := newTestService(t)
+	ctx := t.Context()
+	joined, err := svc.Join(ctx, room.JoinRequest{Room: "joined", Handle: "a"})
+	if err != nil || joined.Room.MaxHops != 50 {
+		t.Fatalf("Join: max_hops=%d, want 50, err=%v", joined.Room.MaxHops, err)
+	}
+
+	// A first post can also create a room without an explicit join.
+	for hop := 1; hop <= 51; hop++ {
+		resp, err := svc.Post(ctx, room.PostRequest{Room: "posted", Handle: "a", Body: "hop"})
+		if err != nil {
+			t.Fatalf("Post %d: %v", hop, err)
+		}
+		if resp.MaxHops != 50 || resp.Message.Wake != (hop <= 50) {
+			t.Fatalf("hop %d: max_hops=%d, wake=%t", hop, resp.MaxHops, resp.Message.Wake)
+		}
 	}
 }
 

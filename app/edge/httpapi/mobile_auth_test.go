@@ -129,6 +129,7 @@ func TestMobileDualPortSecurityMatrixAndSSERevocation(t *testing.T) {
 	}{
 		{http.MethodGet, "/api/v1/rooms"},
 		{http.MethodGet, "/api/v1/rooms/demo/state?key=plan"},
+		{http.MethodGet, "/api/v1/rooms/demo/messages?sender=human"},
 		{http.MethodGet, "/api/v1/events"},
 		{http.MethodPost, "/api/v1/rooms/post"},
 		{http.MethodPost, "/api/v1/rooms/summon"},
@@ -265,6 +266,17 @@ func TestMobileDualPortSecurityMatrixAndSSERevocation(t *testing.T) {
 	_ = detResp.Body.Close()
 	if detResp.StatusCode != http.StatusOK || len(mobDet.State) != 1 || mobDet.State[0].Key != "plan" {
 		t.Fatalf("authenticated mobile GET console detail = %d %+v, want 200 with 1 state entry", detResp.StatusCode, mobDet)
+	}
+
+	historyReq, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, mobileTS.URL+"/api/v1/rooms/demo/messages?sender=human", nil)
+	historyReq.AddCookie(sessionCookie)
+	historyResp, err := http.DefaultClient.Do(historyReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = historyResp.Body.Close()
+	if historyResp.StatusCode != http.StatusOK {
+		t.Fatalf("authenticated mobile GET member messages = %d, want 200", historyResp.StatusCode)
 	}
 
 	postReq, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, mobileTS.URL+"/api/v1/rooms/post",

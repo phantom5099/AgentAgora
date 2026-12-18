@@ -7,7 +7,7 @@ import {
   summarizeWakeReceipts,
 } from '../logic/format';
 import { MenuIcon } from './Icons';
-import { RefStrip, WakeReceiptsBar } from './MessageParts';
+import { RefStrip, WakeBadgeTag, WakeReceiptsBar } from './MessageParts';
 
 export type FirehoseLoadState =
   | { readonly kind: 'loading'; readonly messages: readonly Message[] }
@@ -100,14 +100,14 @@ export function FirehoseView({ state, onOpenMobileNav, onRetry, onOpenRoom }: Fi
                           {msg.mentions.length > 0 ? (
                             <span class="route-arrow">
                               →{' '}
-                              <span class="route-target">
+                              <span class={`route-target${wakeSummary.muteMentions ? ' muted' : ''}`}>
                                 {msg.mentions.map((t) => `@${t}`).join(' ')}
                               </span>
                             </span>
                           ) : null}
                         </div>
                         <div class="msg-head-right">
-                          {wakeSummary.showFyiTag ? <span class="fyi-tag">仅同步</span> : null}
+                          <WakeBadgeTag badge={wakeSummary.wakeBadge} />
                           <span class="seq-subtle">#{msg.seq}</span>
                         </div>
                       </div>

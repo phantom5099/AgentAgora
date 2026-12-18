@@ -25,11 +25,14 @@ import {
   isSafeHttpUrl,
   isSummonMessage,
   memberStatusView,
+  memberWakePolicyView,
   mergeFirehoseDesc,
+  mergeMemberHistory,
   mergeOlderRoomPage,
   mergeRoomDetailSnapshot,
   roomSubtitle,
   shouldFoldBody,
+  summarizeMembersWake,
   summarizeWakeReceipts,
   workspaceBaseName,
 } from './format';
@@ -133,6 +136,74 @@ describe('member state machine and pending-summon guard', () => {
         coalesced: false,
       }).kind,
     ).toBe('waking_l3');
+  });
+
+  it('classifies member wake policy readiness and summarizes room wake counts', () => {
+    const ready = makeMember({
+      handle: 'lead',
+      harness: 'antigravity-client',
+      driver: 'antigravity-app',
+      wake_policy: 'auto',
+      external_session_id: 'conv-1',
+      presence: 'waiting',
+    });
+    const noSession = makeMember({
+      handle: 'worker-a',
+      driver: 'codex',
+      wake_policy: 'auto',
+      external_session_id: '',
+      presence: 'active',
+    });
+    const noDriver = makeMember({
+      handle: 'worker-b',
+      wake_policy: 'auto',
+      external_session_id: '',
+      presence: 'active',
+    });
+    const manualDriverAuto = makeMember({
+      handle: 'worker-c',
+      driver: 'manual',
+      wake_policy: 'auto',
+      presence: 'offline',
+    });
+    const boundManual = makeMember({
+      handle: 'worker-d',
+      driver: 'claude',
+      wake_policy: 'manual',
+      presence: 'offline',
+    });
+    const plainManual = makeMember({
+      handle: 'worker-e',
+      harness: 'antigravity-client',
+      presence: 'active',
+    });
+    const webHuman = makeMember({
+      handle: 'human',
+      harness: 'web',
+      presence: 'active',
+    });
+
+    const readyView = memberWakePolicyView(ready);
+    expect(readyView).toMatchObject({ kind: 'l3_ready', shortLabel: 'auto', showInRow: true, driverMissing: false, sessionMissing: false });
+
+    const noSessionView = memberWakePolicyView(noSession);
+    expect(noSessionView).toMatchObject({ kind: 'auto_incomplete', shortLabel: 'auto!', driverMissing: false, sessionMissing: true });
+    expect(noSessionView.detailLabel).toContain('外部会话 ID');
+
+    const noDriverView = memberWakePolicyView(noDriver);
+    expect(noDriverView).toMatchObject({ kind: 'auto_incomplete', driverMissing: true, sessionMissing: true });
+    expect(noDriverView.detailLabel).toContain('驱动');
+
+    const manualDriverAutoView = memberWakePolicyView(manualDriverAuto);
+    expect(manualDriverAutoView).toMatchObject({ kind: 'auto_incomplete', driverMissing: true, sessionMissing: false });
+
+    expect(memberWakePolicyView(boundManual)).toMatchObject({ kind: 'manual_bound', shortLabel: 'manual', showInRow: true });
+    expect(memberWakePolicyView(plainManual)).toMatchObject({ kind: 'manual', shortLabel: 'manual', showInRow: true });
+    expect(memberWakePolicyView(webHuman)).toMatchObject({ kind: 'manual', showInRow: false });
+
+    expect(
+      summarizeMembersWake([ready, noSession, noDriver, manualDriverAuto, boundManual, plainManual, webHuman]),
+    ).toEqual({ l3Ready: 1, autoIncomplete: 3, waiting: 1, online: 5, total: 7 });
   });
 });
 
@@ -264,6 +335,8 @@ describe('harness deduplication, pagination merge, and formatting', () => {
   });
 
   it('evaluates loop guard pause boundary strictly above max_hops', () => {
+    expect(isLoopGuardPaused({ max_hops: 50, consecutive_wakes: 50 })).toBe(false);
+    expect(isLoopGuardPaused({ max_hops: 50, consecutive_wakes: 51 })).toBe(true);
     expect(isLoopGuardPaused({ max_hops: 20, consecutive_wakes: 20 })).toBe(false);
     expect(isLoopGuardPaused({ max_hops: 20, consecutive_wakes: 21 })).toBe(true);
     expect(isLoopGuardPaused({ max_hops: 0, consecutive_wakes: 50 })).toBe(false);
@@ -378,49 +451,75 @@ describe('wake receipt projection and room exit timeline interleaving', () => {
         ],
       }),
     );
-    expect(mixed.showFyiTag).toBe(false);
+    expect(mixed.wakeBadge.kind).toBe('wake');
+    expect(mixed.muteMentions).toBe(false);
     expect(mixed.segments.map((s) => s.kind)).toEqual(['woken', 'woken_all', 'waking_l3', 'offline']);
     expect(mixed.segments[0]?.tone).toBe('woken');
     expect(mixed.segments[0]?.handles).toEqual(['agy-arch']);
     expect(mixed.segments[1]?.handles).toEqual(['observer']);
     expect(mixed.segments[3]?.tone).toBe('muted');
 
-    // Loop-guard suppressed message has wake=false persisted, but must NOT display FYI tag.
+    // Loop-guard suppressed message has wake=false persisted, but must display suppressed badge.
     const suppressed = summarizeWakeReceipts(
       makeMessage(2, {
         wake: false,
         receipts: [{ handle: 'bob', status: 'suppressed_loop_guard' }],
       }),
     );
-    expect(suppressed.showFyiTag).toBe(false);
+    expect(suppressed.wakeBadge.kind).toBe('suppressed');
+    expect(suppressed.muteMentions).toBe(false);
     expect(suppressed.segments).toHaveLength(1);
     expect(suppressed.segments[0]?.tone).toBe('warn');
 
-    // Summon handoff has wake=false persisted, but must show summoned outcome without FYI tag.
+    // Summon handoff has wake=false persisted, but must show summoned badge without muting mentions.
     const summoned = summarizeWakeReceipts(
       makeMessage(3, {
         wake: false,
         receipts: [{ handle: 'gemini', status: 'summoned', note: 'driver=antigravity-app' }],
       }),
     );
-    expect(summoned.showFyiTag).toBe(false);
+    expect(summoned.wakeBadge.kind).toBe('summon');
+    expect(summoned.muteMentions).toBe(false);
     expect(summoned.segments).toHaveLength(1);
     expect(summoned.segments[0]?.tone).toBe('woken');
 
-    // Explicit wake=false message shows FYI tag and omits redundant no_wake footer segments.
+    // Explicit wake=false message shows no_wake badge, mutes mentions, and omits redundant footer segments.
     const fyi = summarizeWakeReceipts(
       makeMessage(4, {
         wake: false,
-        receipts: [{ handle: 'bob', status: 'no_wake' }],
+        mentions: ['bob', 'carol'],
+        receipts: [
+          { handle: 'bob', status: 'no_wake' },
+          { handle: 'carol', status: 'no_wake' },
+        ],
       }),
     );
-    expect(fyi.showFyiTag).toBe(true);
+    expect(fyi.wakeBadge.kind).toBe('no_wake');
+    expect(fyi.wakeBadge.title).toContain('2');
+    expect(fyi.muteMentions).toBe(true);
     expect(fyi.segments).toHaveLength(0);
 
-    // Legacy message without persisted receipts fabricates no wake segments.
-    const legacy = summarizeWakeReceipts(makeMessage(5, { wake: true }));
-    expect(legacy.showFyiTag).toBe(false);
-    expect(legacy.segments).toHaveLength(0);
+    // Wake=true message without mentions or receipts surfaces wake_no_mentions without fabricating segments.
+    const noMentions = summarizeWakeReceipts(makeMessage(5, { wake: true }));
+    expect(noMentions.wakeBadge.kind).toBe('wake_no_mentions');
+    expect(noMentions.muteMentions).toBe(false);
+    expect(noMentions.segments).toHaveLength(0);
+
+    // Legacy wake=true message with mentions but no receipts still shows wake badge and no segments.
+    const legacyWithMention = summarizeWakeReceipts(makeMessage(6, { wake: true, mentions: ['bob'] }));
+    expect(legacyWithMention.wakeBadge.kind).toBe('wake');
+    expect(legacyWithMention.segments).toHaveLength(0);
+
+    // Long receipt lists collapse to the first 4 handles while keeping all handles in title.
+    const many = summarizeWakeReceipts(
+      makeMessage(7, {
+        wake: true,
+        mentions: ['all'],
+        receipts: ['a', 'b', 'c', 'd', 'e', 'f'].map((handle) => ({ handle, status: 'offline' as const })),
+      }),
+    );
+    expect(many.segments[0]?.text).toBe('未唤醒 @a、@b、@c、@d 等 6 人（离线）');
+    expect(many.segments[0]?.title).toContain('@f');
   });
 
   it('interleaves persisted exits by causal after_seq and places derived expired leases within loaded window', () => {
@@ -587,6 +686,22 @@ describe('wake receipt projection and room exit timeline interleaving', () => {
     });
     expect(isPendingSummon(exitedUnposted)).toBe(false);
     expect(memberStatusView(exitedUnposted).kind).toBe('offline');
+  });
+
+  it('retains older sender pages across a sparse refresh but never joins disjoint windows', () => {
+    const previous = { messages: [makeMessage(2), makeMessage(19), makeMessage(43)], has_more_history: false };
+    const update = {
+      messages: [makeMessage(43, { body: 'updated' }), makeMessage(97)],
+      has_more_history: true,
+    };
+    const merged = mergeMemberHistory(previous, update);
+    expect(merged.messages.map((m) => m.seq)).toEqual([2, 19, 43, 97]);
+    expect(merged.messages[2]?.body).toBe('updated');
+    expect(merged.has_more_history).toBe(false);
+    const afterGap = { messages: [makeMessage(105), makeMessage(157)], has_more_history: true };
+    expect(mergeMemberHistory(merged, afterGap)).toEqual(afterGap);
+    const empty = { messages: [], has_more_history: false };
+    expect(mergeMemberHistory(merged, empty)).toEqual(empty);
   });
 
   it('applies optional messageFilter inside buildRoomTimeline in chronological order without unrelated events', () => {

@@ -41,8 +41,8 @@ type roomJoinInput struct {
 	CWD string `json:"cwd,omitempty" jsonschema:"Your current working directory"`
 	// Summary 为成员在房间内的角色简述。
 	Summary string `json:"summary,omitempty" jsonschema:"Short description of your role in this room"`
-	// MaxHops 为连续唤醒消息熔断上限（默认 20）。
-	MaxHops int `json:"max_hops,omitempty" jsonschema:"Optional loop-guard cap for consecutive waking messages (default 20)"`
+	// MaxHops 为连续唤醒消息熔断上限（新房间默认 50）。
+	MaxHops int `json:"max_hops,omitempty" jsonschema:"Optional loop-guard cap for consecutive waking messages (default 50 for new rooms)"`
 	// HistoryLimit 为入房时返回的近期历史消息条数（默认 15）。
 	HistoryLimit int `json:"history_limit,omitempty" jsonschema:"Number of recent messages to return on join (default 15)"`
 	// Force 表示是否强制接管已被其他活跃会话占用的句柄。

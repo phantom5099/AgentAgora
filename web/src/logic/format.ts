@@ -6,11 +6,13 @@ import {
   type LeaveReason,
   type Member,
   type MemberEvent,
+  type MemberMessagesResponse,
   type Message,
   type Room,
   type RoomDetailResponse,
   type RoomSummary,
   type StateMeta,
+  type WakePolicy,
 } from '../api/types';
 
 export function isLoopGuardPaused(room: Pick<Room, 'max_hops' | 'consecutive_wakes'>): boolean {
@@ -51,6 +53,122 @@ export type MemberStatusView =
       readonly muted: true;
       readonly exitTime?: string;
     };
+
+export type MemberWakePolicyKind = 'l3_ready' | 'auto_incomplete' | 'manual_bound' | 'manual';
+
+export interface MemberWakePolicyView {
+  readonly kind: MemberWakePolicyKind;
+  readonly policy: WakePolicy;
+  readonly shortLabel: string;
+  readonly tone: 'ready' | 'warn' | 'muted' | 'faint';
+  readonly showInRow: boolean;
+  readonly detailLabel: string;
+  readonly driverLabel: string;
+  readonly driverMissing: boolean;
+  readonly sessionLabel: string;
+  readonly sessionMissing: boolean;
+  readonly title: string;
+}
+
+export interface MemberWakeSummary {
+  readonly l3Ready: number;
+  readonly autoIncomplete: number;
+  readonly waiting: number;
+  readonly online: number;
+  readonly total: number;
+}
+
+export function memberWakePolicyView(member: Member): MemberWakePolicyView {
+  const driver = (member.driver ?? '').trim();
+  const isManualDriver = driver.toLowerCase() === 'manual';
+  const sessionId = member.external_session_id.trim();
+  const isAuto = member.wake_policy === 'auto';
+  const isWebHuman = (member.harness ?? '').trim().toLowerCase() === 'web' && !driver && !isAuto;
+
+  if (isAuto && driver && !isManualDriver && sessionId) {
+    return {
+      kind: 'l3_ready',
+      policy: 'auto',
+      shortLabel: 'auto',
+      tone: 'ready',
+      showInRow: true,
+      detailLabel: 'auto（L3 就绪）',
+      driverLabel: driver,
+      driverMissing: false,
+      sessionLabel: sessionId,
+      sessionMissing: false,
+      title: `自动唤醒 (L3 就绪) · 驱动 ${driver} · 会话 ${sessionId}`,
+    };
+  }
+
+  if (isAuto) {
+    const missing: string[] = [];
+    if (!driver) missing.push('驱动');
+    else if (isManualDriver) missing.push('支持 L3 的驱动');
+    if (!sessionId && !isManualDriver) missing.push('外部会话 ID');
+    const reason = missing.join('与');
+    return {
+      kind: 'auto_incomplete',
+      policy: 'auto',
+      shortLabel: 'auto!',
+      tone: 'warn',
+      showInRow: true,
+      detailLabel: `auto（未就绪：缺少${reason}）`,
+      driverLabel: driver || '未绑定（无法 L3 唤醒）',
+      driverMissing: !driver || isManualDriver,
+      sessionLabel: sessionId || (isManualDriver ? '未绑定' : '未绑定（无法 L3 唤醒）'),
+      sessionMissing: !sessionId && !isManualDriver,
+      title: `已设为 auto，但缺少${reason}，无法触发 L3 唤醒`,
+    };
+  }
+
+  if (driver && !isManualDriver) {
+    return {
+      kind: 'manual_bound',
+      policy: 'manual',
+      shortLabel: 'manual',
+      tone: 'muted',
+      showInRow: true,
+      detailLabel: 'manual（已绑驱动，仅 L1/L2）',
+      driverLabel: driver,
+      driverMissing: false,
+      sessionLabel: sessionId || '未绑定',
+      sessionMissing: false,
+      title: `手动唤醒 (manual) · 已绑驱动 ${driver}，仅响应 room_wait / listen`,
+    };
+  }
+
+  return {
+    kind: 'manual',
+    policy: 'manual',
+    shortLabel: 'manual',
+    tone: 'faint',
+    showInRow: !isWebHuman,
+    detailLabel: isManualDriver ? 'manual（手动驱动，仅 L1/L2）' : 'manual（未绑定驱动，仅 L1/L2）',
+    driverLabel: driver || '未绑定',
+    driverMissing: false,
+    sessionLabel: sessionId || '未绑定',
+    sessionMissing: false,
+    title: isManualDriver
+      ? '手动唤醒 (manual) · 当前为手动驱动，仅响应 room_wait / listen'
+      : '手动唤醒 (manual) · 未绑定 L3 驱动，仅响应 room_wait / listen',
+  };
+}
+
+export function summarizeMembersWake(members: readonly Member[]): MemberWakeSummary {
+  let l3Ready = 0;
+  let autoIncomplete = 0;
+  let waiting = 0;
+  let online = 0;
+  for (const m of members) {
+    const pv = memberWakePolicyView(m);
+    if (pv.kind === 'l3_ready') l3Ready += 1;
+    else if (pv.kind === 'auto_incomplete') autoIncomplete += 1;
+    if (m.presence === 'waiting') waiting += 1;
+    if (m.presence !== 'offline') online += 1;
+  }
+  return { l3Ready, autoIncomplete, waiting, online, total: members.length };
+}
 
 export function leaveReasonLabel(reason?: LeaveReason): string {
   if (reason === undefined) return '已离线';
@@ -304,13 +422,32 @@ export interface WakeSummarySegment {
   readonly title?: string;
 }
 
+export type WakeBadgeKind = 'wake' | 'wake_no_mentions' | 'no_wake' | 'suppressed' | 'summon';
+
+export interface WakeBadge {
+  readonly kind: WakeBadgeKind;
+  readonly label: string;
+  readonly title: string;
+  readonly tone: 'active' | 'soft' | 'muted' | 'warn';
+}
+
 export interface MessageWakeSummary {
-  readonly showFyiTag: boolean;
+  readonly wakeBadge: WakeBadge;
+  readonly muteMentions: boolean;
   readonly segments: readonly WakeSummarySegment[];
 }
 
-function joinHandles(handles: readonly string[]): string {
+const MAX_VISIBLE_RECEIPT_HANDLES = 4;
+
+function formatHandleList(handles: readonly string[]): string {
   return handles.map((h) => `@${h}`).join('、');
+}
+
+function joinHandles(handles: readonly string[]): string {
+  if (handles.length <= MAX_VISIBLE_RECEIPT_HANDLES) {
+    return formatHandleList(handles);
+  }
+  return `${formatHandleList(handles.slice(0, MAX_VISIBLE_RECEIPT_HANDLES))} 等 ${handles.length} 人`;
 }
 
 function groupHandlesByStatus(receipts: readonly DeliveryReceipt[]) {
@@ -384,6 +521,55 @@ function describeWakeKey(
   }
 }
 
+function resolveWakeBadge(
+  msg: Message,
+  isSystemSummon: boolean,
+  hasSuppressed: boolean,
+  hasSummon: boolean,
+  hasManualSummon: boolean,
+  noWakeCount: number,
+): WakeBadge {
+  if (isSystemSummon || hasSummon || hasManualSummon) {
+    return {
+      kind: 'summon',
+      label: '召唤',
+      title: '跨宿主召入交接消息',
+      tone: 'muted',
+    };
+  }
+  if (hasSuppressed) {
+    return {
+      kind: 'suppressed',
+      label: '已熔断',
+      title: '发送时请求了唤醒，但因连续唤醒达到上限被熔断抑制（入库 wake=false）',
+      tone: 'warn',
+    };
+  }
+  if (!msg.wake) {
+    const suffix = noWakeCount > 0 ? `（已跳过 ${noWakeCount} 个目标）` : '';
+    return {
+      kind: 'no_wake',
+      label: '不唤醒',
+      title: `wake=false：仅同步入库，不唤醒任何成员${suffix}`,
+      tone: 'muted',
+    };
+  }
+  if (msg.mentions.length === 0 && msg.receipts.length === 0) {
+    return {
+      kind: 'wake_no_mentions',
+      label: '唤醒 · 无提及',
+      title: 'wake=true，但未解析到 @ 提及（仅会唤醒 filter=all 监听者）',
+      tone: 'soft',
+    };
+  }
+  return {
+    kind: 'wake',
+    label: '唤醒',
+    title: 'wake=true：尝试唤醒提及对象与监听成员',
+    tone: 'active',
+  };
+}
+
 /**
  * Projects persisted message delivery receipts into a concise, truthful wake summary
  * without fabricating status on legacy messages that predate receipt persistence.
@@ -391,8 +577,10 @@ function describeWakeKey(
 export function summarizeWakeReceipts(msg: Message): MessageWakeSummary {
   const isSystemSummon = isSummonMessage(msg);
   if (msg.receipts.length === 0) {
+    const wakeBadge = resolveWakeBadge(msg, isSystemSummon, false, false, false, 0);
     return {
-      showFyiTag: !msg.wake && !isSystemSummon,
+      wakeBadge,
+      muteMentions: wakeBadge.kind === 'no_wake',
       segments: [],
     };
   }
@@ -401,7 +589,15 @@ export function summarizeWakeReceipts(msg: Message): MessageWakeSummary {
   const hasSuppressed = groups.has('suppressed_loop_guard');
   const hasSummon = groups.has('summoned');
   const hasManualSummon = !msg.wake && groups.has('manual_invite_required');
-  const showFyiTag = !msg.wake && !isSystemSummon && !hasSuppressed && !hasSummon && !hasManualSummon;
+  const noWakeCount = groups.get('no_wake')?.handles.length ?? 0;
+  const wakeBadge = resolveWakeBadge(
+    msg,
+    isSystemSummon,
+    hasSuppressed,
+    hasSummon,
+    hasManualSummon,
+    noWakeCount,
+  );
 
   const segments: WakeSummarySegment[] = [];
   for (const key of ORDERED_WAKE_KEYS) {
@@ -409,16 +605,21 @@ export function summarizeWakeReceipts(msg: Message): MessageWakeSummary {
     if (!g || g.handles.length === 0) continue;
     const desc = describeWakeKey(key, g.handles);
     if (!desc) continue;
+    const baseTitle = g.notes.length > 0 ? g.notes.join('；') : desc.defaultTitle;
+    const title =
+      g.handles.length > MAX_VISIBLE_RECEIPT_HANDLES
+        ? `${formatHandleList(g.handles)}\n${baseTitle}`
+        : baseTitle;
     segments.push({
       tone: desc.tone,
       kind: key,
       handles: g.handles,
       text: desc.text,
-      title: g.notes.length > 0 ? g.notes.join('；') : desc.defaultTitle,
+      title,
     });
   }
 
-  return { showFyiTag, segments };
+  return { wakeBadge, muteMentions: wakeBadge.kind === 'no_wake', segments };
 }
 
 export function formatMemberEventText(ev: MemberEvent): string {
@@ -483,6 +684,22 @@ export function mergeMessagesAsc(existing: readonly Message[], incoming: readonl
   for (const m of existing) bySeq.set(m.seq, m);
   for (const m of incoming) bySeq.set(m.seq, m);
   return Array.from(bySeq.values()).sort((a, b) => a.seq - b.seq);
+}
+
+// A sender's sequence numbers are sparse. Only an overlapping page proves that
+// previously loaded history is still contiguous after a reconnect.
+export function mergeMemberHistory(
+  previous: MemberMessagesResponse,
+  latest: MemberMessagesResponse,
+): MemberMessagesResponse {
+  const first = latest.messages[0];
+  if (!first || !latest.has_more_history || !previous.messages.some((m) => m.seq === first.seq)) {
+    return latest;
+  }
+  return {
+    messages: [...previous.messages.filter((m) => m.seq < first.seq), ...latest.messages],
+    has_more_history: previous.has_more_history,
+  };
 }
 
 export function mergeFirehoseDesc(

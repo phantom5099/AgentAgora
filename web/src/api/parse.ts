@@ -12,6 +12,7 @@ import type {
   MemberBrief,
   MemberEvent,
   MemberEventKind,
+  MemberMessagesResponse,
   Message,
   MobileAuthMethod,
   MobilePairResponse,
@@ -540,6 +541,16 @@ export function parseRoomDetailResponse(raw: unknown): RoomDetailResponse {
     events,
     has_more_history: Boolean(asBoolean(raw['has_more_history'])),
     active_wakes: activeWakes,
+  };
+}
+
+export function parseMemberMessagesResponse(raw: unknown): MemberMessagesResponse {
+  if (!isRecord(raw) || !Array.isArray(raw['messages']) || typeof raw['has_more_history'] !== 'boolean') {
+    fail('member messages');
+  }
+  return {
+    messages: raw['messages'].map((item) => parseMessageFrame(item) ?? fail('member message')),
+    has_more_history: raw['has_more_history'],
   };
 }
 

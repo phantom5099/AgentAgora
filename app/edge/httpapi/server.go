@@ -288,6 +288,7 @@ func (s *Server) routes() http.Handler {
 	// 只读 REST GET 接口（供浏览器与 Web 控制台消费）
 	mux.HandleFunc("GET /api/v1/rooms", s.handleGetRooms)
 	mux.HandleFunc("GET /api/v1/rooms/{room}", s.handleGetRoomDetail)
+	mux.HandleFunc("GET /api/v1/rooms/{room}/messages", s.handleGetMemberMessages)
 	mux.HandleFunc("GET /api/v1/rooms/{room}/state", s.handleGetRoomStateEntry)
 	mux.HandleFunc("GET /api/v1/messages", s.handleGetRecentMessages)
 	mux.HandleFunc("GET /api/v1/events", s.handleEvents)
@@ -329,6 +330,7 @@ func (s *Server) mobileRoutes() http.Handler {
 	mux.HandleFunc("POST /api/v1/auth/logout", s.requireMobileAuth(s.withMobileService(s.handleMobileLogout)))
 	mux.HandleFunc("GET /api/v1/rooms", s.requireMobileAuth(s.handleGetRooms))
 	mux.HandleFunc("GET /api/v1/rooms/{room}", s.requireMobileAuth(s.handleGetRoomDetail))
+	mux.HandleFunc("GET /api/v1/rooms/{room}/messages", s.requireMobileAuth(s.handleGetMemberMessages))
 	mux.HandleFunc("GET /api/v1/rooms/{room}/state", s.requireMobileAuth(s.handleGetRoomStateEntry))
 	mux.HandleFunc("GET /api/v1/messages", s.requireMobileAuth(s.handleGetRecentMessages))
 	mux.HandleFunc("GET /api/v1/events", s.requireMobileAuth(s.handleEvents))
@@ -596,6 +598,26 @@ func (s *Server) handleGetRoomDetail(w http.ResponseWriter, r *http.Request) {
 		BeforeSeq:    beforePtr,
 		HistoryLimit: limit,
 	})
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// handleGetMemberMessages 按发送者查询房间发言，使用本页最早消息的序号向前翻页。
+func (s *Server) handleGetMemberMessages(w http.ResponseWriter, r *http.Request) {
+	limit, err := parsePositiveIntQuery(r, "limit", 50)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	beforeSeq, _, err := parseOptionalPositiveInt64Query(r, "before_seq")
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	resp, err := s.rooms.MemberMessages(r.Context(), r.PathValue("room"), r.URL.Query().Get("sender"), beforeSeq, limit)
 	if err != nil {
 		writeErr(w, err)
 		return
